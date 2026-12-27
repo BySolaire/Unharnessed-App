@@ -28,6 +28,7 @@ Au premier lancement, elle reprend les fils, les favoris, les rôles et l'appare
   - **Épingler** le garde en haut, **Renommer…** change le nom affiché, pas celui du dossier.
   - **Changer de dossier…** sert quand tu as déplacé ou renommé le dossier : les fils, le nom et l'épingle suivent. L'historique du projet, lui, ne montre que les sessions ouvertes dans le nouveau dossier.
   - **Retirer de la liste** envoie ses fils aux archives. Aucun fichier n'est touché.
+- Quand l'agent pose une question, la réponse qu'il recommande porte une étiquette.
 - Pas de mises à jour automatiques : `./bundle.sh` refabrique l'app.
 - macOS seulement, pas Windows.
 

@@ -257,11 +257,15 @@ pub fn paint(code: str, lang: str, face: u8 = look.FACE_MENLO) -> Vec<prose.Mark
     out
 }
 
-/// Un bloc ```question : la première ligne, puis deux à six choix.
-pub fn question(b: Bloc) -> Option<(str, Vec<str>)> {
+/// Ce qui marque le choix recommandé, à la fin de sa ligne. L'app le montre à sa façon.
+const BEST: [str; 5] = ["(recommandé)", "(Recommandé)", "(recommandée)", "(recommended)", "(Recommended)"]
+
+/// Un bloc ```question : la première ligne, puis deux à six choix, et le rang de celui que l'agent recommande.
+pub fn question(b: Bloc) -> Option<(str, Vec<str>, Option<u64>)> {
     if !(b.kind is .Code) || b.lang != "question" { return .None }
     let title = ""
     let options: Vec<str> = []
+    let best: Option<u64> = .None
     for line in b.text.lines() {
         let l = line.trim()
         if l == "" { continue }
@@ -269,10 +273,12 @@ pub fn question(b: Bloc) -> Option<(str, Vec<str>)> {
         let o = ""
         if l.starts_with("- ") || l.starts_with("* ") { o = l[2..].trim() } else if l.len() > 2 && (l.byte(1) == '.' || l.byte(1) == ')') { o = l[2..].trim() }
         o = o.replace("**", "")
-        if o != "" && options.len() < 6 { options.push(o) }
+        if o == "" || options.len() == 6 { continue }
+        for mark in BEST { if o.len() > mark.len() && o.ends_with(mark) { o = o[..o.len() - mark.len()].trim(); if best is .None { best = .Some(options.len()) }; break } }
+        options.push(o)
     }
     if options.len() < 2 || title.len() >= 400 { return .None }
-    .Some((title, options))
+    .Some((title, options, best))
 }
 
 // ----------------------------------------------------------------------------------------- Vue
@@ -313,7 +319,7 @@ pub fn view(blocs: Vec<Bloc>, entry: u64, o: Look, mut t: toile.Tree) needs { pr
                 match b.kind {
                     .Table(cols) => table(b, cols, o, mut t)
                     .Code => {
-                        if question(b) is .Some(q) { if !(o.waiting && i + 1 == blocs.len()) { asked(q.0, q.1, entry, leading, mut t) } } else { code(b, entry, i, o, mut t) }
+                        if question(b) is .Some(q) { if !(o.waiting && i + 1 == blocs.len()) { asked(q.0, q.1, q.2, entry, leading, mut t) } } else { code(b, entry, i, o, mut t) }
                     }
                     .Heading(level) => {
                         let size = (if level == 1 { 21.0 } else if level == 2 { 19.0 } else if level == 3 { 17.0 } else { 15.0 }) * o.scale
@@ -338,13 +344,13 @@ priv fn bullet(k: Bullet, leading: f32, mut t: toile.Tree) {
 }
 
 /// Une question déjà réglée : son texte et ses choix, sans boutons.
-priv fn asked(title: str, options: Vec<str>, entry: u64, leading: f32, mut t: toile.Tree) {
+priv fn asked(title: str, options: Vec<str>, best: Option<u64>, entry: u64, leading: f32, mut t: toile.Tree) {
     t.col(toile.Box { id: toile.name("question", entry), gap: 4.0 }) { mut t =>
         t.text(title, toile.Type { size: 14.5, face: ui.FACE_SEMIBOLD, line: leading, wrap: true })
         for k in 0..options.len() {
             t.row(toile.Box { gap: 8.0, align: .Start }) { mut t =>
                 t.text("${k + 1}.", toile.Type { size: 12.0, ink: look.DIM, line: leading })
-                t.text(options[k], toile.Type { size: 14.5, line: leading, wrap: true }, toile.Box { flex: 1.0 })
+                t.text(if best == .Some(k) { "${options[k]} · recommandé" } else { options[k] }, toile.Type { size: 14.5, line: leading, wrap: true }, toile.Box { flex: 1.0 })
             }
         }
     }
@@ -406,7 +412,10 @@ test "un message se lit en blocs, avec ses liens et leur logo" {
 
 test "une question a un titre et deux à six choix" {
     let q = question(Bloc { kind: .Code, lang: "question", text: "Quelle bibliothèque ?\n- Recharts\n- **Chart.js**\n3. SVG" })
-    assert q is .Some(x) && x.0 == "Quelle bibliothèque ?" && x.1 == ["Recharts", "Chart.js", "SVG"]
+    assert q is .Some(x) && x.0 == "Quelle bibliothèque ?" && x.1 == ["Recharts", "Chart.js", "SVG"] && x.2 is .None
+    // La marque du choix recommandé se lit, puis disparaît : la réponse part sans elle.
+    let r = question(Bloc { kind: .Code, lang: "question", text: "Lequel ?\n- A (recommandé)\n- B, l'été **(recommended)**\n- (recommandé)" })
+    assert r is .Some(x) && x.1 == ["A", "B, l'été", "(recommandé)"] && x.2 == .Some(0)
     assert question(Bloc { kind: .Code, lang: "question", text: "Seule ?\n- Oui" }) is .None
 }
 

@@ -2,7 +2,7 @@
 namespace agent
 
 /// Pour que l'agent pose ses questions sous forme de boutons.
-pub const GUIDE: str = "When you cannot continue without a choice from the user, end your message with one fenced code block whose language is `question`: the question on its first line, then two to six short options, one `- option` per line, the recommended one first. This app shows them as buttons. Never use it for anything else."
+pub const GUIDE: str = "When you cannot continue without a choice from the user, end your message with one fenced code block whose language is `question`: the question on its first line, then two to six short options, one `- option` per line, the recommended one first and ending with `(recommandé)`. This app shows them as buttons. Never use it for anything else."
 
 priv fn post(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } {
     let bytes = std.mem.replace(mut d.chats[i].session.wire, std.bytes.Bytes.new())

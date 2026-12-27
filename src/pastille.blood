@@ -114,7 +114,7 @@ priv fn lines(c: chat.Chat) -> u64 {
 const WIDE: f32 = 440.0
 
 /// Hauteur d'une question : son texte, puis une ligne par réponse.
-priv fn asked(q: (str, Vec<str>), room: f32, mut k: toile.Keep) -> f32 needs { prose.Ruler } {
+priv fn asked(q: (str, Vec<str>, Option<u64>), room: f32, mut k: toile.Keep) -> f32 needs { prose.Ruler } {
     14.0 + std.f32.ceil(k.width(q.0, 13.5, ui.FACE_SEMIBOLD) / (std.num.min<f32>(WIDE, room) - 40.0)) * 19.0 + 8.0 + q.1.len().to_f32() * 33.0 + 8.0
 }
 
@@ -171,7 +171,7 @@ pub fn view(d: desk.Desk, i: u64, room: f32, column: f32, lead: f32, mut t: toil
         t.col(toile.Box { id: toile.name("avis", k.rank() * 2 + (if up { 1 } else { 0 })), abs: true, bottom: 0.0, left: (sw - 2.0 - (w - 2.0)) * 0.5, w: w - 2.0, h: h - 2.0, rise_ms: 210.0 }) { mut t =>
             if up {
                 t.col(toile.Box { flex: 1.0 }) { mut t =>
-                    if k == .Permission { permission.view(d, i, mut t) } else if k == .Question { if c.asks() is .Some(q) { choices(q.0, q.1, mut t) } } else { details(d, c, mut t) }
+                    if k == .Permission { permission.view(d, i, mut t) } else if k == .Question { if c.asks() is .Some(q) { choices(q.0, q.1, q.2, mut t) } } else { details(d, c, mut t) }
                 }
                 t.rect(toile.Box { h: 1.0, bg: 0xffffff12 })
             }
@@ -236,15 +236,17 @@ priv fn buttons(_d: desk.Desk, c: chat.Chat, k: Kind, mut t: toile.Tree) {
     }
 }
 
-/// Une question : des choix, un clic ou un chiffre.
-priv fn choices(title: str, options: Vec<str>, mut t: toile.Tree) {
+/// Une question : des choix, un clic ou un chiffre. Celui que l'agent recommande porte une étiquette.
+priv fn choices(title: str, options: Vec<str>, best: Option<u64>, mut t: toile.Tree) {
     t.col(toile.Box { px: 14.0, pt: 14.0 }) { mut t =>
         t.text(title, toile.Type { size: 13.5, line: 19.0, face: ui.FACE_SEMIBOLD, wrap: true }, toile.Box { mb: 8.0 })
         for k in 0..options.len() {
             t.row(toile.Box { h: 33.0, px: 6.0, ml: -6.0, mr: -6.0, gap: 10.0, radius: 8.0, hover: 0xffffff0d, group: true }) { mut t =>
                 t.on(.Answer(k))
                 t.row(toile.Box { w: 15.0, h: 15.0, radius: 7.5, justify: .Center, rim: 0x85858cff }) { mut t => t.rect(toile.Box { w: 7.0, h: 7.0, radius: 3.5, bg: look.TEXT, fade: 0.0, fade_hover: 1.0 }) }
-                t.text(options[k], toile.Type { size: 13.0, ink: look.SOFT, cut: true }, toile.Box { flex: 1.0 })
+                t.text(options[k], toile.Type { size: 13.0, ink: if best == .Some(k) { look.TEXT } else { look.SOFT }, cut: true }, toile.Box { soft: true })
+                if best == .Some(k) { t.text("Recommandé", toile.Type { size: 11.0, ink: look.ICE, line: 18.0 }, toile.Box { px: 6.0, radius: 5.0, bg: 0x86defc17 }) }
+                t.space()
                 bouts.keycap(mut t, "${k + 1}")
             }
         }

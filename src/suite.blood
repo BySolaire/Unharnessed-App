@@ -57,7 +57,7 @@ pub fn watch(mut d: desk.Desk, i: u64) needs { desk.World } {
     if d.chats[i].asks() is .Some(q) {
         // L'agent a déjà écrit la réponse probable.
         d.chats[i].next.asked = true
-        d.chats[i].next.text = q.1[0].clone()
+        d.chats[i].next.text = q.1[q.2 ?? 0].clone()
         return
     }
     let calm = d.chats[i].draft.text == "" && d.chats[i].files.len() == 0 && !d.chats[i].browsing

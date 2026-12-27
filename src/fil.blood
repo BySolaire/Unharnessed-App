@@ -292,7 +292,7 @@ pub fn Thread.title(t: Thread) -> str {
 }
 
 /// La question que pose le dernier message, tant qu'il n'a pas de réponse.
-pub fn Thread.question(t: Thread) -> Option<(str, Vec<str>)> {
+pub fn Thread.question(t: Thread) -> Option<(str, Vec<str>, Option<u64>)> {
     let n = t.entries.len()
     if n == 0 || t.run is .Some(_) || t.loading || t.entries[n - 1].role != .Agent { return .None }
     let text = t.entries[n - 1].text

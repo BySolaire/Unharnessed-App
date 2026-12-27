@@ -161,7 +161,7 @@ pub fn Chat.inspecting(c: Chat) -> bool { c.peek.open && !c.asleep() && !c.brows
 pub fn Chat.inspectable(c: Chat) -> bool { loupe.source(c) is .Some(_) }
 
 /// La question ouverte du dernier message.
-pub fn Chat.asks(c: Chat) -> Option<(str, Vec<str>)> {
+pub fn Chat.asks(c: Chat) -> Option<(str, Vec<str>, Option<u64>)> {
     if !c.ready() || c.answered == .Some(c.thread.entries.len()) { return .None }
     c.thread.question()
 }

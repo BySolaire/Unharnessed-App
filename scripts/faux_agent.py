@@ -134,7 +134,7 @@ def turn(rid, text):
         say("C'est écrit." if yes else "Je n'ai rien écrit.")
     elif "demande-moi" in text:
         say("Je propose cette deuxième phrase, dans le même ton que la première :\n\n« Prends le temps d'une gorgée, le reste peut bien attendre un peu. »\n\nJe n'ai pas modifié le fichier.\n\n"
-            "```question\nJ'ajoute cette phrase à bonjour.txt ?\n- Oui, ajoute-la\n- Propose-m'en une autre\n- Non, laisse le fichier tel quel\n```", pause=0.03)
+            "```question\nJ'ajoute cette phrase à bonjour.txt ?\n- Oui, ajoute-la (recommandé)\n- Propose-m'en une autre\n- Non, laisse le fichier tel quel\n```", pause=0.03)
     elif "recherche" in text:
         rich("travaille" in text)
         if cancelled.is_set():
