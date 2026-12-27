@@ -7,6 +7,8 @@ namespace taches
 pub enum Task {
     /// Où se trouve Git.
     Tools
+    /// Le Python du moteur, préparé une fois par version.
+    Python
     /// Les fichiers du projet, pour `@` et l'ouverture rapide.
     Files(u64)
     /// Branche, dépôt et changements.
@@ -51,8 +53,10 @@ pub fn environment(d: desk.Desk) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Lance une commande. `said` part sur son entrée, qui se ferme ensuite. `limit` : sa durée au plus.
-pub fn start(mut d: desk.Desk, task: Task, program: str, args: Vec<str>, dir: str, said: str = "", limit: u64 = 20_000_000_000) needs { desk.World } {
-    let link = try pipe.Link.open(program, args, dir, environment(d), d.floor)
+pub fn start(mut d: desk.Desk, task: Task, program: str, args: Vec<str>, dir: str, said: str = "", limit: u64 = 20_000_000_000) needs { desk.World } { run(mut d, task, program, args, dir, environment(d), said, limit) }
+
+priv fn run(mut d: desk.Desk, task: Task, program: str, args: Vec<str>, dir: str, env: Vec<str>, said: str, limit: u64) needs { desk.World } {
+    let link = try pipe.Link.open(program, args, dir, env, d.floor)
     d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
     d.serial += 1
     match move link {
@@ -72,20 +76,21 @@ pub fn oneshot(mut d: desk.Desk, task: Task, model: str, guide: str, story: str,
     let .Some(cli) = d.cli else { d.finished(task, [], 127); return }
     if pair.len() != 2 { d.finished(task, [], 127); return }
     let args: Vec<str> = ["-p", "--no-session", "--no-tools", "--no-skills", "--no-context-files", "--no-prompt-templates", "--provider", pair[0].clone(), "--model", pair[1].clone(), "--thinking", "off", "--system-prompt", guide.clone()]
-    let link = try pipe.Link.open(cli.path, args, std.sys.Env.var("TMPDIR") ?? "/tmp", engine.environment(d.vars, cli, d.shell_path ?? ""), d.floor)
-    d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
-    d.serial += 1
-    match move link {
-        .Ok(l) => {
-            let b = std.bytes.Bytes.new()
-            b.push_str(story)
-            l.send(b.view_of())
-            l.end()
-            d.jobs.push(Job { id: d.serial, task: task.clone(), link: move l, since: d.now, limit })
-        }
-        .Err(_) => d.finished(task, [], 127)
-    }
+    let env = engine.environment(d.vars, cli, d.shell_path ?? "")
+    run(mut d, task, cli.path.clone(), args, std.sys.Env.var("TMPDIR") ?? "/tmp", env, story, limit)
 }
+
+/// Fait préparer son Python au moteur de l'application. Un agent lancé entre-temps attend la même préparation.
+pub fn python(mut d: desk.Desk) needs { desk.World } {
+    let .Some(cli) = d.cli else { return }
+    if cli.own != "blood" || running(d, .Python) { return }
+    let env = engine.environment(d.vars, cli, d.shell_path ?? "")
+    // Il raconte tout sur sa sortie d'erreur.
+    let args: Vec<str> = ["-c", "exec \"$$1\" --unharnessed-bootstrap 2>&1", "uh", cli.path.clone()]
+    run(mut d, .Python, "/bin/sh", args, d.home, env, "", 900_000_000_000)
+}
+/// Il y a vraiment quelque chose à préparer : le reste du temps, il ne fait que vérifier.
+pub fn making(d: desk.Desk) -> bool { d.jobs.any({ j => j.task == .Python && j.link.rest().contains("setting up") }) }
 
 /// Un petit script, avec ses arguments à part : aucun nom de fichier n'est jamais relu par le shell.
 /// Git y est toujours appelé par son vrai chemin, sans crochets ni réglages qui changent sa sortie.

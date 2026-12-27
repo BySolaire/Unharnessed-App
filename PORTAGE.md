@@ -13,7 +13,7 @@ Référence : Unharnessed Perso 2.15.2 (Rust), figée au début du portage.
 ## Rien ne bloque l'interface
 
 - Un agent, un terminal ou une commande est un processus relié par un tube non bloquant (`pipe`), que la fenêtre surveille.
-- `taches` : les commandes courtes (Git, curl, une question au modèle).
+- `taches` : les commandes courtes (Git, curl, une question au modèle), et la préparation du Python du moteur au lancement.
 - `ouvrier` : l'app se relance avec `--pr` pour les pull requests. Il enchaîne ses commandes et raconte chaque étape sur une ligne.
 - `compte` : l'app se relance avec `--jetons` pour compter les jetons des sessions.
 - `serveur` : celui d'un projet vit dans son propre terminal (`tty`). L'app y lit son adresse, et l'arrêter arrête toute la session : un enfant oublié garderait son port.

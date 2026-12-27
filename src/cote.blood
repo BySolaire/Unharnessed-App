@@ -209,10 +209,11 @@ priv fn sections(d: desk.Desk, width: f32, mut t: toile.Tree) needs { prose.Rule
 }
 
 priv fn foot(d: desk.Desk, mut t: toile.Tree) {
+    let making = taches.making(d)
     let ready = d.cli is .Some(_) && d.notice == ""
-    let text = if d.cli is .None { "Configurer le CLI" } else if d.notice != "" { d.notice.clone() } else { "Blood · Local" }
+    let text = if d.cli is .None { "Configurer le CLI" } else if d.notice != "" { d.notice.clone() } else if making { "Préparation de Python · une seule fois" } else { "Blood · Local" }
     t.row(toile.Box { h: 36.0, px: 8.0, gap: 8.0 }) { mut t =>
-        t.rect(toile.Box { w: 4.0, h: 4.0, radius: 2.0, bg: if ready { look.DIM } else { look.DANGER } })
+        t.rect(toile.Box { w: 4.0, h: 4.0, radius: 2.0, bg: if !ready { look.DANGER } else if making { look.ICE } else { look.DIM } })
         t.row(toile.Box { flex: 1.0 }) { mut t =>
             t.on(.Guide)
             t.tip(text)

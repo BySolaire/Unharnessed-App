@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fabrique « Unharnessed Blood.app » dans dist/, signée localement. Rien n'est installé ni envoyé.
+# Fabrique « Unharnessed Blood.app » dans dist/, signée localement. Rien n'est installé ni envoyé. La première
+# fois, le moteur est téléchargé : voir scripts/moteur.txt.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -13,6 +14,7 @@ app="$work/Unharnessed Blood.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build -o "$app/Contents/MacOS/Unharnessed Blood"
 cp assets/{Medium.ttf,Icones.otf,Marques.png,Origine.png,Fjord.webp,Glacier.png,OFL.txt,LICENSE-Lunicons,LICENSE-Icons,LICENSE-Unharnessed} LICENSE "$app/Contents/Resources/"
+scripts/moteur.sh "$app/Contents/Resources/engine"
 iconset="$work/AppIcon.iconset"
 mkdir "$iconset"
 for n in 16 32 128 256 512; do

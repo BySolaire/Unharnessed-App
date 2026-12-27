@@ -1,6 +1,6 @@
 # Unharnessed Blood
 
-Unharnessed Perso, réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.5, pour macOS 15 ou plus récent sur Apple Silicon.
+Unharnessed Perso, réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.6, pour macOS 15 ou plus récent sur Apple Silicon.
 
 ## Lancer
 
@@ -10,7 +10,9 @@ Ouvre `dist/Unharnessed Blood.app`. Pour la refabriquer :
 ./bundle.sh
 ```
 
-L'app utilise le CLI fourni par Unharnessed Perso, dans `/Applications`. Sans lui, elle cherche `unharnessed` dans `~/.local/bin`, `/opt/homebrew/bin` et `/usr/local/bin`. Le guide de démarrage permet aussi d'en choisir un.
+La première fois, ce script télécharge le moteur (26 Mo) : le CLI et `uv`. Leurs versions et leurs empreintes sont dans `scripts/moteur.txt` ; une archive qui n'y correspond pas est refusée.
+
+Pour l'utiliser, rien d'autre n'est à installer, pas même Perso. Au premier lancement, l'app prépare son propre Python dans `~/.unharnessed/blood`, ce qui demande une connexion. Les comptes et les conversations restent ceux du CLI, partagés avec Perso. Le guide de démarrage permet de choisir un autre CLI.
 
 Au premier lancement, elle reprend les fils, les favoris, les rôles et l'apparence de Perso. Elle ne fait que lire ses fichiers. Ensuite, chaque app garde les siens, dans `~/Library/Application Support/Unharnessed Blood`.
 
@@ -25,7 +27,6 @@ Au premier lancement, elle reprend les fils, les favoris, les rôles et l'appare
   - **Changer de dossier…** sert quand tu as déplacé ou renommé le dossier : les fils, le nom et l'épingle suivent. L'historique du projet, lui, ne montre que les sessions ouvertes dans le nouveau dossier.
   - **Retirer de la liste** envoie ses fils aux archives. Aucun fichier n'est touché.
 - Pas de mises à jour automatiques : `./bundle.sh` refabrique l'app.
-- L'app n'embarque pas son propre moteur.
 - macOS seulement, pas Windows.
 
 Le guide de Perso (`desktop-perso/GUIDE.md`) vaut pour tout le reste.
@@ -39,6 +40,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check
 blood test                     # dont des échanges avec un faux agent
 blood build -o dist/atelier
+scripts/moteur.sh dist/engine  # une fois : le moteur de dist/atelier
 ```
 
 L'app peut rejouer des gestes sans ouvrir de fenêtre et garder l'image finale :

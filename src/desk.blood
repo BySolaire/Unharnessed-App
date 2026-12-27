@@ -405,6 +405,7 @@ priv fn shell_ready(mut d: Desk, path: str) needs { World } {
     d.shell_path = .Some(path.clone())
     // `gh` se trouve parfois dans un dossier que seul le terminal connaît.
     if d.gh == "" { taches.start(mut d, .Tools, "/bin/sh", ["-c", git.FIND], d.home) }
+    taches.python(mut d)
     for i in 0..d.chats.len() { if d.chats[i].phase == .Waiting { agent.wake(mut d, i) } }
 }
 

@@ -421,6 +421,7 @@ pub fn Desk.finished(mut d: Desk, task: taches.Task, out: [u8], code: i32) needs
         .Words { chat: i, round } => demande.worded(mut d, i, round, text, code == 0)
         .Logo { host: name, icons } => liens.fetched(mut d, name, icons, text, code)
         .Logos(paths) => blason.found(mut d, paths)
+        .Python => if code != 0 { d.notice = engine.trouble(text) }
         .Next { chat: i, row, long, model } => suite.heard(mut d, i, row, long, model, text, code == 0)
         .Quiet(what) => if code != 0 { d.notice = what.clone() }
         _ => reviewed(mut d, task, out, text, code)

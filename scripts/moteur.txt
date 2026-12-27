@@ -1,0 +1,4 @@
+# Ce que l'app embarque pour n'avoir rien d'autre à installer. Une ligne par archive officielle : dossier,
+# empreinte SHA-256, adresse. Pour passer à une autre version, change l'adresse et l'empreinte.
+cli 64addf26b893425fe64f97308c82c1985dea064434eee5a940e301ba59b608df https://github.com/unharnessed-agent/Unharnessed/releases/download/vscode-v0.0.12/unharnessed-darwin-arm64.tar.gz
+uv 9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1 https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz

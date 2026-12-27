@@ -28,7 +28,9 @@ pub fn seen(dir: str) -> str { "$dir/glacier-v2.seen" }
 
 /// Au premier lancement, sauf si l'introduction a déjà été vue dans la version Rust.
 pub fn first(mut d: desk.Desk) needs { desk.World } {
-    if d.warning != "" || (std.sys.Fs.exists(seen(d.dir)) ?? true) || (std.sys.Fs.exists("${d.home}/Library/Application Support/Unharnessed Perso/glacier-v2.seen") ?? false) { return }
+    if d.warning != "" || (std.sys.Fs.exists(seen(d.dir)) ?? true) { return }
+    // Déjà vue dans Perso : on le retient ici, pour ne plus dépendre d'elle.
+    if std.sys.Fs.exists("${d.home}/Library/Application Support/Unharnessed Perso/glacier-v2.seen") ?? false { let _ = try { std.sys.Fs.make_dir_all(d.dir)?; std.sys.Fs.write_atomic(seen(d.dir), "")? }; return }
     d.tour = .Some(Tour { since: d.now })
 }
 

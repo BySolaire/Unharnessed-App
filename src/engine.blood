@@ -1,8 +1,9 @@
 /// Où est le CLI, et dans quel environnement le lancer.
 namespace engine
 
-/// `own` : le CLI fourni par une application Perso, avec son propre Python.
-pub struct Cli { pub path: str, pub own: bool }
+/// `own` : l'application qui a livré ce CLI, « blood » ou « perso ». Elle lui garde son propre Python, dans
+/// `~/.unharnessed`. Vide pour un CLI installé à part.
+pub struct Cli { pub path: str, pub own: str = "" }
 
 const PERSO: str = "/Applications/Unharnessed Perso.app/Contents/Resources/engine/cli/unharnessed"
 
@@ -21,25 +22,26 @@ pub fn forget(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("$d
 pub fn named(path: str) -> bool needs { std.sys.Fs } { (std.path.file_name(path) ?? "") == "unharnessed" && runs(path) }
 pub fn remember(dir: str, path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/desktop-cli.json", std.json.encode(path))? }) is .Ok(_) }
 
+/// Le CLI de ce chemin. `mine` : là où se trouve celui de cette application.
+priv fn at(path: str, mine: Vec<str>) -> Cli { Cli { path: path.clone(), own: if mine.contains(path) { "blood" } else if path == PERSO { "perso" } else { "" } } }
+
 /// Dans l'ordre : `UNHARNESSED_BIN`, le CLI choisi à la main, le moteur de cette application, celui de
 /// Perso, puis une installation habituelle.
 pub fn find(dir: str = "") -> Option<Cli> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("UNHARNESSED_BIN") is .Some(path) {
-        let own = path == PERSO
-        return if runs(path) { .Some(Cli { path, own }) } else { .None }
-    }
+    let me = std.path.parent(std.sys.Process.self_path() ?? "/") ?? "/"
+    // Livré dans l'application, ou préparé à côté d'elle pendant le développement.
+    let mine: Vec<str> = [std.path.normalize("$me/../Resources/engine/cli/unharnessed"), "$me/engine/cli/unharnessed"]
+    if std.sys.Env.var("UNHARNESSED_BIN") is .Some(path) { return if runs(path) { .Some(at(path, mine)) } else { .None } }
     let wanted = if dir != "" { saved(dir) } else { "" }
-    if wanted != "" && runs(wanted) { let own = wanted == PERSO; return .Some(Cli { path: wanted, own }) }
-    let me = std.sys.Process.self_path() ?? ""
-    let inside = std.path.normalize(std.path.join(std.path.parent(me) ?? "/", "../Resources/engine/cli/unharnessed"))
-    if runs(inside) { return .Some(Cli { path: inside, own: true }) }
-    if runs(PERSO) { return .Some(Cli { path: PERSO, own: true }) }
+    if wanted != "" && runs(wanted) { return .Some(at(wanted, mine)) }
+    for path in mine { if runs(path) { return .Some(at(path, mine)) } }
+    if runs(PERSO) { return .Some(at(PERSO, mine)) }
     // Jamais un autre CLI de cet ordinateur que celui qui a été choisi.
     if wanted != "" { return .None }
     let home = std.sys.Env.var("HOME") ?? "/"
     for dir in ["$home/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
         let path = "$dir/unharnessed"
-        if runs(path) { return .Some(Cli { path, own: false }) }
+        if runs(path) { return .Some(Cli { path }) }
     }
     .None
 }
@@ -53,8 +55,8 @@ pub fn paths(home: str, shell: str, own: str) -> str {
     std.text.join(out, ":")
 }
 
-/// L'environnement du CLI. Un CLI reconstruit le Python de toute autre version, même en cours
-/// d'usage : celui d'une application garde donc le sien, comme dans la version Rust.
+/// L'environnement du CLI. Un CLI reconstruit le Python de toute autre version, et de toute autre
+/// application, même en cours d'usage : celui d'une application garde donc le sien.
 pub fn environment(vars: [(str, str)], cli: Cli, shell: str) -> Vec<str> {
     let home = ""
     let path = ""
@@ -66,15 +68,27 @@ pub fn environment(vars: [(str, str)], cli: Cli, shell: str) -> Vec<str> {
         if k == "PATH" { path = v.clone(); continue }
         // Propre au processus Python d'un autre agent.
         if k == "UNHARNESSED_KERNEL_OWNER_PID" { continue }
-        if cli.own && k == "UNHARNESSED_PACKAGE_DIR" { continue }
+        if cli.own != "" && k == "UNHARNESSED_PACKAGE_DIR" { continue }
         if k == "UNHARNESSED_KERNEL_VENV" { venv = true }
         if k == "PYTHONPYCACHEPREFIX" { cache = true }
         out.push("$k=$v")
     }
-    out.push("PATH=${paths(home, shell, path)}")
-    if cli.own && !venv { out.push("UNHARNESSED_KERNEL_VENV=$home/.unharnessed/perso/kernel-venv") }
-    if cli.own && !cache { out.push("PYTHONPYCACHEPREFIX=$home/.unharnessed/perso/pycache") }
+    let search = paths(home, shell, path)
+    // Le `uv` livré avec lui vient en dernier : celui de l'utilisateur garde sa place.
+    if cli.own != "" { search.push(":${std.path.normalize("${std.path.parent(cli.path) ?? "/"}/../uv")}") }
+    out.push("PATH=$search")
+    if cli.own != "" && !venv { out.push("UNHARNESSED_KERNEL_VENV=$home/.unharnessed/${cli.own}/kernel-venv") }
+    // Python range ce qu'il compile à côté de ses sources, et un seul fichier de plus dans l'app casse sa signature.
+    if cli.own != "" && !cache { out.push("PYTHONPYCACHEPREFIX=$home/.unharnessed/${cli.own}/pycache") }
     out
+}
+
+/// Pourquoi Python n'a pas pu être préparé. Le CLI finit chaque échec par le même conseil, qui parle de réseau.
+pub fn trouble(said: str) -> str {
+    let low = said.split("First-time setup")[0].lower()
+    for w in ["no space left", "not enough space"] { if low.contains(w) { return "Espace disque insuffisant pour préparer Python." } }
+    for w in ["dns", "connect", "network", "timed out", "sending request"] { if low.contains(w) { return "Python : connexion à Internet nécessaire la première fois." } }
+    "Python n’a pas pu être préparé."
 }
 
 const MARK: str = "__uh_path__"
@@ -96,14 +110,21 @@ test "le terminal répond entre deux repères, malgré un accueil bavard" {
 }
 
 test "le Python de l'application est isolé, sans écraser un choix existant" {
-    let cli = Cli { path: "/x", own: true }
+    let cli = at("/app/engine/cli/unharnessed", ["/app/engine/cli/unharnessed"])
     let vars = [("HOME", "/h"), ("PATH", "/bin:/b"), ("UNHARNESSED_KERNEL_OWNER_PID", "1"), ("LANG", "fr")]
     let env = environment(vars, cli, "/b:/c")
-    assert env.contains("LANG=fr") && env.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/perso/kernel-venv")
-    assert env.contains("PATH=/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/b:/c:/bin")
+    assert env.contains("LANG=fr") && env.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/blood/kernel-venv") && env.contains("PYTHONPYCACHEPREFIX=/h/.unharnessed/blood/pycache")
+    assert env.contains("PATH=/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/b:/c:/bin:/app/engine/uv")
     assert !env.any({ e => e.starts_with("UNHARNESSED_KERNEL_OWNER_PID") })
     let kept = environment([("HOME", "/h"), ("UNHARNESSED_KERNEL_VENV", "/mien")], cli, "")
-    assert kept.contains("UNHARNESSED_KERNEL_VENV=/mien") && !kept.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/perso/kernel-venv")
-    let other = environment([("HOME", "/h")], Cli { path: "/x", own: false }, "")
-    assert !other.any({ e => e.starts_with("UNHARNESSED_KERNEL_VENV") })
+    assert kept.contains("UNHARNESSED_KERNEL_VENV=/mien") && !kept.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/blood/kernel-venv")
+    // Celui de Perso garde le Python de Perso ; un CLI installé à part, le sien.
+    assert environment([("HOME", "/h")], at(PERSO, []), "").contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/perso/kernel-venv")
+    let other = environment([("HOME", "/h")], at("/x", []), "")
+    assert !other.any({ e => e.starts_with("UNHARNESSED_KERNEL_VENV") || e.ends_with("/uv") })
+}
+
+test "un échec de Python dit quoi faire" {
+    assert trouble("error: Failed to fetch https://pypi.org/simple\n error sending request").contains("Internet") && trouble("No space left on device").contains("disque")
+    assert trouble("panic\nFirst-time setup needs internet, network") == "Python n’a pas pu être préparé."
 }

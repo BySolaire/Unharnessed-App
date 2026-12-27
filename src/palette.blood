@@ -460,10 +460,10 @@ priv fn server(d: desk.Desk, path: str, mut t: toile.Tree) {
 
 // ----------------------------------------------------------------------------------------- Guide
 
-pub const VERSION: str = "0.2.5"
+pub const VERSION: str = "0.2.6"
 
 priv fn guide(d: desk.Desk, mut t: toile.Tree) {
-    let own = d.cli is .Some(c) && c.own
+    let own = d.cli is .Some(c) && c.own != ""
     shell(d, true, 0x00000088, mut t) { mut t =>
         t.col(toile.Box { w: 554.0, px: 20.0, py: 20.0, gap: 12.0, rise: 6.0, rise_ms: 170.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
             t.row(toile.Box { gap: 8.0 }) { mut t =>
@@ -474,13 +474,13 @@ priv fn guide(d: desk.Desk, mut t: toile.Tree) {
             }
             t.text("Préparer ton espace de travail", toile.Type { size: 23.0 })
             bouts.label(mut t, if own { "01   ·   MOTEUR INCLUS" } else { "01   ·   CLI UNHARNESSED" }, 12.0, look.ICE)
-            t.text(if d.cli is .Some(c) { if own { "Celui d’Unharnessed Perso, avec son propre Python." } else { c.path.clone() } } else { "CLI non détecté · installe-le puis sélectionne l’exécutable." }, toile.Type { size: 12.0, ink: look.DIM, cut: true })
+            t.text(if d.cli is .Some(c) { if c.own == "blood" { "Livré avec l’app, avec son propre Python." } else if own { "Celui d’Unharnessed Perso, avec son propre Python." } else { c.path.clone() } } else { "CLI non détecté · installe-le puis sélectionne l’exécutable." }, toile.Type { size: 12.0, ink: look.DIM, cut: true })
             t.row(toile.Box { gap: 4.0 }) { mut t =>
                 bouts.icon_button(mut t, "Choisir le CLI…", icones.TERM, look.ICE, .PickCli)
                 bouts.button(mut t, if d.picked { "Utiliser celui de l’app" } else { "Détecter" }, .DetectCli)
                 if !own { bouts.button(mut t, "Site officiel ↗", .Browse("https://unharnessed.dev/fr")) }
             }
-            if d.notice != "" { bouts.label(mut t, d.notice, 12.0, look.DANGER) }
+            if d.notice != "" { bouts.label(mut t, d.notice, 12.0, look.DANGER) } else if taches.making(d) { bouts.label(mut t, "Python se prépare, une seule fois. Tu peux déjà écrire.", 12.0, look.ICE) }
             bouts.label(mut t, "02   ·   FOURNISSEURS", 12.0, look.ICE)
             t.row(toile.Box {}) { mut t =>
                 bouts.label(mut t, "Les identifiants sont gérés par le CLI.", 12.0, look.DIM, toile.Box { flex: 1.0 })

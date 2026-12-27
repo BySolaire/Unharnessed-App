@@ -1,7 +1,7 @@
 /// Unharnessed en Blood : une version native, dans un autre langage, de l'application Perso.
 Package {
     name: "atelier"
-    version: "0.2.5"
+    version: "0.2.6"
     entry: "uh.main"
     toolchain: "0.0.23"
     deps: [

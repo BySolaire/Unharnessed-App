@@ -287,7 +287,7 @@ priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World,
         .Archive(i) => archive(mut d, i)
         .NewTree(i) => { let _ = lift(mut d); handle(mut d, .Wake(i), mut cmds); open_review(mut d, .Some(.Branches)); d.chats[i].review.tree = true; d.focus = .Name }
         .Notify => d.notify = !d.notify
-        .DetectCli => { d.notice = ""; engine.forget(d.dir); d.picked = false; d.cli = engine.find(d.dir); if d.cli is .None { d.notice = "Aucun CLI trouvé dans les dossiers habituels." } }
+        .DetectCli => { d.notice = ""; engine.forget(d.dir); d.picked = false; d.cli = engine.find(d.dir); if d.cli is .None { d.notice = "Aucun CLI trouvé dans les dossiers habituels." }; taches.python(mut d) }
         .Context { chat, tab } => if chat < d.chats.len() { let (lines, acts) = menus.thread(d, chat, tab); context(mut d, .Thread(chat), lines, acts) }
         .Folder(path) => { let (lines, acts) = menus.project(d, path, std.sys.Fs.exists(path) ?? false, serveur.declared(path, d.home) != ""); context(mut d, .Project(path.clone()), lines, acts) }
         .Project { path, act } => perform_in(mut d, path, act)
