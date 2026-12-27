@@ -1,0 +1,81 @@
+namespace prose
+
+priv fn lines(text: str, width: f32) -> Vec<str> needs { Ruler } {
+    let out: Vec<Frag> = []
+    let n = flow(text, [Mark { to: text.len() }], 10.0, width, mut out)
+    let got: Vec<str> = []
+    for i in 0..n {
+        let line = ""
+        for f in out { if f.line == i { line.push(text[f.from..f.to]) } }
+        got.push(line)
+    }
+    got
+}
+
+test "coupe entre les mots, jamais avant une espace insécable" {
+    provide { Ruler.Even } {
+        // Cinq points par caractère : 50 points font dix caractères.
+        assert lines("un deux trois", 50.0) == ["un deux ", "trois"]
+        assert lines("Vraiment\u{202f}? oui", 50.0) == ["Vraiment\u{202f}? ", "oui"]
+        assert lines("a\n\nb", 50.0) == ["a", "", "b"]
+        assert lines("", 50.0) == [""]
+    }
+}
+
+test "un mot trop long est coupé entre deux caractères, accents compris" {
+    provide { Ruler.Even } {
+        assert lines("éééééééééééé", 25.0) == ["ééééé", "ééééé", "éé"]
+        assert lines("ab éééééééé", 25.0) == ["ab ", "ééééé", "ééé"]
+    }
+}
+
+test "un mot fait de plusieurs styles reste entier" {
+    provide { Ruler.Even } {
+        let text = "aaaa bbbb, c"
+        let marks = [Mark { to: 5 }, Mark { to: 9, face: 2 }, Mark { to: 12 }]
+        let out: Vec<Frag> = []
+        // « bbbb, » demande six caractères : il passe à la ligne avec sa virgule.
+        assert flow(text, marks, 10.0, 48.0, mut out) == 2
+        assert out[1].line == 1 && out[1].x == 0.0 && text[out[1].from..out[1].to] == "bbbb"
+        assert out[2].line == 1 && out[2].x == 20.0
+    }
+}
+
+test "aucun texte perdu ni débordant, quelle que soit la largeur" (seed: u64, mut random: std.Tape) {
+    provide { Ruler.Even } {
+        let words = ["a", "été", "mot", "anticonstitutionnellement", "\n", "l'an", "12\u{202f}€"]
+        let text = ""
+        for _ in 0..random.pick(30) {
+            text.push(words[random.pick(words.len())])
+            if random.pick(4) > 0 { text.push(" ") }
+        }
+        let width = 10.0 + random.pick(120).to_f32()
+        let out: Vec<Frag> = []
+        let _ = flow(text, [Mark { to: text.len() }], 10.0, width, mut out)
+        let at: u64 = 0
+        for f in out {
+            while at < f.from { assert text.byte(at) == '\n'; at += 1 }
+            assert f.from == at
+            let shown = text[f.from..f.to].trim()
+            let n: u64 = 0
+            for _ in shown.chars() { n += 1 }
+            assert f.x + n.to_f32() * 5.0 <= width + 0.1
+            at = f.to
+        }
+        while at < text.len() { assert text.byte(at) == '\n'; at += 1 }
+    }
+}
+
+test "le pointeur retrouve un caractère, et la sélection le rectangle" {
+    provide { Ruler.Even } {
+        let s = Sheet {}
+        let h = s.prose("un deux trois", [Mark { to: 13 }], 100.0, 0.0, 50.0, 10.0, 20.0)
+        assert h == 40.0
+        assert s.caret(0.0, 5.0) == 0
+        assert s.caret(116.0, 5.0) == 3
+        assert s.caret(999.0, 30.0) == 13
+        let shade: Vec<ui.Rect> = []
+        s.shade(3, 10, mut shade)
+        assert shade.len() == 2 && shade[0].x == 115.0 && shade[1].x == 100.0 && shade[1].w == 10.0
+    }
+}

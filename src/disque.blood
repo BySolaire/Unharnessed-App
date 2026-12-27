@@ -1,0 +1,104 @@
+/// Les fichiers d'un projet : lus et écrits seulement à l'intérieur de son dossier, et jamais
+/// remplacés s'ils ont changé entre-temps.
+namespace disque
+
+pub const MOST: u64 = 262_144
+pub const CONFLICT: str = "Le fichier a changé sur disque. Ton brouillon est conservé."
+
+/// Pourquoi ce chemin n'est pas du projet, ou rien. Un lien ne fait jamais sortir de son dossier.
+priv fn inside(root: str, path: str) -> str needs { std.sys.Fs } {
+    if path == "" { return "Chemin vide" }
+    if path.starts_with("/") { return "Chemin hors projet" }
+    let parts = path.split("/")
+    let at = root.clone()
+    for k in 0..parts.len() {
+        let p = parts[k].clone()
+        if p == ".." || p == "." || p == "" { return "Chemin hors projet" }
+        if p.lower() == ".git" { return "Répertoire interne Git" }
+        at.push("/$p")
+        if k + 1 == parts.len() { break }
+        let s = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => return "Fichier introuvable" }
+        if !(s.kind is .Dir) { return "Chemin hors projet" }
+    }
+    ""
+}
+
+pub fn load(root: str, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let why = inside(root, path)
+    if why != "" { return .Err(why) }
+    one("$root/$path")
+}
+
+priv fn one(full: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = try std.sys.Fs.read_regular_bounded_nofollow(full, MOST + 1)
+    match raw {
+        .Ok(b) => {
+            let all = b.view_of()
+            if all.len() > MOST { return .Err("Limite : 256 Kio") }
+            for x in all { if x == 0 { return .Err("Fichier binaire ou non UTF-8") } }
+            .Ok(std.text.from_utf8_slice(all) catch { std.Malformed { .. } => return .Err("Fichier binaire ou non UTF-8") })
+        }
+        .Err(e) => .Err(if e.kind is .NotFound { "Fichier introuvable" } else { "Fichier ordinaire requis" })
+    }
+}
+
+/// Remplace `base` par `text`. Les deux fichiers échangent leur place d'un coup, et l'ancien n'est
+/// effacé qu'après avoir vérifié que c'est bien celui que l'on attendait.
+pub fn save(root: str, path: str, base: str, text: str, serial: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, natif.Mac } {
+    let why = inside(root, path)
+    if why != "" { return .Err(why) }
+    if text.len() > MOST || text.contains("\0") { return .Err("Texte UTF-8 uniquement · 256 Kio maximum") }
+    let full = "$root/$path"
+    match one(full) { .Ok(now) => if now != base { return .Err(CONFLICT) }, .Err(e) => return .Err(e.clone()) }
+    let meta = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => return .Err("Fichier introuvable") }
+    if meta.nlink > 1 || (meta.mode & 0xc00) != 0 || (meta.mode & 0x80) == 0 { return .Err("Fichier protégé ou lié · écriture refusée") }
+    let name = ".uh-${std.sys.Process.pid()}-$serial"
+    let dir = std.path.parent(full) ?? root
+    let temp = "$dir/$name"
+    let wrote = try {
+        let fd = std.sys.Fs.open(temp, .CreateNew)?
+        let done = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; std.sys.Fs.sync(fd, .Stable)? }
+        std.sys.Fs.close(move fd)?
+        match done { .Ok(_) => {}, .Err(e) => fail e }
+    }
+    if wrote is .Err(e) { let _ = try std.sys.Fs.remove(temp); return .Err("Écriture impossible · $e") }
+    if !natif.dress_as(full, temp) { let _ = try std.sys.Fs.remove(temp); return .Err("Droits du fichier illisibles") }
+    if !same(full, base, meta) { let _ = try std.sys.Fs.remove(temp); return .Err(CONFLICT) }
+    if (try std.sys.Fs.exchange(temp, full)) is .Err(_) { let _ = try std.sys.Fs.remove(temp); return .Err("Écriture impossible") }
+    if !same(temp, base, meta) {
+        // Quelqu'un a écrit juste avant l'échange : sa version reprend sa place.
+        if one(full) is .Ok(now) && now == text && (try std.sys.Fs.exchange(temp, full)) is .Ok(_) { return .Err("$CONFLICT Copie : $name") }
+        return .Err("Conflit simultané · vérifier $name avant de continuer")
+    }
+    let _ = try std.sys.Fs.remove(temp)
+    .Ok(())
+}
+
+priv fn same(path: str, text: str, meta: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    now.inode == meta.inode && now.dev == meta.dev && now.mode == meta.mode && (one(path) is .Ok(t) && t == text)
+}
+
+/// Le contenu d'un dossier : les sous-dossiers d'abord.
+pub fn list(root: str, path: str) -> Result<Vec<(bool, str)>, str> needs { std.sys.Fs } {
+    if path != "" { let why = inside(root, "$path/x"); if why != "" { return .Err(why) } }
+    let all = std.sys.Fs.list(if path == "" { root } else { "$root/$path" }) catch { std.sys.IoError { .. } => return .Err("Dossier introuvable") }
+    let out: Vec<(bool, str)> = []
+    for e in all {
+        let dir = e.kind is .Dir
+        if (!dir && !(e.kind is .File)) || e.name == ".git" { continue }
+        out.push((dir, if path == "" { e.name.clone() } else { "$path/${e.name}" }))
+    }
+    out.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    .Ok(out)
+}
+
+test "un fichier ne se lit que dans son projet, et un conflit garde le brouillon" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.write_text("/p/src/a.rs", "un")?
+        assert load("/p", "src/a.rs") is .Ok(t) && t == "un"
+        assert load("/p", "../x") is .Err(_) && load("/p", ".git/config") is .Err(_) && load("/p", "src/b") is .Err(_)
+        assert list("/p", "") is .Ok(l) && l.len() == 1 && l[0].0 && l[0].1 == "src"
+    }
+}

@@ -1,0 +1,526 @@
+/// L'état de l'application et tout ce qui le change.
+namespace desk
+
+/// Ce que l'application demande au système. Les tests n'en fournissent que ce qu'il faut.
+pub bundle World = {
+    ui.WindowHost, std.os.Libc, std.sys.ProcSys, std.os.FdAtSys,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live,
+    ui.desktop.Host.Live, natif.Mac,
+}
+
+pub enum Msg {
+    // La fenêtre
+    Resized(ui.WindowInfo)
+    Frame
+    Tick
+    Save
+    Quit
+    Focused(bool)
+    Moved { x: f32, y: f32 }
+    Pressed { x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods }
+    Released { x: f32, y: f32 }
+    Left
+    Wheeled { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Typed(str)
+    Marked(str)
+    Grab
+    // La navigation
+    Home
+    Go(u64)
+    Wake(u64)
+    Hide(u64)
+    Reopen
+    Travel(bool)
+    New
+    NewIn(str)
+    Discuss
+    OpenProject
+    Side
+    Dock
+    Settings
+    Palette
+    Find(bool)
+    Missions
+    History
+    Peek
+    Details
+    Panel(volet.Act)
+    Revue(revue.Act)
+    PeekMode(u64)
+    Prefs(reglages.Act)
+    PrefsHeard
+    Quota(quotas.Act)
+    Quieten(str)
+    Relay { model: str, again: bool }
+    Console(u64)
+    Compact
+    Reveal
+    InstallGit
+    AskHistory
+    Past(u64)
+    PauseField
+    MenuTick
+    Rename(u64)
+    Archive(u64)
+    NewTree(u64)
+    CloseOverlay
+    ClearQuery
+    AimLine(u64)
+    PickLine(u64)
+    PinFound(u64)
+    OpenHit(u64)
+    DetectCli
+    Notify
+    Guide
+    Archives
+    Context { chat: u64, tab: bool }
+    /// Le menu d'un projet, puis ce qu'on lui demande. Un serveur vient d'écrire.
+    Folder(str)
+    Project { path: str, act: menus.Act }
+    Served(u64)
+    Lift(u64)
+    Fold(str)
+    Sort
+    ReadAll
+    // L'accueil
+    Recents
+    Recent(u64)
+    Aim(u64)
+    ClearRecents
+    Write
+    CopyQueue
+    CopyDraft
+    /// Une image en grand : celles d'un message, ou du brouillon.
+    Look { entry: Option<u64>, index: u64 }
+    StepLook(bool)
+    CloseLook
+    Unattach(u64)
+    TakeNext
+    Listen
+    Pull(demande.Act)
+    PullNews(u64)
+    Tour(visite.Act)
+    /// Une fenêtre détachée se ferme.
+    Shut(u64)
+    Recovered
+    PickCli
+    /// Une fenêtre vient d'apparaître : elle prend le clavier sans attendre un clic.
+    Awake
+    /// Le geste suivant d'un essai (`UH_BLOOD_DEMO`).
+    Rehearse
+    // La rédaction
+    Send
+    Later
+    Stop
+    Voice
+    Attach
+    Models
+    Efforts
+    Shelf(u32)
+    TakeModel(u64)
+    Star(str)
+    SetEffort(str)
+    Providers
+    Access
+    SetAccess(str)
+    Voices
+    Voice_(str)
+    Complete(u64)
+    AimWord(u64)
+    // Le fil
+    Copy { entry: u64, block: Option<u64> }
+    Uncopy
+    Branches
+    Favorite
+    Retry
+    Plan(u64)
+    Group { entry: u64, open: bool }
+    Step(u64)
+    Tab { entry: u64, output: bool }
+    Whole(u64)
+    Browse(str)
+    Bottom
+    // La pastille
+    Turn(pastille.Kind)
+    Decide { chat: u64, yes: bool }
+    AimGate
+    Answer(u64)
+    Resume
+    ClearLimit
+    ClearError
+    Relaunch
+    KeepDraft
+    Hurry(u64)
+    Raise(u64)
+    EditQueued(u64)
+    DropQueued(u64)
+    HoldQueue
+    // Les agents
+    Arrived(u64)
+    Flush
+    Shell
+    ShellLate
+    Work(u64)
+    Errands(u64)
+    Sweep
+    // Raccourcis des autres volets
+    CloseView
+    Terminal
+    Review
+    QuickFile
+    FindProject
+    SaveCode
+    Mat
+    Nothing
+}
+
+/// Qui reçoit le clavier.
+@derive(Copy, Eq, Show)
+pub enum Focus { Draft, Models, Over, Code, Shell, Name, Note, Pull, Prefs(u8), None }
+
+/// L'historique des pages : revenir en arrière ne réveille jamais un agent.
+pub struct Route { pub past: Vec<Option<u64>> = [], pub future: Vec<Option<u64>> = [], moving: bool = false }
+pub fn Route.any(r: Route) -> bool { r.past.len() + r.future.len() > 0 }
+priv fn trail(mut v: Vec<Option<u64>>, at: Option<u64>) {
+    if v.len() > 0 && v[v.len() - 1] == at { return }
+    if v.len() >= 80 { let _ = try v.remove(0) }
+    v.push(at)
+}
+pub fn Route.visit(mut r: Route, old: Option<u64>, new: Option<u64>) {
+    if r.moving || old == new { return }
+    trail(mut r.past, old)
+    r.future.clear()
+}
+
+pub const HOME: u64 = 0xffffffffffffffff
+
+/// Une bulle : pour quelle zone, à partir de quand, et où était le pointeur.
+/// `muted` : un appui l'a écartée, elle ne revient qu'à la prochaine entrée dans la zone.
+pub struct Tip { pub id: u64, pub at: u64, pub muted: bool = false, pub x: f32 = 0.0, pub y: f32 = 0.0, pub shown: bool = false, pub text: str = "" }
+
+pub struct Desk {
+    pub chats: Vec<chat.Chat> = []
+    /// Fil affiché, ou `HOME`.
+    pub index: u64 = HOME
+    pub tabs: Vec<u64> = []
+    /// La fenêtre qui a la main, et l'état des autres. `solo` : un fil détaché, sans la barre latérale.
+    pub here: u64 = 1
+    pub solo: bool = false
+    pub others: Vec<Stage> = []
+    windowed: u64 = 0
+    /// Une autre fenêtre est recomposée en passant.
+    pub guest: bool = false
+    asking: bool = false
+    pub script: Vec<str> = []
+    /// Onglets masqués, avec leur place, le dernier à la fin.
+    pub closed: Vec<(u64, u64)> = []
+    pub route: Route = Route {}
+    pub collapsed: Vec<str> = []
+    pub recent: Vec<str> = []
+    pub sidebar: bool = true
+    pub by_status: bool = false
+    pub archived: bool = false
+    pub field_paused: bool = false
+    pub mat: bool = false
+    pub left: f32 = 204.0
+    pub right: f32 = 360.0
+    pub welcome: draft.Draft
+    pub recents_open: bool = false
+    pub choice: u64 = 0
+    pub dragged: Option<u64> = .None
+    pub info: ui.WindowInfo = ui.WindowInfo { w: 1200.0, h: 790.0, focused: true }
+    pub host: u64 = 0
+    pub tree: toile.Tree = toile.Tree {}
+    pub page: cadre.Page = cadre.Page {}
+    pub stage: champ.Stage = champ.Stage {}
+    pub cli: Option<engine.Cli> = .None
+    /// Le CLI a été choisi à la main.
+    pub picked: bool = false
+    pub notice: str = ""
+    pub warning: str = ""
+    /// L'espace vient de la copie de secours.
+    pub recovered: bool = false
+    pub clock: u64 = 0
+    pub now: u64 = 0
+    /// Décalage du fuseau, en secondes.
+    pub zone: i64 = 0
+    pub home: str = ""
+    pub dir: str = ""
+    pub accent: u64 = 0
+    pub base: u64 = 0
+    /// Largeur de lecture choisie.
+    pub column: f32 = 686.0
+    pub style: apparence.Interface = apparence.Interface {}
+    pub keys: Vec<(str, str)> = []
+    pub library: modeles.Library = modeles.Library {}
+    pub models: Option<modeles.Panel> = .None
+    pub access: str = "full"
+    pub access_open: bool = false
+    pub voices: bool = false
+    pub viewer: Option<images.Viewer> = .None
+    pub tour: Option<visite.Tour> = .None
+    /// Le verre d'Apple est en place sous l'onglet actif.
+    pub glass: bool = false
+    pub focus: Focus = .Draft
+    pub focused: bool = false
+    pub voice: Option<voix.Session> = .None
+    pub details: bool = true
+    pub details_over: bool = false
+    card: bool = false
+    pub edge: Option<Edge> = .None
+    pub doc_drag: Option<u64> = .None
+    pub consent: Option<bool> = .None
+    pub shell: pipe.Link
+    pub shell_path: Option<str> = .None
+    pub vars: Vec<(str, str)> = []
+    pub floor: i32 = 40
+    pub started: u64 = 0
+    pub assets: str = ""
+    pub dirty: Option<u64> = .None
+    /// Une vraie fenêtre, dont on attend les vraies mesures.
+    pub live: bool = false
+    /// Peut agir hors de l'application : navigateur, presse-papiers, boîtes du système, réseau. Jamais
+    /// pendant un essai.
+    pub free: bool = false
+    /// La fenêtre ouverte par-dessus tout, et le moment de la dernière frappe.
+    pub over: Option<palette.Overlay> = .None
+    pub sought: u64 = 0
+    pub prefs: Option<reglages.Panel> = .None
+    pub roles: Vec<equipe.Role> = []
+    pub suggest: bool = true
+    /// Modèles qui n'ont pas su suggérer de réponse, et depuis quand.
+    pub weary: Vec<(str, u64)> = []
+    pub alerts: bool = true
+    pub accounts: Vec<quotas.Account> = []
+    pub accounts_known: bool = false
+    pub board: quotas.Board = quotas.Board {}
+    /// Une navigation vient de quitter les réglages.
+    leaving: bool = false
+    pub menu: Option<menus.Open> = .None
+    pub notify: bool = false
+    pub jobs: Vec<taches.Job> = []
+    pub errands: Vec<Errand> = []
+    pub serial: u64 = 0
+    pub git: str = "/var/empty/git"
+    /// Le logo de chaque projet qui en a un : le nom de sa copie, d'après celui de son dossier.
+    pub logos: Map<u64, str> = Map.new<u64, str>()
+    /// Le nom et la place choisis pour certains projets, et les serveurs lancés d'ici.
+    pub projects: Vec<vault.Project> = []
+    pub servers: Vec<serveur.Server> = []
+    /// GitHub CLI, et les projets qu'il connaît déjà.
+    pub gh: str = ""
+    pub repos: Vec<ouvrier.Known> = []
+    priv writable: bool = false
+    priv held: Option<(u64, f32, f32)> = .None
+    /// Clics du dernier appui, et sélection de texte en cours.
+    clicks: u32 = 1
+    writing: bool = false
+    /// Page pour laquelle la hauteur du brouillon a été mesurée.
+    sized: u64 = 0
+    /// La bulle d'aide en attente, puis montrée.
+    pub tip: Option<Tip> = .None
+}
+
+pub fn Desk.new() -> Desk { Desk { welcome: draft.Draft.linked(""), shell: pipe.Link.none() } }
+
+pub fn Desk.at(d: Desk) -> Option<u64> { if d.index < d.chats.len() { .Some(d.index) } else { .None } }
+pub fn Desk.in_settings(d: Desk) -> bool { d.prefs is .Some(_) }
+pub fn Desk.in_control(d: Desk) -> bool { d.over is .Some(o) && o.kind == .Control }
+/// Le dossier privé des discussions.
+pub fn Desk.talks(d: Desk) -> str { "${d.dir}/discussions" }
+
+priv fn stir(mut d: Desk) { if d.dirty is .None { d.dirty = .Some(d.now) } }
+
+// ---------------------------------------------------------------------------------- Démarrage
+
+const SWEEP: str = """
+    cd "$$1" 2>/dev/null || exit 0
+    [ -d pasted ] && /usr/bin/find pasted -maxdepth 1 -type f -mtime +7 -delete
+    [ -d sites ] && /usr/bin/find sites -maxdepth 1 -type f -name '*.png' -mtime +30 -delete
+    [ -d pictures ] && /usr/bin/find pictures -mindepth 2 -maxdepth 2 -type f -mtime +60 -delete && /usr/bin/find pictures -mindepth 1 -maxdepth 1 -type d -empty -delete
+    exit 0
+    """
+
+fn tick() -> u64 needs { ui.WindowHost, std.sys.Clock } {
+    let t = ui.WindowHost.now_ns()
+    if t > 0 { t } else { std.sys.Clock.now() }
+}
+fn unix() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn Desk.start(mut d: Desk) needs { World } {
+    d.now = tick()
+    d.clock = unix()
+    d.home = std.sys.Env.var("HOME") ?? "/"
+    d.dir = vault.folder()
+    d.tree.keep.photos.folder = "${d.dir}/sites"
+    d.cli = engine.find(d.dir)
+    d.picked = engine.chosen(d.dir)
+    match vault.read(d.dir) {
+        .Ok(got) => {
+            d.writable = true
+            d.recovered = got.1
+            let space = got.0.clone()
+            if space.entries.len() == 0 && !(std.sys.Fs.exists("${d.dir}/workspace.json") ?? false) {
+                let perso = "${d.home}/Library/Application Support/Unharnessed Perso"
+                let old = std.sys.Fs.read_text("$perso/workspace.json") ?? ""
+                if vault.import(old) is .Some(s) { space = s.clone(); d.dirty = .Some(d.now); vault.adopt(perso, d.dir, s) }
+            }
+            d.restore(space)
+        }
+        .Err(why) => d.warning = "Sauvegarde désactivée · espace illisible"
+    }
+    d.recent = vault.recents(d.dir)
+    d.started = d.now
+    d.vars = std.sys.Env.vars()
+    d.library = modeles.load(d.dir)
+    d.roles = equipe.load(d.dir)
+    let (style, keys) = apparence.load(d.dir)
+    d.style = style.clone()
+    d.keys = keys.clone()
+    d.dress()
+    d.zone = natif.Mac.zone(d.clock.to_i64())
+    visite.first(mut d)
+    check_accounts(mut d)
+    // Une application ouverte depuis le Finder n'a presque pas de PATH : le terminal connaît le bon.
+    let vars: Vec<str> = []
+    for (k, v) in d.vars { vars.push("$k=$v") }
+    let link = try pipe.Link.open(std.sys.Env.var("SHELL") ?? "/bin/zsh", engine.shell_question(), d.home, vars)
+    match move link { .Ok(l) => d.shell = move l, .Err(_) => d.shell_path = .Some("") }
+    taches.start(mut d, .Tools, "/bin/sh", ["-c", git.FIND], d.home)
+    // Des copies devenues inutiles : images collées, vignettes d'anciens fils, logos à relire.
+    taches.start(mut d, .Quiet(""), "/bin/sh", ["-c", SWEEP, "uh", d.dir.clone()], d.home)
+    blason.start(mut d)
+}
+
+/// Applique l'apparence choisie.
+pub fn Desk.dress(mut d: Desk) {
+    d.accent = apparence.accent(d.style)
+    d.base = apparence.base(d.style)
+    d.column = apparence.column(d.style)
+}
+
+priv fn shell_ready(mut d: Desk, path: str) needs { World } {
+    d.shell.close()
+    d.shell_path = .Some(path.clone())
+    // `gh` se trouve parfois dans un dossier que seul le terminal connaît.
+    if d.gh == "" { taches.start(mut d, .Tools, "/bin/sh", ["-c", git.FIND], d.home) }
+    for i in 0..d.chats.len() { if d.chats[i].phase == .Waiting { agent.wake(mut d, i) } }
+}
+
+/// Prévient seulement quand la fenêtre n'est pas devant.
+pub fn Desk.call(d: Desk, i: u64, what: str) needs { ui.desktop.Host, natif.Mac } {
+    if d.info.focused || d.others.any({ s => s.info.focused }) || !d.free { return }
+    natif.Mac.attention()
+    if d.notify { post(d, what) }
+    let _ = i
+}
+
+pub fn Desk.restore(mut d: Desk, s: vault.Space) {
+    for e in s.entries { let c = chat.open(e); c.panel.restore(e.layout, e.tab); d.chats.push(move c) }
+    d.left = s.left.to_f32()
+    d.right = s.right.to_f32()
+    d.sidebar = s.sidebar
+    d.collapsed = s.collapsed.clone()
+    d.by_status = s.by_status
+    d.field_paused = s.field_paused
+    d.mat = s.mat
+    d.access = s.access.clone()
+    d.suggest = !s.no_suggestions
+    d.alerts = !s.no_quota_alerts
+    d.board.sent = s.quota_sent.clone()
+    d.projects = s.projects.clone()
+    d.welcome = draft.Draft.linked(s.welcome)
+    if s.selected is .Some(i) && i < d.chats.len() && !d.chats[i].meta.archived { d.index = i }
+    for i in s.tabs { if i < d.chats.len() && !d.chats[i].meta.archived && !d.tabs.contains(i) { d.tabs.push(i) } }
+    if d.at() is .Some(i) && !d.tabs.contains(i) { d.tabs.push(i) }
+    for c in s.closed_tabs { if c.index < d.chats.len() && !d.chats[c.index].meta.archived && !d.tabs.contains(c.index) { d.closed.push((c.index, c.slot)) } }
+}
+
+pub fn Desk.save(mut d: Desk) needs { std.sys.Fs } {
+    d.dirty = .None
+    if !d.writable { return }
+    let s = vault.Space { left: d.left.to_f64(), right: d.right.to_f64(), sidebar: d.sidebar, collapsed: d.collapsed.clone(), selected: d.at(), welcome: d.welcome.text.clone(), tabs: d.tabs.clone(), by_status: d.by_status, access: d.access.clone(), field_paused: d.field_paused, mat: d.mat, no_suggestions: !d.suggest, no_quota_alerts: !d.alerts, quota_sent: d.board.sent.clone(), projects: d.projects.clone() }
+    // La fenêtre principale, avec les fils des autres dans ses onglets.
+    for w in d.others {
+        if w.win == MAIN { s.selected = if w.index < d.chats.len() { .Some(w.index) } else { .None }; s.sidebar = w.sidebar; s.tabs = w.tabs.clone() }
+    }
+    let shut = d.closed.clone()
+    for w in d.others { if w.win == MAIN { shut = w.closed.clone() } }
+    let away: Vec<u64> = if d.solo { d.tabs.clone() } else { [] }
+    for w in d.others { if w.solo { for i in w.tabs { away.push(i) } } }
+    for i in away { if !s.tabs.contains(i) { s.tabs.push(i); shut.retain { c => c.0 != i } } }
+    for (index, slot) in shut { s.closed_tabs.push(vault.Closed { index, slot }) }
+    for c in d.chats {
+        let e = c.saved.clone()
+        e.id = c.id.clone()
+        e.meta = c.meta.clone()
+        e.meta.unread = c.unread
+        e.draft = c.draft.text.clone()
+        e.queue.clear()
+        e.queue_files.clear()
+        for q in c.queue.items { e.queue.push(q.text.clone()); e.queue_files.push(q.files.clone()) }
+        e.dock = c.dock
+        e.tab = c.panel.name()
+        e.layout = c.panel.saved()
+        s.entries.push(move e)
+    }
+    d.warning = if vault.write(d.dir, s) { "" } else { "Échec de sauvegarde locale" }
+}
+
+pub fn Desk.leave(mut d: Desk) needs { World } {
+    voix.end(mut d)
+    d.save()
+    serveur.leave(mut d)
+    d.shell.close()
+    for i in 0..d.chats.len() { relais.close(mut d, i) }
+    for c in mut d.chats { c.link.close(); c.thread.pull.link.close(); c.panel.close() }
+    for j in mut d.jobs { j.link.close() }
+    for e in mut d.errands { e.client.close() }
+    let old = std.mem.take(mut d.prefs)
+    if move old is .Some(p) { p.client.close() }
+}
+
+// ---------------------------------------------------------------------------------- Navigation
+
+/// Montre une page sans toucher aux agents.
+priv fn show(mut d: Desk, at: Option<u64>) {
+    // L'accueil appartient à la fenêtre principale.
+    if at is .None && d.solo { let w = d.here; rejoin(mut d, w); return }
+    d.route.visit(d.at(), at)
+    d.recents_open = false
+    d.over = .None
+    d.models = .None
+    d.leaving = d.prefs is .Some(_)
+    d.access_open = false
+    d.consent = .None
+    d.focus = .Draft
+    d.archived = false
+    d.index = at ?? HOME
+    if at is .Some(i) {
+        d.closed.retain { c => c.0 != i }
+        if !d.tabs.contains(i) { d.tabs.push(i) }
+        d.collapsed.retain { p => p != d.chats[i].path }
+        d.chats[i].browsing = false
+        d.chats[i].meta.archived = false
+        d.chats[i].unread = false
+    }
+    stir(mut d)
+}
+
+/// Masque un onglet : rien n'est archivé, et un travail en cours continue.
+priv fn hide(mut d: Desk, i: u64) {
+    if d.solo && d.tabs.len() == 1 && d.tabs[0] == i { let w = d.here; rejoin(mut d, w); return }
+    let slot: Option<u64> = .None
+    for k in 0..d.tabs.len() { if d.tabs[k] == i { slot = .Some(k) } }
+    let .Some(n) = slot else { return }
+    let _ = try d.tabs.remove(n)
+    d.closed.retain { c => c.0 != i }
+    if d.closed.len() >= 20 { let _ = try d.closed.remove(0) }
+    d.closed.push((i, n))
+    if d.index == i {
+        let next: Option<u64> = if d.tabs.len() > 0 { .Some(d.tabs[std.num.min<u64>(n, d.tabs.len() - 1)]) } else { .None }
+        if next is .Some(k) && !d.chats[k].asleep() { show(mut d, next) } else { show(mut d, .None) }
+    }
+    stir(mut d)
+}

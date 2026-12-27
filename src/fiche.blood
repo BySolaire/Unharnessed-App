@@ -1,0 +1,99 @@
+/// La fiche du projet : dossier, branche, changements, contexte et coût. Rien n'est estimé ici.
+namespace fiche
+
+pub const WIDTH: f32 = 218.0
+
+priv fn soft(mut t: toile.Tree, text: str, ink: u32 = look.DIM, tight: bool = true) { t.text(text, toile.Type { size: 12.5, ink, cut: !tight }, if tight { toile.Box {} } else { toile.Box { soft: true } }) }
+
+priv fn entry(icon: u32, m: Option<desk.Msg>, tip: str, mut t: toile.Tree, body: |mut toile.Tree| -> ()) {
+    t.row(toile.Box { h: 29.0, ml: -6.0, mr: -6.0, px: 6.0, gap: 9.0, radius: 7.0, hover: if m is .Some(_) { 0xffffff0c } else { 0 } }) { mut t =>
+        if m is .Some(a) { t.on(a.clone()) }
+        if tip != "" { t.tip(tip) }
+        t.icon(icon, 15.0, look.SOFT)
+        body(mut t)
+    }
+}
+
+priv fn name(mut t: toile.Tree, text: str) { t.text(text, toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 }) }
+priv fn rule(mut t: toile.Tree) { t.rect(toile.Box { h: 1.0, ml: -12.0, mr: -12.0, mt: 7.0, mb: 7.0, bg: 0xffffff12 }) }
+
+/// Lignes ajoutées et retirées, exactes si elles tiennent à côté de `label`. La fiche ne s'élargit
+/// pas : au-delà, « +3,9 k » et « −11 k », avec le compte exact au survol.
+priv fn lines(f: git.Facts, label: str, mut k: toile.Keep) -> (str, str) needs { prose.Ruler } {
+    let plus = "+${f.plus}"
+    let minus = "−${f.minus}"
+    // Sans le bord et les marges de la fiche, l'icône et les espaces.
+    let room = WIDTH - 26.0 - 15.0 - 24.0 - std.f32.ceil(k.width(label, 12.5, 0))
+    if std.f32.ceil(k.width(plus, 12.5, 0)) + std.f32.ceil(k.width(minus, 12.5, 0)) <= room { return (plus, minus) }
+    ("+${brief(f.plus)}", "−${brief(f.minus)}")
+}
+
+/// À partir de 10 000, les dixièmes ne tiendraient pas non plus.
+priv fn brief(n: u64) -> str {
+    let step: u64 = if n < 10_000 { 1 } else { 1000 }
+    compte.short((n + step / 2) / step * step).replace(" ", "\u{202f}")
+}
+
+pub fn view(d: desk.Desk, i: u64, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    let f = c.facts.clone()
+    t.col(toile.Box { id: toile.name("fiche"), w: WIDTH, px: 12.0, py: 8.0, radius: 13.0, rim: 0xffffff1c, bg: 0x202022ff, shadow: 2, block: true, rise: 6.0, rise_ms: 190.0 }) { mut t =>
+        t.row(toile.Box { h: 30.0, gap: 9.0 }) { mut t =>
+            if !blason.paint(d, c.path, 15.0, mut t) { t.icon(icones.FOLDER, 15.0, look.SOFT) }
+            t.text(projets.name(d, c.path), toile.Type { size: 13.0, face: ui.FACE_SEMIBOLD, cut: true }, toile.Box { flex: 1.0 })
+            t.row(toile.Box { w: 24.0, h: 24.0, radius: 7.0, justify: .Center, hover: 0xffffff14 }) { mut t => t.on(.Reveal); t.tip("Ouvrir dans le Finder"); t.icon(icones.EXTERNAL, 17.0, look.SOFT) }
+        }
+        rule(mut t)
+        if f.repository {
+            entry(icones.BRANCH6, .Some(.Branches), "", mut t) { mut t => name(mut t, f.branch); if f.worktree { soft(mut t, "worktree") } }
+            let label = "Changements"
+            let exact = if f.files == 0 { "" } else { "+${palette.number(f.plus)} −${palette.number(f.minus)} · ${f.files} fichier${if f.files > 1 { "s" } else { "" }}" }
+            entry(icones.DIFF, .Some(.Review), exact, mut t) { mut t =>
+                name(mut t, label)
+                if f.files == 0 { soft(mut t, "Aucun") } else {
+                    let (plus, minus) = lines(f, label, mut t.keep)
+                    t.row(toile.Box { gap: 6.0 }) { mut t =>
+                        soft(mut t, plus, 0x5fce95ff)
+                        soft(mut t, minus, if f.minus > 0 { 0xf08a8aff } else { look.DIM })
+                    }
+                }
+            }
+        } else if git.has(d) { entry(icones.FOLDER, .None, "", mut t) { mut t => soft(mut t, "Hors dépôt Git") } } else {
+            entry(icones.BRANCH6, .Some(.InstallGit), "", mut t) { mut t => name(mut t, "Installer Git"); soft(mut t, "pour la revue") }
+        }
+        let pending = revue.pending(c)
+        if pending > 0 { entry(icones.CHECK, .Some(.Review), "", mut t) { mut t => name(mut t, "Dernier tour"); soft(mut t, "$pending à revoir", look.ICE) } }
+        entry(icones.TERM, .Some(.Terminal), "", mut t) { mut t => name(mut t, "Terminal"); bouts.keycap(mut t, "⌃ `") }
+        if serveur.of(d, c.path) is .Some(s) {
+            let words = match s.state(d.now) { .Ready => s.place(), .Starting => "démarre…", .Halting => "s’arrête…", .Quiet => "en marche", .Ended => "arrêté" }
+            entry(icones.WORLD, .Some(.Project { path: c.path.clone(), act: .Output }), "Voir le serveur", mut t) { mut t => name(mut t, "Serveur"); soft(mut t, words) }
+        }
+        if c.window > 0 && c.tokens > 0 {
+            let part = std.num.min<f32>(c.tokens.to_f32() / c.window.to_f32(), 1.0)
+            let hint = "${palette.number(c.tokens)} / ${palette.number(c.window)} jetons"
+            if c.usage.reusable > 0 { hint.push(" · ${c.usage.cached * 100 / c.usage.reusable} % relus depuis le cache") }
+            if c.usage.saved > 0.0 { hint.push(" · ${palette.money(c.usage.saved)} économisés") }
+            rule(mut t)
+            entry(icones.GAUGE, .None, hint, mut t) { mut t =>
+                t.text("Contexte", toile.Type { size: 12.5 })
+                t.row(toile.Box { flex: 1.0, h: 3.0, radius: 1.5, bg: 0xffffff1c }) { mut t =>
+                    let at = t.keep.slide(toile.name("contexte", i), part, 420.0)
+                    t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: std.num.max<f32>(at * (WIDTH - 178.0), 0.0), h: 3.0, radius: 1.5, bg: if part > 0.85 { 0xf2a55cff } else { look.TEXT } })
+                }
+                soft(mut t, "${(part * 100.0 + 0.5).to_u64()} %")
+                t.row(toile.Box { w: 22.0, h: 22.0, radius: 6.0, justify: .Center, hover: 0xffffff14, fade: if c.ready() { 1.0 } else { 0.4 } }) { mut t => t.on(.Compact); t.tip("Condenser le contexte"); t.icon(icones.COMPACT, 17.0, look.SOFT) }
+            }
+        }
+        quotas.card(d, c, mut t)
+        if c.usage.cost is .Some(x) && x > 0.0 { entry(icones.CLOCK, .None, "", mut t) { mut t => name(mut t, if c.usage.billed { "Coût facturé" } else { "Coût estimé" }); soft(mut t, palette.money(x)) } }
+    }
+}
+
+test "la carte raccourcit les grands nombres de lignes au lieu de couper son libellé" {
+    assert brief(999) == "999" && brief(3900) == "3,9\u{202f}k" && brief(11_205) == "11\u{202f}k" && brief(24_683) == "25\u{202f}k" && brief(999_600) == "1\u{202f}M"
+    provide { prose.Ruler.Even } {
+        let k = toile.Keep {}
+        assert lines(git.Facts { plus: 4, minus: 3, files: 2 }, "Changements", mut k) == ("+4", "−3")
+        assert lines(git.Facts { plus: 124_683, minus: 111_205, files: 3 }, "Changements", mut k) == ("+125\u{202f}k", "−111\u{202f}k")
+    }
+}

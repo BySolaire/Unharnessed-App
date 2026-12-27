@@ -1,0 +1,24 @@
+/// Unharnessed en Blood : une version native, dans un autre langage, de l'application Perso.
+Package {
+    name: "atelier"
+    version: "0.2.5"
+    entry: "uh.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["uh_*"]
+        macos: Link {
+            c_sources: ["natif/fenetre.m", "natif/dictee.m"]
+            c_flags: ["-fobjc-arc", "-Wall"]
+            frameworks: ["AppKit", "Foundation", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "Speech"]
+        }
+    }
+}

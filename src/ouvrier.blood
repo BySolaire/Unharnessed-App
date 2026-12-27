@@ -1,0 +1,268 @@
+/// L'assistant des pull requests : l'application se relance avec `--pr`, lit sa demande sur l'entrée, puis
+/// enchaîne ses commandes Git et `gh`. Il raconte chaque étape sur une ligne ; la fenêtre n'attend jamais.
+namespace ouvrier
+
+/// Une étape reste assez longtemps pour être lue, même quand Git met une milliseconde.
+const READ: u64 = 620_000_000
+
+/// Une étape visible. `n` compte des fichiers ou des commits, `name` est une branche.
+@derive(Eq, std.Json)
+pub struct Step { pub kind: str = "", pub name: str = "", pub n: u64 = 0 }
+
+priv fn many(n: u64, one: str, more: str) -> str { if n == 1 { "1 $one" } else { "$n $more" } }
+pub fn Step.text(s: Step) -> str {
+    match s.kind {
+        "branch" => "Création de la branche ${s.name}"
+        "commit" => "Commit de ${many(s.n, "fichier", "fichiers")}"
+        "push" => if s.n == 0 { "Envoi vers GitHub" } else { "Envoi de ${many(s.n, "commit", "commits")}" }
+        "open" => "Ouverture de la pull request"
+        "fetch" => "Récupération de ${s.name}"
+        "check" => "Vérification de la fusion"
+        "join" => "Fusion de ${s.name} dans la branche"
+        "settle" => "Résolution des conflits"
+        "seal" => "Enregistrement de la fusion"
+        "merge" => "Fusion dans ${s.name}"
+        _ => ""
+    }
+}
+
+@derive(std.Json)
+pub struct Text { pub title: str = "", pub branch: str = "", pub commit: str = "", pub body: str = "" }
+
+/// Un projet déjà connu de GitHub, ou déjà refusé : `repo` est alors vide.
+@derive(std.Json)
+pub struct Known { pub slug: str, pub repo: Option<github.Repo> = .None, pub at: u64 = 0 }
+
+@derive(std.Json)
+pub struct Job {
+    pub what: str
+    pub path: str = ""
+    pub base: str = ""
+    /// Il est temps de redemander son état à GitHub.
+    pub due: bool = false
+    pub local: Option<depot.Local> = .None
+    pub pull: Option<github.Pull> = .None
+    pub known: Vec<Known> = []
+    pub text: Text = Text {}
+    pub method: github.Method = .Merge
+}
+
+@derive(std.Json)
+pub struct News {
+    pub kind: str
+    pub local: Option<depot.Local> = .None
+    pub known: Option<Known> = .None
+    pub pull: Option<github.Pull> = .None
+    pub graph: Option<graphe.Graph> = .None
+    pub conflicts: Vec<depot.Conflict> = []
+    pub step: Step = Step {}
+    pub files: Vec<str> = []
+    pub text: str = ""
+}
+
+pub bundle World = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+
+priv fn say(n: News) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${std.json.encode(n)}\n") }
+
+/// L'étape en cours, pour la laisser lire.
+struct Work { began: u64 = 0 }
+priv fn Work.pause(mut w: Work) needs { std.sys.Clock } {
+    if w.began > 0 { let spent = std.sys.Clock.now().saturating_sub(w.began); if spent < READ { std.sys.Clock.sleep(std.time.millis(((READ - spent) / 1_000_000).to_i64())) } }
+    w.began = 0
+}
+priv fn Work.step(mut w: Work, kind: str, name: str = "", n: u64 = 0) needs { std.sys.Clock, std.sys.Stdio } {
+    w.pause()
+    say(News { kind: "step", step: Step { kind: kind.clone(), name: name.clone(), n } })
+    w.began = std.sys.Clock.now()
+}
+
+priv fn look(path: str, base: str) -> Option<depot.Local> needs { World } {
+    let l = depot.local(path, base)
+    if l is .Some(x) { say(News { kind: "graph", graph: .Some(depot.graph(x)) }) }
+    say(News { kind: "look", local: l.clone() })
+    l
+}
+
+/// L'état de la fusion, après un changement de la branche ou de sa base.
+priv fn compare(mut w: Work, l: depot.Local, number: u64) -> str needs { World } {
+    w.step("fetch", l.base)
+    let why = depot.fetch(l.root, l.base)
+    if why != "" { return why }
+    let _ = look(l.root, l.base)
+    w.step("check")
+    match depot.conflicts(l.root, l.base) { .Ok(list) => say(News { kind: "conflicts", conflicts: list.clone() }), .Err(e) => return e.clone() }
+    let a = github.numbered(l.slug, number)
+    if a.why != "" { return a.why }
+    say(News { kind: "pull", pull: a.pull.clone() })
+    ""
+}
+
+priv fn publish(mut w: Work, j: Job) -> str needs { World } {
+    let .Some(shown) = j.local else { return "Dépôt illisible" }
+    let .Some(now) = depot.local(j.path, shown.base) else { return "Dépôt illisible" }
+    if now.branch != shown.branch || now.files != shown.files || now.merging {
+        say(News { kind: "look", local: .Some(now.clone()) })
+        return "Les fichiers ont changé entre-temps : vérifie la liste"
+    }
+    let branch = now.branch.clone()
+    if now.on_base() {
+        branch = depot.unique(now, j.text.branch)
+        w.step("branch", branch)
+        let why = depot.branch(now.root, branch)
+        if why != "" { return why }
+        let _ = look(now.root, now.base)
+    }
+    let count = now.unsent
+    if now.files.len() > 0 {
+        w.step("commit", "", now.files.len())
+        let why = depot.commit(now.root, now.files, j.text.commit)
+        if why != "" { return why }
+        let _ = look(now.root, now.base)
+        count += 1
+    }
+    if count > 0 || !now.published {
+        w.step("push", "", count)
+        let why = depot.push(now.root, branch)
+        if why != "" { return why }
+    }
+    let number = if j.pull is .Some(p) { p.number } else { 0 }
+    if number == 0 {
+        w.step("open")
+        match github.create(now.slug, now.base, branch, j.text.title, j.text.body) { .Ok(n) => number = n, .Err(e) => return e.clone() }
+        let a = github.numbered(now.slug, number)
+        if a.why != "" { return a.why }
+        say(News { kind: "pull", pull: a.pull.clone() })
+    }
+    compare(mut w, now, number)
+}
+
+priv fn seal(mut w: Work, l: depot.Local, number: u64) -> str needs { World } {
+    w.step("seal")
+    if depot.merging(l.root) {
+        let why = depot.seal(l.root, depot.unmerged(l.root), "Merge branch '${l.base}' into ${l.branch}")
+        if why != "" { return why }
+    } else {
+        match depot.conflicts(l.root, l.base) { .Ok(list) => if list.len() > 0 { return "La fusion a été abandonnée" }, .Err(e) => return e.clone() }
+    }
+    let _ = look(l.root, l.base)
+    w.step("push", "", 1)
+    let why = depot.push(l.root, l.branch)
+    if why != "" { return why }
+    compare(mut w, l, number)
+}
+
+/// Commence la fusion de la base. Vrai quand l'agent doit prendre la suite.
+priv fn join(mut w: Work, l: depot.Local, number: u64, mut why: str) -> bool needs { World } {
+    w.step("fetch", l.base)
+    why = depot.fetch(l.root, l.base)
+    if why != "" { return false }
+    w.step("join", l.base)
+    why = depot.merge(l.root, l.base)
+    if why != "" { return false }
+    let _ = look(l.root, l.base)
+    let files = depot.unmerged(l.root)
+    // La base a encore changé, et il ne reste rien à régler.
+    if files.len() == 0 { why = seal(mut w, l, number); return false }
+    w.pause()
+    say(News { kind: "joined", files })
+    true
+}
+
+priv fn merge(mut w: Work, l: depot.Local, p: github.Pull, method: github.Method) -> str needs { World } {
+    w.step("merge", p.base)
+    let why = github.merge(l.slug, p, method)
+    if why != "" { return why }
+    // GitHub répond avant que sa propre page soit à jour.
+    for wait in [0u64, 1, 2, 4] {
+        std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
+        let a = github.numbered(l.slug, p.number)
+        if a.why != "" { return a.why }
+        if a.pull is .Some(q) && q.fate == .Merged {
+            say(News { kind: "pull", pull: a.pull.clone() })
+            let _ = depot.fetch(l.root, l.base)
+            return ""
+        }
+    }
+    "GitHub a accepté la fusion, mais ne la montre pas encore"
+}
+
+/// Un coup d'œil, sans rien changer.
+priv fn watch(j: Job) needs { World } {
+    let l = depot.local(j.path, j.base)
+    let known: Option<Known> = .None
+    if l is .Some(x) {
+        for k in j.known { if k.slug == x.slug { known = .Some(k.clone()) } }
+        if known is .None { known = .Some(Known { slug: x.slug.clone(), repo: github.repo(x.slug) }) }
+        if known is .Some(k) && k.repo is .Some(r) && r.base != x.base { l = depot.local(j.path, r.base) }
+    }
+    say(News { kind: "look", local: l.clone(), known: known.clone() })
+    let .Some(l) = l else { return }
+    if !l.published || l.on_base() { return }
+    let pull: Option<github.Pull> = if j.pull is .Some(p) && p.branch == l.branch { j.pull.clone() } else { .None }
+    if j.due {
+        let a = github.latest(l.slug, l.branch)
+        if a.why != "" { return }
+        say(News { kind: "pull", pull: a.pull.clone() })
+        pull = a.pull.clone()
+    }
+    let .Some(p) = pull else { return }
+    if p.fate != .Open {
+        if p.merged != "" && p.head == l.head { say(News { kind: "graph", graph: .Some(depot.graph_before(l, p.merged)) }) }
+        return
+    }
+    say(News { kind: "graph", graph: .Some(depot.graph(l)) })
+    if l.merging { return }
+    let found = match depot.conflicts(l.root, l.base) { .Ok(list) => list.clone(), .Err(_) => [] }
+    if found.len() == 0 && p.dirty && j.due {
+        // GitHub connaît des commits plus récents de la base.
+        let _ = depot.fetch(l.root, l.base)
+        found = match depot.conflicts(l.root, l.base) { .Ok(list) => list.clone(), .Err(_) => [] }
+    }
+    say(News { kind: "conflicts", conflicts: found })
+}
+
+pub fn run() needs { World } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(16_777_216)
+    let .Some(bytes) = raw else { return }
+    let j = std.json.decode<Job>(std.text.from_utf8_lossy(bytes.view_of())) catch { std.json.Bad { .. } => return }
+    if j.what == "look" { watch(j); return }
+    let .Some(l) = j.local else { return }
+    if j.what == "words" {
+        say(News { kind: "graph", graph: .Some(depot.graph(l)) })
+        say(News { kind: "words", text: depot.material(l) })
+        return
+    }
+    let w = Work {}
+    let number = if j.pull is .Some(p) { p.number } else { 0 }
+    let why = ""
+    match j.what {
+        "publish" => why = publish(mut w, j)
+        "seal" => why = seal(mut w, l, number)
+        "resume" => {
+            // Commencée plus tôt : on repart de ce qui reste dans les fichiers.
+            let files = depot.unmerged(l.root)
+            if depot.remaining(l.root, files).len() > 0 { say(News { kind: "joined", files }); return }
+            why = seal(mut w, l, number)
+        }
+        "join" => if join(mut w, l, number, mut why) { return }
+        "merge" => if j.pull is .Some(p) { why = merge(mut w, l, p, j.method) }
+        "abort" => {
+            w.step("check")
+            why = depot.abort(l.root)
+            let _ = look(l.root, l.base)
+            if depot.conflicts(l.root, l.base) is .Ok(list) { say(News { kind: "conflicts", conflicts: list.clone() }) }
+        }
+        _ => return
+    }
+    w.pause()
+    say(News { kind: "end", text: why })
+}
+
+test "une demande et ses nouvelles traversent le tube sans rien perdre" {
+    let j = Job { what: "publish", local: .Some(depot.Local { slug: "a/b", files: [depot.Change { path: "é \"x\"", new: true }] }), pull: .Some(github.Pull { number: 3, fate: .Merged, checks: [github.Check { name: "t", verdict: .Failed }] }), known: [Known { slug: "a/b", repo: .Some(github.Repo { base: "main", method: .Squash, writes: true }) }], method: .Rebase }
+    let k = std.json.decode<Job>(std.json.encode(j))?
+    assert k.local is .Some(l) && l.files[0].path == "é \"x\"" && k.pull is .Some(p) && p.fate == .Merged && p.checks[0].verdict == .Failed && k.method == .Rebase
+    assert k.known[0].repo is .Some(r) && r.method == .Squash
+    let n = std.json.decode<News>(std.json.encode(News { kind: "step", step: Step { kind: "push", n: 2 } }))?
+    assert n.step.text() == "Envoi de 2 commits" && n.local is .None
+}

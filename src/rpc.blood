@@ -1,0 +1,89 @@
+/// Un agent du CLI hors de tout fil : copier ou effacer une session, régler le CLI. On lui pose des
+/// questions, et chaque réponse revient avec l'étiquette donnée à sa question.
+namespace rpc
+
+pub struct Reply { pub tag: str, pub ok: bool, pub body: std.json.Value, pub why: str = "" }
+
+pub struct Client {
+    pub link: pipe.Link
+    serial: u64 = 1
+    ready: bool = false
+    /// Questions posées avant la fin de la présentation.
+    held: Vec<str> = []
+    open: Vec<(u64, str)> = []
+}
+
+pub fn Client.none() -> Client { Client { link: pipe.Link.none() } }
+pub fn Client.is_open(c: Client) -> bool { c.link.is_open() }
+pub fn Client.waiting(c: Client, tag: str) -> bool { c.open.any({ o => o.1 == tag }) }
+pub fn Client.idle(c: Client) -> bool { c.open.len() == 0 && c.held.len() == 0 }
+
+pub fn Client.begin(mut c: Client, move link: pipe.Link) needs { std.os.FdAtSys, std.os.Libc } {
+    c.link = move link
+    c.serial = 1
+    c.ready = false
+    c.open.clear()
+    c.held.clear()
+    say(mut c, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#)
+}
+
+priv fn say(mut c: Client, frame: str) needs { std.os.FdAtSys, std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(frame)
+    line.push_byte('\n')
+    c.link.send(line.view_of())
+}
+
+/// `params` est déjà du JSON.
+pub fn Client.call(mut c: Client, tag: str, method: str, params: str) needs { std.os.FdAtSys, std.os.Libc } {
+    c.serial += 1
+    c.open.push((c.serial, tag.clone()))
+    let frame = "{\"jsonrpc\":\"2.0\",\"id\":${c.serial},\"method\":\"$method\",\"params\":$params}"
+    if c.ready { say(mut c, frame) } else { c.held.push(frame) }
+}
+
+/// Une demande sans réponse attendue.
+pub fn Client.tell(mut c: Client, method: str, params: str) needs { std.os.FdAtSys, std.os.Libc } {
+    let frame = "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}"
+    if c.ready { say(mut c, frame) } else { c.held.push(frame) }
+}
+
+/// Ce qui est arrivé. Une annonce du CLI porte l'étiquette « ! » suivie de son nom.
+pub fn Client.pump(mut c: Client) -> (Vec<Reply>, bool) needs { std.os.FdAtSys, std.os.Libc } {
+    let out: Vec<Reply> = []
+    if !c.link.is_open() { return (move out, false) }
+    let open = c.link.pump()
+    let lines: Vec<Vec<u8>> = []
+    c.link.each { l => lines.push(l.to_vec()) }
+    for l in lines {
+        let v = std.json.Value.parse_bytes(l) catch { std.json.Bad { .. } => continue }
+        let method = acp.text_at(v, ["method"])
+        if method != "" {
+            if v.get_view("id") is .None && v.get_view("params") is .Some(p) { out.push(Reply { tag: "!$method", ok: true, body: p.to_owned() }) }
+            continue
+        }
+        let .Some(id) = acp.number_at(v, ["id"]) else { continue }
+        let bad = v.get_view("error")
+        if id == 1 {
+            if bad is .Some(e) { out.push(Reply { tag: "", ok: false, body: e.to_owned(), why: acp.reason(e) }); continue }
+            c.ready = true
+            let held = std.mem.take(mut c.held)
+            for h in held { say(mut c, h) }
+            continue
+        }
+        for k in 0..c.open.len() {
+            if c.open[k].0 != id { continue }
+            let (_, tag) = c.open.remove(k) ?? (0, "")
+            if bad is .Some(e) { out.push(Reply { tag, ok: false, body: e.to_owned(), why: acp.reason(e) }) } else if v.get_view("result") is .Some(r) { out.push(Reply { tag, ok: true, body: r.to_owned() }) }
+            break
+        }
+    }
+    (move out, open)
+}
+
+pub fn Client.close(mut c: Client) needs { std.os.Libc, std.sys.ProcSys } {
+    c.link.close()
+    c.open.clear()
+    c.held.clear()
+    c.ready = false
+}

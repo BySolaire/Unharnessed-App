@@ -1,0 +1,130 @@
+/// Couleurs, tailles et thèmes d'Unharnessed, repris de la version Rust (`look.rs`, `theme.rs`).
+/// Une couleur s'écrit `0xRRGGBBAA`.
+namespace look
+
+pub const BG: u32 = 0x1a1a1bff
+pub const RAISED: u32 = 0x222223ff
+pub const RAISED_2: u32 = 0x2a2a2cff
+pub const TEXT: u32 = 0xececeeff
+/// Texte à 74 % et à 56 % sur le fond.
+pub const SOFT: u32 = 0xb5b5b7ff
+pub const DIM: u32 = 0x909091ff
+pub const ICE: u32 = 0x86defcff
+pub const FROST: u32 = 0xe4f8ffff
+pub const AZURE: u32 = 0x3f9fecff
+pub const DANGER: u32 = 0xffa3a3ff
+pub const CLAUDE: u32 = 0xd97757ff
+pub const EDGE: u32 = 0x38383aff
+pub const WHITE: u32 = 0xffffffff
+/// La zone de rédaction : l'étage où l'on écrit, puis celui des réglages.
+pub const FIELD: u32 = 0x242426ff
+pub const STRIP: u32 = 0x1e1e20ff
+
+/// Texte d'aide d'un champ vide : 68 % sur le fond surélevé.
+pub const HINT: u32 = 0xaeaeb0ff
+
+/// Épaississement des textes, réglé sur la version Rust.
+pub const BOLD: f32 = 0.75
+
+/// La graisse moyenne : la version Rust retombe sur la normale, faute de trouver l'autre.
+pub const MEDIUM: u8 = 0
+
+/// Polices enregistrées au démarrage, en plus de celles du système.
+pub const FACE_BRAND: u8 = 16
+pub const FACE_ITALIC: u8 = 17
+pub const FACE_ICONS: u8 = 18
+pub const FACE_MENLO: u8 = 19
+
+pub fn c(rgba: u32) -> ui.Color { ui.Color.from_rgb(rgba >> 8, (rgba & 255).to_f32() / 255.0) }
+
+/// Ce qu'il faut poser à l'opacité `a` sur `bg` pour obtenir `out`.
+priv fn part(bg: f32, out: f32, a: f32) -> f32 {
+    if a <= 0.0 { 0.0 } else { std.num.clamp<f32>((out - bg * (1.0 - a)) / a, 0.0, 1.0) }
+}
+
+/// Une couleur transparente qui, sur `under`, donne le même résultat que dans la version Rust. La
+/// carte graphique mélange en lumière linéaire : un blanc à 8 % y paraît trois fois trop clair.
+pub fn glaze(rgba: u32, under: u32) -> ui.Color {
+    let alpha = (rgba & 255).to_f32() / 255.0
+    if alpha >= 1.0 { return c(rgba) }
+    let below = c(under | 255)
+    let want = c(toile.over(rgba, under | 255))
+    let a = alpha * 0.45
+    ui.Color { r: part(below.r, want.r, a), g: part(below.g, want.g, a), b: part(below.b, want.b, a), a }
+}
+
+// -------------------------------------------------------------------------------------- Thèmes
+
+priv fn hsl(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 255).to_f32() / 255.0
+    let g = ((rgb >> 8) & 255).to_f32() / 255.0
+    let b = (rgb & 255).to_f32() / 255.0
+    let max = std.num.max<f32>(r, std.num.max<f32>(g, b))
+    let min = std.num.min<f32>(r, std.num.min<f32>(g, b))
+    let l = (max + min) * 0.5
+    let d = max - min
+    if d == 0.0 { return (0.0, 0.0, l) }
+    let h = if max == r { turn((g - b) / d, 6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    (h * 60.0, d / (1.0 - (2.0 * l - 1.0).abs()), l)
+}
+
+/// Reste toujours positif d'une division.
+pub fn turn(v: f32, by: f32) -> f32 { v - std.f32.floor(v / by) * by }
+
+priv fn hex(h: f32, s: f32, l: f32) -> u32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let x = c * (1.0 - (turn(h / 60.0, 2.0) - 1.0).abs())
+    let (r, g, b): (f32, f32, f32) = match (h / 60.0).to_u32() % 6 {
+        0 => (c, x, 0.0)
+        1 => (x, c, 0.0)
+        2 => (0.0, c, x)
+        3 => (0.0, x, c)
+        4 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    let m = l - c * 0.5
+    (byte(r + m) << 16) | (byte(g + m) << 8) | byte(b + m)
+}
+/// Une couleur opaque depuis sa teinte en degrés, sa saturation et sa clarté.
+pub fn shade(hue: f32, saturation: f32, light: f32) -> u32 { (hex(hue, saturation, light) << 8) | 255 }
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp<f32>(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Teinte et force de chaque accent, en pour cent ; le premier garde la palette d'origine.
+pub const HUES: [(f32, f32); 7] = [(195.0, 100.0), (258.0, 92.0), (156.0, 62.0), (40.0, 92.0), (14.0, 88.0), (330.0, 78.0), (0.0, 0.0)]
+pub const ACCENTS: [(str, str); 7] = [("glacier", "Glacier"), ("lavande", "Lavande"), ("menthe", "Menthe"), ("ambre", "Ambre"), ("corail", "Corail"), ("rose", "Rose"), ("argent", "Argent")]
+/// Teinte, saturation en pour cent et décalage de clarté en millièmes de chaque fond.
+pub const GROUNDS: [(f32, f32, f32); 4] = [(0.0, 0.0, 0.0), (0.0, 0.0, -58.0), (226.0, 19.0, -6.0), (28.0, 9.0, -4.0)]
+pub const BASES: [(str, str); 4] = [("graphite", "Graphite"), ("noir", "Noir"), ("nuit", "Nuit"), ("terre", "Terre")]
+pub const SIZES: [(str, str, f32); 3] = [("compact", "Compact", 0.93), ("normal", "Normal", 1.0), ("grand", "Grand", 1.13)]
+pub const WIDTHS: [(str, str, f32); 3] = [("normal", "Lecture", 686.0), ("large", "Large", 860.0), ("maximum", "Très large", 1080.0)]
+
+/// La couleur d'origine, dans le thème choisi.
+pub fn tone(rgba: u32, accent: u64, base: u64) -> u32 {
+    if accent == 0 && base == 0 { return rgba }
+    (mapped(rgba >> 8, accent, base) << 8) | (rgba & 255)
+}
+
+priv fn mapped(rgb: u32, accent: u64, base: u64) -> u32 {
+    let (h, s, l) = hsl(rgb)
+    // Les éclats de glace et leurs fonds sombres. Les tons moyens de la même teinte appartiennent
+    // aux logos et aux icônes de fichiers, qui gardent leur couleur.
+    if s > 0.1 && h >= 184.0 && h <= 214.0 && (l < 0.3 || l > 0.7) {
+        if accent == 0 { return rgb }
+        let (hue, amount) = HUES[accent]
+        return hex(hue, s * amount * 0.01, l)
+    }
+    if s < 0.1 && l < 0.26 && base != 0 {
+        let (hue, tint, shift) = GROUNDS[base]
+        return hex(hue, tint * 0.01, std.num.max<f32>(l + shift * 0.001, 0.012))
+    }
+    rgb
+}
+
+test "la palette de base ne change pas, et un accent déplace la glace sans toucher aux textes" {
+    assert tone(ICE, 0, 0) == ICE
+    assert tone(ICE, 1, 0) != ICE && tone(ICE, 1, 0) & 255 == 255
+    assert tone(TEXT, 3, 0) == TEXT
+    assert tone(BG, 0, 1) != BG && tone(BG, 4, 0) == BG
+    assert tone(CLAUDE, 5, 2) == CLAUDE
+}

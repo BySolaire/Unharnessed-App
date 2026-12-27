@@ -1,0 +1,428 @@
+/// Les fenêtres au-dessus de l'interface, et ce que l'on fait d'un fil depuis son menu.
+namespace desk
+
+/// Ouvre une fenêtre par-dessus tout ; le brouillon reste où il est. `path` : le projet qu'elle concerne.
+priv fn lay(mut d: Desk, kind: palette.Kind, path: str = "") {
+    let _ = close_menus(mut d)
+    d.recents_open = false
+    let o = palette.Overlay { kind, path: path.clone(), query: draft.Draft.from("") }
+    if kind is .Rename(i) { o.query = draft.Draft.from(d.chats[i].title()); o.query.all() }
+    if kind == .Project { o.query = draft.Draft.from(projets.name(d, path)); o.query.all() }
+    if kind == .Finder { o.job = cherche.begin(d, "", false) }
+    d.tree.keep.scroll_to(palette.LIST, 0.0)
+    d.over = .Some(move o)
+    d.focus = if kind == .Control || kind == .Guide || kind == .Server { Focus.None } else { Focus.Over }
+}
+
+priv fn lift(mut d: Desk) -> bool {
+    if d.over is .None { return false }
+    d.over = .None
+    d.focus = if d.prefs is .Some(_) { Focus.Prefs(1) } else { Focus.Draft }
+    true
+}
+
+/// Le même raccourci ouvre et referme.
+priv fn flip(mut d: Desk, kind: palette.Kind) {
+    let was = d.over is .Some(o) && o.kind == kind
+    let _ = lift(mut d)
+    if !was { lay(mut d, kind) }
+}
+
+priv fn find(mut d: Desk, favorites: bool) {
+    if !(d.over is .Some(o) && o.kind == .Finder) { let _ = lift(mut d); lay(mut d, .Finder) }
+    if d.over is .Some(o) {
+        let q = o.query.text.clone()
+        let job = cherche.begin(d, q, favorites)
+        if d.over is .Some(p) { d.over = .Some(palette.Overlay { job: move job, index: 0, ..p.clone() }) }
+    }
+    d.sought = d.now
+    d.focus = .Over
+}
+
+priv fn seek(mut d: Desk, words: bool) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].asleep() { return }
+    let _ = lift(mut d)
+    lay(mut d, if words { palette.Kind.Words } else { palette.Kind.Files })
+    git.ask_files(mut d, i)
+    refine(mut d)
+}
+
+/// La recherche repart du début quand le texte change.
+priv fn refine(mut d: Desk) {
+    let .Some(old) = d.over else { return }
+    let o = old.clone()
+    o.index = 0
+    d.tree.keep.scroll_to(palette.LIST, 0.0)
+    d.sought = d.now
+    let q = o.query.text.trim()
+    if o.kind == .Finder {
+        let favorites = o.job.favorites
+        let rows = o.job.rows.clone()
+        o.job = cherche.begin(d, q, favorites)
+        // Les anciennes lignes restent en place, pâles, le temps de trouver les nouvelles.
+        if o.job.busy { o.stale = rows } else { o.stale.clear() }
+    }
+    if (o.kind == .Files || o.kind == .Words) && d.at() is .Some(i) {
+        o.hits.clear()
+        o.left.clear()
+        let need = cherche.fold(q)
+        let waiting = taches.running(d, .Files(i))
+        o.busy = waiting
+        o.hint = if o.kind == .Files { "Ouvrir rapidement" } else { "Texte sur disque · fichiers UTF-8 ≤ 256 Kio" }
+        if need.len() > 256 { o.hint = "Recherche limitée à 256 octets" } else if o.kind == .Files && !waiting {
+            let ranked: Vec<(u64, u64)> = []
+            for k in 0..d.chats[i].paths.len() {
+                let p = d.chats[i].paths[k].clone()
+                if need == "" { ranked.push((0, k)) } else if cherche.rank(need, std.path.file_name(p) ?? p, p) is .Some(s) { ranked.push((s, k)) }
+            }
+            ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+            for (_, k) in ranked { if o.hits.len() < 100 { o.hits.push(palette.Hit { path: d.chats[i].paths[k].clone() }) } }
+            if ranked.len() > 100 { o.hint = "Résultats partiels · affine la recherche" }
+        } else if o.kind == .Words && need != "" && !waiting { o.left = d.chats[i].paths.clone(); o.left.reverse(); o.busy = o.left.len() > 0; o.read = 0 }
+    }
+    d.over = .Some(move o)
+}
+
+/// Avance une recherche en cours, un peu à chaque image.
+priv fn advance(mut d: Desk) needs { World } {
+    let .Some(old) = d.over else { return }
+    if !(old.job.busy || old.busy) || d.now < d.sought + 100_000_000 { return }
+    let o = old.clone()
+    if o.job.busy {
+        cherche.advance(d, mut o.job, 8)
+        if !o.job.busy { o.stale.clear() }
+    }
+    if o.busy && o.kind == .Words && d.at() is .Some(i) {
+        let need = cherche.fold(o.query.text.trim())
+        let root = d.chats[i].path.clone()
+        let stop = std.sys.Clock.now() + 8_000_000
+        while o.left.len() > 0 && o.hits.len() < 100 && o.read < 33_554_432 {
+            let p = (try o.left.pop()).ok() ?? ""
+            let text = match disque.load(root, p) { .Ok(t) => t.clone(), .Err(_) => "" }
+            o.read += text.len()
+            if text != "" && cherche.fold(text).contains(need) {
+                let n: u64 = 0
+                for l in text.split("\n") {
+                    n += 1
+                    if o.hits.len() < 100 && cherche.fold(l).contains(need) { o.hits.push(palette.Hit { path: p.clone(), line: n, preview: prose.take(l.trim(), 130) }) }
+                }
+            }
+            if std.sys.Clock.now() > stop { break }
+        }
+        if o.left.len() == 0 || o.hits.len() >= 100 || o.read >= 33_554_432 {
+            o.busy = false
+            if o.left.len() > 0 { o.hint = "Résultats partiels · affine la recherche" }
+            o.left.clear()
+        }
+    }
+    d.over = .Some(move o)
+}
+
+priv fn aim(mut d: Desk, k: u64) { if d.over is .Some(o) && o.index != k { d.over = .Some(palette.Overlay { index: k, ..o.clone() }) } }
+
+priv fn step_over(mut d: Desk, down: bool) {
+    let .Some(o) = d.over else { return }
+    if o.kind == .Finder && o.job.busy { return }
+    let n = palette.count(d, o)
+    if n == 0 { return }
+    let k = if down { (o.index + 1) % n } else { (o.index + n - 1) % n }
+    let tall = palette.row_h(d, o)
+    aim(mut d, k)
+    d.tree.keep.reveal(palette.LIST, k.to_f32() * tall, tall)
+}
+
+priv fn pick_over(mut d: Desk, k: u64, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let .Some(old) = d.over else { return }
+    let o = old.clone()
+    if o.query.mark != "" { return }
+    match o.kind {
+        .Rename(i) => {
+            let name = o.query.text.replace("\n", " ").trim()
+            if name == "" { return }
+            d.chats[i].meta.name = prose.take(name, 96)
+            let _ = lift(mut d)
+            stir(mut d)
+        }
+        .Project => { name_project(mut d, o.path, o.query.text.replace("\n", " ").trim()); let _ = lift(mut d) }
+        .Finder => {
+            if o.job.busy || k >= o.job.rows.len() { return }
+            let f = o.job.rows[k].clone()
+            let _ = lift(mut d)
+            show(mut d, .Some(f.index))
+            if f.passage is .Some(p) {
+                if d.chats[f.index].asleep() || d.chats[f.index].thread.loading { d.chats[f.index].found = .Some(p.clone()) } else { d.seek_passage(f.index, p) }
+            }
+        }
+        .Files | .Words => if k < o.hits.len() {
+            let h = o.hits[k].clone()
+            let _ = lift(mut d)
+            open_at(mut d, h.path, h.line)
+        }
+        .Search => {
+            let all = palette.choices(d, o)
+            if k >= all.len() { return }
+            let _ = lift(mut d)
+            handle(mut d, all[k].act.clone(), mut cmds)
+        }
+        _ => {}
+    }
+}
+
+/// Montre dans un fil ouvert le message où se trouve un extrait.
+pub fn Desk.seek_passage(mut d: Desk, i: u64, p: cherche.Passage) {
+    let .Some(e) = cherche.locate(p, d.chats[i].thread) else { return }
+    d.chats[i].thread.reveal(e, d.now)
+}
+
+/// Une ligne de favori gardée en place : l'ordre ne change qu'à la prochaine ouverture.
+priv fn pin_found(mut d: Desk, i: u64) {
+    let .Some(old) = d.over else { return }
+    if old.job.busy { return }
+    d.chats[i].meta.pinned = !d.chats[i].meta.pinned
+    stir(mut d)
+    if !old.job.favorites || d.chats[i].meta.pinned { return }
+    let o = old.clone()
+    o.job.rows.retain { f => f.index != i }
+    o.index = std.num.min<u64>(o.index, o.job.rows.len().saturating_sub(1))
+    d.over = .Some(move o)
+}
+
+// ---------------------------------------------------------------- Le menu d'un fil, ou d'un projet
+
+/// Le menu de macOS. Sa réponse arrive plus tard : rien ne doit retenir l'interface.
+priv fn context(mut d: Desk, of: menus.Of, lines: Vec<natif.Line>, acts: Vec<menus.Act>) needs { World } {
+    if d.over is .Some(_) || !d.free { return }
+    d.menu = .Some(menus.Open { of: of.clone(), acts: acts.clone() })
+    natif.menu(lines, d.tree.px, d.tree.py, "${d.assets}/Icones.otf")
+}
+
+priv fn heard(mut d: Desk, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let .Some(m) = d.menu else { return }
+    let n = natif.Mac.menu_choice()
+    if n == 0 { return }
+    let of = m.of.clone()
+    let act: menus.Act = if n > 0 && n.to_u64() <= m.acts.len() { m.acts[n.to_u64() - 1].clone() } else { .None }
+    d.menu = .None
+    if d.over is .Some(_) { return }
+    match of { .Thread(i) => perform(mut d, i, act, mut cmds), .Project(path) => perform_in(mut d, path, act) }
+}
+
+pub fn perform(mut d: Desk, i: u64, act: menus.Act, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    if d.chats[i].meta.deleted { return }
+    match act {
+        .None => {}
+        .Show => show(mut d, .Some(i))
+        .Close => hide(mut d, i)
+        .Reopen => handle(mut d, .Reopen, mut cmds)
+        .Rename => { let _ = lift(mut d); lay(mut d, .Rename(i)) }
+        .Pin => { d.chats[i].meta.pinned = !d.chats[i].meta.pinned; stir(mut d) }
+        .Unread => { d.chats[i].unread = !d.chats[i].unread; d.chats[i].held = d.chats[i].unread; stir(mut d) }
+        .Later(at) => {
+            d.chats[i].meta.until = at
+            if at > 0 { d.chats[i].unread = false; evict(mut d, i) }
+            stir(mut d)
+        }
+        .Role(id) => { handle(mut d, .Wake(i), mut cmds); d.chats[i].heir = equipe.find(d.roles, id) }
+        .Model(id) => { handle(mut d, .Wake(i), mut cmds); agent.wish(mut d, i, "model", id) }
+        .Fork(tree) => if tree { git.make_tree(mut d, i, true) } else { let dir = d.chats[i].path.clone(); fork(mut d, i, dir) }
+        .CopyFolder => copy(d, d.chats[i].path)
+        .CopySession => copy(d, d.chats[i].id)
+        .CopyFile => copy(d, d.chats[i].meta.file ?? "")
+        .CopyAnswer | .CopyTalk => {
+            let talk = d.chats[i].talk()
+            if talk.len() == 0 && d.chats[i].meta.file is .Some(f) { talk = cherche.talk(f, d.chats[i].id) ?? []; talk.reverse() }
+            if act is .CopyTalk { copy(d, menus.markdown(d.chats[i].title(), talk)) } else {
+                let last = ""
+                for (mine, text) in talk { if !mine { last = text.clone() } }
+                copy(d, last)
+            }
+        }
+        .Terminal => { handle(mut d, .Wake(i), mut cmds); if !(d.chats[i].dock && d.chats[i].panel.term) { handle(mut d, .Terminal, mut cmds) } }
+        .Detach => detach(mut d, i)
+        .Reveal => if d.free { natif.reveal(d.chats[i].path) }
+        .Archive => archive(mut d, i)
+        .Delete => delete(mut d, i)
+        .New | .Read | .Fix | .Move | .Forget | .Serve | .Visit | .Output | .CopyOutput | .Halt => {}
+    }
+}
+
+/// Vers les archives, ou de retour.
+priv fn archive(mut d: Desk, i: u64) {
+    if d.chats[i].busy() { return }
+    d.chats[i].meta.archived = !d.chats[i].meta.archived
+    d.chats[i].meta.until = 0
+    d.chats[i].queue.pause()
+    if d.chats[i].meta.archived { evict(mut d, i) }
+    stir(mut d)
+}
+
+priv fn delete(mut d: Desk, i: u64) needs { World } {
+    let text = "La conversation est effacée de ce Mac, dans l’app et dans le CLI. Les fichiers du projet restent en place."
+    if d.chats[i].busy() { text.push("\n\nL’agent au travail sera arrêté.") }
+    if d.chats[i].panel.dirty() { text.push("\n\nLes modifications non enregistrées de ses fichiers seront perdues.") }
+    if !sure(d, "Supprimer « ${d.chats[i].title()} » ?", text, "Annuler", "Supprimer") { return }
+    voix.end(mut d)
+    let ids = relais.sessions(d.chats[i])
+    relais.forget(d.dir, d.chats[i].meta.thread)
+    relais.close(mut d, i)
+    d.chats[i].link.close()
+    d.chats[i].panel.close()
+    evict(mut d, i)
+    d.chats[i] = chat.open(vault.Entry { path: d.chats[i].path.clone(), meta: vault.Meta { deleted: true, archived: true } })
+    stir(mut d)
+    if ids.len() > 0 { errand(mut d, .Erase { ids, tries: 0 }, d.home, []) }
+}
+
+/// Ramène les fils dont l'heure est venue ; un fil qui retravaille revient aussi.
+priv fn due(mut d: Desk) needs { World } {
+    let title = ""
+    for c in mut d.chats {
+        if c.busy() { c.held = false }
+        if c.meta.until == 0 || (c.meta.until > d.clock && !c.busy()) { continue }
+        if c.meta.until <= d.clock { c.unread = true; title = c.title() }
+        c.meta.until = 0
+    }
+    if title != "" { stir(mut d); if d.free { natif.Mac.attention(); if d.notify { post(d, "À reprendre : $title") } } }
+}
+
+/// Aucun texte de conversation ne part vers le centre de notifications.
+pub fn post(d: Desk, what: str) needs { ui.desktop.Host } {
+    if d.free { let _ = try ui.desktop.notify(ui.desktop.Notification { title: "Unharnessed", body: what.clone(), identifier: .Some("fil") }) }
+}
+
+// ---------------------------------------------------------------- Copier ou effacer une session
+
+/// Un échange avec le CLI en dehors de tout fil.
+pub enum Goal {
+    Fork { chat: u64, dir: str }
+    Erase { ids: Vec<str>, tries: u64 }
+    /// Les comptes connectés, au lancement.
+    Accounts
+}
+pub struct Errand { pub id: u64, pub goal: Goal, pub client: rpc.Client, pub again: u64 = 0 }
+
+priv fn errand(mut d: Desk, goal: Goal, dir: str, more: Vec<str>) needs { World } {
+    let access = if goal is .Fork { chat, .. } { d.chats[chat].meta.access.clone() } else { "full" }
+    let got = agent.program(mut d, dir, access, more)
+    match move got {
+        .Ok(l) => {
+            d.serial += 1
+            let e = Errand { id: d.serial, goal: goal.clone(), client: rpc.Client.none() }
+            e.client.begin(move l)
+            next_call(d, mut e)
+            d.errands.push(move e)
+        }
+        .Err(why) => failed(d, goal, why)
+    }
+}
+
+priv fn next_call(d: Desk, mut e: Errand) needs { World } {
+    match e.goal {
+        .Fork { dir, .. } => { let p = acp.quote(dir); e.client.call("fork", "session/new", "{\"cwd\":$p,\"mcpServers\":[]}") }
+        .Accounts => e.client.call("accounts", "_unharnessed/providers/list", "{}")
+        .Erase { ids, .. } => if ids.len() > 0 { let p = acp.quote(ids[0]); e.client.call("erase", "_unharnessed/sessions/delete", "{\"sessionId\":$p}") }
+    }
+    let _ = d
+}
+
+/// Une session encore tenue par l'agent que l'on vient d'arrêter.
+priv fn retry_errand(mut d: Desk, k: u64) needs { World } { let e = d.errands.remove(k) catch { NotFound {} => return }; next_call(d, mut e); d.errands.push(move e) }
+
+priv fn failed(d: Desk, goal: Goal, why: str) needs { World } {
+    if !d.free { return }
+    match goal {
+        .Fork { .. } => { let _ = natif.ask("Fil non dupliqué", why, "OK") }
+        .Accounts => {}
+        .Erase { .. } => { let _ = natif.ask("Session non effacée", "Le fil n’est plus dans l’app, mais le CLI garde sa session. $why", "OK") }
+    }
+}
+
+/// Copie la session d'un fil dans `dir`. L'originale n'est que lue.
+priv fn fork(mut d: Desk, i: u64, dir: str) needs { World } {
+    if d.chats[i].shared() || d.chats[i].meta.thread != "" {
+        // Une copie d'un fil partagé : ses agents repartent, et recevront ce qui s'est dit.
+        if !d.chats[i].shared() && !relais.recall(mut d, i) { if d.free { let _ = natif.ask("Fil non dupliqué", "Conversation illisible.", "OK") }; return }
+        let c = chat.open(vault.Entry { path: dir.clone(), meta: vault.Meta { name: "${prose.take(d.chats[i].title(), 86)} (copie)", has_messages: true, touched: d.clock, brands: d.chats[i].meta.brands.clone(), access: d.chats[i].meta.access.clone() } })
+        if !relais.reopen(mut c, relais.page(d.chats[i])) { return }
+        for m in mut c.team.members { m.session = ""; m.file = ""; m.used = false; m.seen = 0 }
+        d.chats.push(move c)
+        let k = d.chats.len() - 1
+        relais.record(mut d, k)
+        show(mut d, .Some(k))
+        agent.wake(mut d, k)
+        return
+    }
+    let file = (d.chats[i].meta.file ?? "").clone()
+    if file == "" { return }
+    errand(mut d, .Fork { chat: i, dir: dir.clone() }, dir, ["--fork", file.clone()])
+}
+
+priv fn run_errand(mut d: Desk, id: u64) needs { World } {
+    for k in 0..d.errands.len() {
+        if d.errands[k].id != id { continue }
+        let e = d.errands.remove(k) catch { NotFound {} => return }
+        let (replies, open) = e.client.pump()
+        let done = !open
+        let why = if open { "" } else { "Connexion au CLI interrompue" }
+        for r in replies {
+            match e.goal {
+                .Accounts => { done = true; why = ""; if r.ok { quotas.heard(mut d, r.body) } }
+                .Fork { chat: from, dir } => {
+                    let sid = acp.text_at(r.body, ["_meta", "unharnessed", "saved", "sessionId"])
+                    let file = acp.text_at(r.body, ["_meta", "unharnessed", "saved", "path"])
+                    done = true
+                    if !r.ok { why = r.why.clone() } else if sid == "" || file == "" { why = "Le CLI n’a pas enregistré la copie." } else { why = ""; copied(mut d, from, dir, sid, file) }
+                }
+                .Erase { ids, tries } => {
+                    if !r.ok && !r.why.starts_with("No saved conversation") {
+                        // L'agent qui vient de s'arrêter peut la retenir un instant.
+                        if tries < 12 { e.goal = .Erase { ids: ids.clone(), tries: tries + 1 }; e.again = d.now + 250_000_000 } else { done = true; why = r.why.clone() }
+                        continue
+                    }
+                    let rest = ids.clone()
+                    let _ = try rest.remove(0)
+                    if rest.len() == 0 { done = true; why = "" } else { e.goal = .Erase { ids: rest, tries: 0 }; next_call(d, mut e) }
+                }
+            }
+        }
+        if !done { d.errands.push(move e); return }
+        e.client.close()
+        if why != "" { failed(d, e.goal, why) }
+        return
+    }
+}
+
+priv fn copied(mut d: Desk, from: u64, dir: str, id: str, file: str) needs { World } {
+    let old = d.chats[from].meta.clone()
+    let name = "${prose.take(d.chats[from].title(), 86)} (copie)"
+    d.chats.push(chat.open(vault.Entry { path: dir.clone(), id: id.clone(), meta: vault.Meta { name, file: .Some(file.clone()), has_messages: true, touched: d.clock, brands: old.brands.clone(), access: old.access.clone() } }))
+    let i = d.chats.len() - 1
+    show(mut d, .Some(i))
+    agent.wake(mut d, i)
+}
+
+// -------------------------------------------------------------------------------- Les commandes
+
+/// Une commande lancée à côté vient de finir.
+pub fn Desk.finished(mut d: Desk, task: taches.Task, out: [u8], code: i32) needs { World } {
+    let text = std.text.from_utf8_lossy(out)
+    match task {
+        .Tools => { let l = text.split("\n"); d.git = if l[0].trim() == "" { git.NONE } else { l[0].trim() }; if l.len() > 1 { d.gh = l[1].trim() } }
+        .Facts(i) => if i < d.chats.len() { d.chats[i].facts = git.read_facts(if code == 0 { text } else { "" }) }
+        .Files(i) => if i < d.chats.len() { d.chats[i].paths = git.read_files(out); if d.over is .Some(o) && (o.kind == .Files || o.kind == .Words) { let at = o.index; refine(mut d); aim(mut d, at) } }
+        .Tree { chat: i, copy: twin } => {
+            if code != 0 || !text.starts_with("/") { if d.free { let _ = natif.ask(if twin { "Fil non dupliqué" } else { "Worktree non créé" }, if text.trim() == "" { "Git n’a pas répondu." } else { text.trim() }, "OK") }; return }
+            if twin && d.chats[i].meta.file is .Some(_) { fork(mut d, i, text) } else { launch(mut d, text) }
+        }
+        .Shot { chat: i, after } => { let shot = if code == 0 { tour.capture(d.chats[i].path, out) } else { tour.Shot {} }; if after { d.compared(i, shot) } else { d.chats[i].before = .Some(shot.clone()); agent.captured(mut d, i) } }
+        .Quota { who, round, step } => quotas.answered(mut d, who, round, step, text)
+        .Tally => quotas.counted(mut d, text)
+        .Words { chat: i, round } => demande.worded(mut d, i, round, text, code == 0)
+        .Logo { host: name, icons } => liens.fetched(mut d, name, icons, text, code)
+        .Logos(paths) => blason.found(mut d, paths)
+        .Next { chat: i, row, long, model } => suite.heard(mut d, i, row, long, model, text, code == 0)
+        .Quiet(what) => if code != 0 { d.notice = what.clone() }
+        _ => reviewed(mut d, task, out, text, code)
+    }
+}

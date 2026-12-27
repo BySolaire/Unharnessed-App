@@ -1,0 +1,326 @@
+/// Le volet de droite : les fichiers du projet, Git, l'état du Python de l'agent et le terminal.
+namespace volet
+
+@derive(Copy, Eq) pub enum Tab { Files, Git, Kernel }
+
+/// Un fichier ouvert. `base` est ce qui est sur le disque.
+pub struct Doc { pub path: str, pub buf: code.Buffer, pub base: str, pub crlf: bool = false, pub error: str = "" }
+pub fn Doc.dirty(d: Doc) -> bool { d.buf.d.text != d.base }
+pub fn Doc.name(d: Doc) -> str { std.path.file_name(d.path) ?? d.path }
+
+pub struct Process { pub id: str, pub live: bool = false, pub info: str = "", pub command: str = "" }
+
+pub struct Panel {
+    /// Rien n'est ouvert : le volet montre ce qu'il peut afficher.
+    pub choosing: bool = false
+    pub wide: bool = false
+    pub width: Option<f32> = .None
+    pub tab: Tab = .Files
+    pub term: bool = false
+    pub zoom: bool = false
+    pub shell: Option<tty.Shell> = .None
+    // Fichiers
+    pub path: str = ""
+    pub rows: Vec<(bool, str)> = []
+    pub trouble: str = ""
+    pub docs: Vec<Doc> = []
+    pub active: Option<u64> = .None
+    /// L'autre moitié d'une vue partagée, côte à côte ou l'une sous l'autre.
+    pub other: Option<str> = .None
+    pub vertical: bool = false
+    pub second: bool = false
+    pub map: bool = false
+    pub notice: str = ""
+    /// Des onglets à rouvrir au réveil du fil.
+    pub layout: Option<vault.Layout> = .None
+    // Kernel
+    pub commands: Vec<Process> = []
+    pub variables: Vec<(str, str)> = []
+    pub selected: str = ""
+    pub tail: str = ""
+}
+
+pub fn Panel.dirty(p: Panel) -> bool { p.docs.any({ d => d.dirty() }) }
+pub fn Panel.close(mut p: Panel) needs { std.os.Libc, std.sys.ProcSys } { if p.shell is .Some(_) { let s = std.mem.take(mut p.shell); if move s is .Some(t) { t.close() } }; p.term = false }
+pub fn Panel.current(p: Panel) -> Option<view Doc> { if p.active is .Some(i) { p.docs.get_view(i) } else { .None } }
+pub fn Panel.find(p: Panel, path: str) -> Option<u64> { for i in 0..p.docs.len() { if p.docs[i].path == path { return .Some(i) } }; .None }
+
+/// La disposition à retenir pour la prochaine ouverture.
+pub fn Panel.saved(p: Panel) -> vault.Layout {
+    if p.layout is .Some(l) { return l.clone() }
+    let l = vault.Layout { vertical: p.vertical, map: p.map, wide: p.wide, width: if p.width is .Some(w) { .Some(w.to_f64()) } else { .None }, other: p.other.clone() }
+    for d in p.docs { l.paths.push(d.path.clone()) }
+    if p.current() is .Some(d) { l.active = .Some(d.path.clone()) }
+    l
+}
+
+pub fn Panel.restore(mut p: Panel, l: vault.Layout, tab: str) {
+    p.tab = if tab == "Git" { .Git } else if tab == "Kernel" { .Kernel } else { .Files }
+    p.wide = l.wide
+    p.map = l.map
+    p.vertical = l.vertical
+    p.width = if l.width is .Some(w) && w >= 280.0 && w <= 8000.0 { .Some(w.to_f32()) } else { .None }
+    if l.paths.len() > 0 { p.layout = .Some(l.clone()) }
+}
+
+pub fn Panel.name(p: Panel) -> str { match p.tab { .Files => "Files", .Git => "Git", .Kernel => "Kernel" } }
+
+/// Les processus et les variables annoncés par le Python de l'agent.
+pub fn Panel.heard(mut p: Panel, raw: str) {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return }
+    if v.get_view("commands") is .Some(list) {
+        p.commands.clear()
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { continue }
+            let id = acp.text_at(c, ["id"])
+            if id == "" { continue }
+            let live = acp.text_at(c, ["status"]) == "running"
+            let info = if live { "● En cours" } else if acp.true_at(c, ["killed"]) { "Arrêté" } else { "Terminé · code ${if c.get_view("exitCode") is .Some(x) { x.encode() } else { "?" }}" }
+            if c.get_view("ports") is .Some(ports) { for k in 0..ports.len() { if ports.at_view(k) is .Some(n) { info.push("   :${n.encode()}") } } }
+            let command = acp.text_at(c, ["command"])
+            p.commands.push(Process { id, live, info, command: if command == "" { id.clone() } else { command } })
+        }
+    }
+    if v.get_view("variables") is .Some(list) {
+        p.variables.clear()
+        for i in 0..list.len() { if list.at_view(i) is .Some(c) { p.variables.push((acp.text_at(c, ["name"]), acp.text_at(c, ["type"]))) } }
+    }
+}
+
+// ----------------------------------------------------------------------------------- Ce qui s'ouvre
+
+@derive(Copy, Eq) pub enum Side { Terminal, Files, Changes, Git, Kernel, History }
+
+pub fn Side.info(s: Side) -> (str, u32, str) {
+    match s {
+        .Terminal => ("Terminal", icones.TERM, "T"), .Files => ("Fichiers", icones.FILES6, "F"), .Changes => ("Modifications", icones.DIFF, "D")
+        .Git => ("Git et branches", icones.BRANCH6, "G"), .Kernel => ("Kernel", icones.KERNEL6, "K"), .History => ("Historique du projet", icones.HISTORY, "H")
+    }
+}
+
+/// Seulement ce qui marche ici et maintenant.
+pub fn offered(git: bool) -> Vec<Side> { if git { [.Terminal, .Files, .Changes, .Git, .Kernel, .History] } else { [.Terminal, .Files, .Kernel, .History] } }
+
+/// Ce que demande un bouton du volet.
+pub enum Act {
+    Open(Side)
+    Show(Tab)
+    Reload
+    Wide
+    Zoom
+    Enter(str)
+    Up
+    Doc(str)
+    CloseDoc
+    Explore
+    Mention
+    CopyDoc
+    Split(bool)
+    Map
+    Lift(u64)
+    Drop(u64)
+    Watch(str)
+    CopyScreen
+    /// Début du déplacement d'un bord.
+    Edge(bool)
+}
+
+pub const CODE: u32 = 20
+pub const TWIN: u32 = 21
+pub const TERM: u32 = 22
+pub const MAP: u32 = 23
+pub const TREE: u64 = 0x766f6c6574
+
+priv fn surfaces(git: bool, mut t: toile.Tree) {
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, align: .Center, justify: .Center }) { mut t =>
+        t.col(toile.Box { w: 250.0 }) { mut t =>
+            t.text("Ouvrir à côté", toile.Type { size: 13.0 }, toile.Box { mb: 10.0, own: .Center })
+            let all = offered(git)
+            for i in 0..all.len() {
+                let (name, icon, key) = all[i].info()
+                t.row(toile.Box { id: toile.name("volet-choix", i), h: 34.0, px: 9.0, gap: 11.0, radius: 8.0, hover: 0xffffff0d, rise: 9.0, rise_ms: 170.0 + i.to_f32() * 28.0 }) { mut t =>
+                    t.on(.Panel(.Open(all[i])))
+                    t.icon(icon, 16.0, look.SOFT)
+                    t.text(name, toile.Type { size: 13.5 }, toile.Box { flex: 1.0 })
+                    bouts.keycap(mut t, key)
+                }
+            }
+        }
+    }
+}
+
+pub fn view(d: desk.Desk, i: u64, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    let p: view Panel = c.panel
+    let inner = w - 16.0
+    if p.choosing { t.col(toile.Box { w, h: toile.FULL }) { mut t => surfaces(c.facts.repository, mut t) }; return }
+    t.col(toile.Box { w, h: toile.FULL, bg: 0x171719ff, rim_l: 0x232326ff, px: 12.0, py: 12.0, gap: 8.0 }) { mut t =>
+        t.row(toile.Box { gap: 4.0, pb: 8.0, rim_b: look.EDGE }) { mut t =>
+            let at = t.keep.slide(toile.name("volet-onglet", i), (match p.tab { .Files => 0.0f32, .Git => 1.0, .Kernel => 2.0 }) * 36.0, 210.0)
+            t.rect(toile.Box { abs: true, left: at, top: 0.0, w: 32.0, h: 32.0, radius: 8.0, bg: look.RAISED_2 })
+            for (icon, hint, tab) in [(icones.FILES6, "Fichiers", Tab.Files), (icones.BRANCH6, "Git · modifications", Tab.Git), (icones.KERNEL6, "Kernel", Tab.Kernel)] {
+                bouts.tool(mut t, icon, hint, if p.tab == tab { look.ICE } else { 0xb5c1ceff }, .Panel(.Show(tab)))
+            }
+            t.text(match p.tab { .Git => "Git", .Files => "Fichiers", .Kernel => "Kernel" }, toile.Type { size: 13.0, ink: 0xd3d3d8ff, cut: true }, toile.Box { flex: 1.0 })
+            bouts.tool(mut t, icones.TERM, "Terminal  ⌃ `", if p.term { look.ICE } else { 0xb5c1ceff }, .Terminal)
+            bouts.action(mut t, icones.REFRESH6, "Actualiser · vérifier le fichier ouvert", .Panel(.Reload))
+            bouts.action(mut t, if p.wide { icones.SHRINK } else { icones.EXPAND }, "Agrandir ou réduire le panneau", .Panel(.Wide))
+        }
+        if !p.zoom {
+            t.col(toile.Box { id: toile.name("volet-page", match p.tab { .Files => 0, .Git => 1, .Kernel => 2 }), flex: 1.0, w: toile.FULL, rise: 4.0, rise_ms: 155.0 }) { mut t =>
+                match p.tab { .Files => files(p, inner, mut t), .Kernel => kernel(p, mut t), .Git => revue.view(d, i, inner, mut t) }
+            }
+        }
+        if p.term { console(d, p, d.info.h, mut t) }
+    }
+}
+
+/// Le terminal, sous la page du volet ou à sa place.
+priv fn console(d: desk.Desk, p: Panel, window: f32, mut t: toile.Tree) {
+    let ended = p.shell is .Some(s) && s.ended
+    let full = p.shell is .Some(s) && s.full
+    let focused = d.focus == .Shell
+    let box = toile.Box { id: toile.name("terminal"), w: toile.FULL, radius: 8.0, clip: true, bg: 0x0d1116ff, rise: 4.0, rise_ms: 160.0 }
+    if p.zoom { box.flex = 1.0 } else { box.h = std.num.max<f32>((window - 80.0) * 0.35, 100.0) }
+    t.col(box) { mut t =>
+        t.row(toile.Box { px: 8.0, gap: 4.0, h: 32.0, bg: 0x192028ff }) { mut t =>
+            t.icon(icones.TERM, 15.0, 0xb5c1ceff)
+            bouts.label(mut t, if ended { "Session terminée" } else if full { "Saisie trop longue" } else { "zsh" }, 12.0, if focused { look.ICE } else { 0xbababdff }, toile.Box { flex: 1.0 })
+            bouts.action(mut t, icones.COPY, "Copier l’écran", .Panel(.CopyScreen))
+            bouts.action(mut t, icones.EXPAND, "Agrandir ou réduire", .Panel(.Zoom))
+            bouts.action(mut t, icones.HIDE6, "Masquer le terminal", .Terminal)
+        }
+        t.col(toile.Box { flex: 1.0, px: 8.0, py: 8.0 }) { mut t => t.hole(TERM, toile.Box { id: TERM.to_u64(), flex: 1.0, w: toile.FULL, clip: true, cursor: .Text }) }
+    }
+}
+
+// --------------------------------------------------------------------------------------- Fichiers
+
+priv fn files(p: Panel, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, gap: 4.0 }) { mut t =>
+        if p.docs.len() > 0 {
+            t.row(toile.Box { gap: 4.0 }) { mut t =>
+                bouts.tool(mut t, icones.FOLDER, "Explorer le projet", if p.active is .None { look.ICE } else { 0xbababeff }, .Panel(.Explore))
+                t.row(toile.Box { id: toile.name("documents"), flex: 1.0, gap: 4.0, scroll_x: true }) { mut t =>
+                    for k in 0..p.docs.len() {
+                        let doc: view Doc = p.docs[k]
+                        let on = p.active == .Some(k)
+                        t.row(toile.Box { id: toile.name("document", k), px: 8.0, h: 28.0, gap: 4.0, radius: 6.0, group: true, bg: if on { look.RAISED_2 } else { 0 }, glide: if on { 0 } else { 0x29323dff } }) { mut t =>
+                            t.on(.Panel(.Doc(doc.path.clone())))
+                            t.on_drag(.Panel(.Lift(k)))
+                            bouts.small(mut t, marques.file(doc.path), 14.0)
+                            t.text(doc.name(), toile.Type { size: 12.0, ink: if on { look.ICE } else { 0xb3b3b8ff }, cut: true }, toile.Box { max_w: 130.0 })
+                            if doc.dirty() { bouts.label(mut t, "●", 12.0, 0xecc087ff) }
+                        }
+                    }
+                }
+                if p.active is .Some(_) { bouts.action(mut t, icones.CLOSE, "Fermer cet onglet", .Panel(.CloseDoc)) }
+            }
+        }
+        if p.notice != "" { t.text(p.notice, toile.Type { size: 12.0, ink: 0xf1ba99ff, wrap: true }) }
+        if p.current() is .Some(doc) { document(p, doc, w, mut t) } else { tree(p, mut t) }
+    }
+}
+
+priv fn tree(p: Panel, mut t: toile.Tree) {
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, gap: 8.0 }) { mut t =>
+        t.row(toile.Box { gap: 4.0 }) { mut t =>
+            if p.path != "" { bouts.action(mut t, icones.BACK, "Dossier parent", .Panel(.Up)) }
+            t.text(if p.path == "" { "Racine du projet" } else { p.path }, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+        }
+        if p.trouble != "" { bouts.label(mut t, p.trouble); return }
+        t.col(toile.Box { id: TREE, flex: 1.0, w: toile.FULL, scroll: true }) { mut t =>
+            if p.rows.len() == 0 { bouts.label(mut t, "Dossier vide") }
+            for k in 0..std.num.min<u64>(p.rows.len(), 1000) {
+                let (dir, path) = (p.rows[k].0, p.rows[k].1.clone())
+                t.row(toile.Box { radius: 6.0, px: 8.0, py: 8.0, gap: 8.0, hover: 0x212932ff }) { mut t =>
+                    t.on(.Panel(if dir { Act.Enter(path.clone()) } else { Act.Doc(path.clone()) }))
+                    if dir { t.icon(icones.FOLDER, 16.0, 0x9ac4dfff) } else { bouts.small(mut t, marques.file(path), 16.0) }
+                    t.text(std.path.file_name(path) ?? path, toile.Type { size: 14.0, cut: true }, toile.Box { flex: 1.0 })
+                }
+            }
+            if p.rows.len() > 1000 { bouts.label(mut t, "Liste limitée à 1 000 entrées") }
+        }
+    }
+}
+
+priv fn pane(d: Doc, active: bool, map: bool, hole: u32, mut t: toile.Tree) {
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, h: toile.FULL, radius: 8.0, clip: true, bg: 0x0e1115ff, rim: if active { 0x35434aff } else { 0x303034ff } }) { mut t =>
+        if !active { bouts.label(mut t, "${d.name()}${if d.dirty() { " ●" } else { "" }}", 12.0, look.DIM, toile.Box { px: 8.0, py: 4.0 }) }
+        t.row(toile.Box { flex: 1.0, w: toile.FULL, align: .Stretch }) { mut t =>
+            t.hole(hole, toile.Box { id: hole.to_u64(), flex: 1.0, h: toile.FULL, cursor: .Text })
+            if map { t.hole(hole + MAP - CODE, toile.Box { w: 42.0, h: toile.FULL, bg: 0x11161bff, cursor: .Pointer }) }
+        }
+    }
+}
+
+priv fn panes(p: Panel, d: Doc, twin: Option<u64>, map: bool, mut t: toile.Tree) {
+    if twin is .Some(k) && p.active != .Some(k) {
+        if p.second { pane(p.docs[k], false, map, TWIN, mut t); pane(d, true, map, CODE, mut t) } else { pane(d, true, map, CODE, mut t); pane(p.docs[k], false, map, TWIN, mut t) }
+    } else { pane(d, true, map, CODE, mut t) }
+}
+
+priv fn document(p: Panel, d: Doc, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let dirty = d.dirty()
+    t.row(toile.Box { gap: 4.0 }) { mut t =>
+        t.text(d.path.replace("/", "  ›  "), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+        bouts.action(mut t, icones.AT, "Mentionner", .Panel(.Mention))
+        bouts.action(mut t, icones.COPY, "Copier le texte", .Panel(.CopyDoc))
+        bouts.tool(mut t, icones.SAVE6, "Enregistrer  ⌘ S", if dirty { look.ICE } else { 0x818188ff }, .SaveCode)
+    }
+    if d.error != "" { t.text(d.error, toile.Type { size: 12.0, ink: 0xffbf93ff, wrap: true }, toile.Box { bg: 0x382d26ff, px: 8.0, py: 8.0, radius: 6.0 }) }
+    let twin: Option<u64> = if p.other is .Some(o) { p.find(o) } else { .None }
+    let map = p.map && w >= 440.0
+    let side = p.vertical && w >= 575.0
+    if side { t.row(toile.Box { flex: 1.0, w: toile.FULL, gap: 4.0, align: .Stretch }) { mut t => panes(p, d, twin, map, mut t) } } else { t.col(toile.Box { flex: 1.0, w: toile.FULL, gap: 4.0 }) { mut t => panes(p, d, twin, map, mut t) } }
+    let (line, col) = d.buf.place()
+    t.row(toile.Box { h: 24.0, gap: 8.0 }) { mut t =>
+        bouts.label(mut t, "Ln ${line + 1}  Col ${col + 1}", 12.0, look.DIM, toile.Box { flex: 1.0 })
+        bouts.tool(mut t, icones.SIDEBAR, "Partager côte à côte", if twin is .Some(_) && p.vertical { look.ICE } else { look.DIM }, .Panel(.Split(true)), 23.0)
+        bouts.tool(mut t, icones.TERM, "Partager haut / bas", if twin is .Some(_) && !p.vertical { look.ICE } else { look.DIM }, .Panel(.Split(false)), 23.0)
+        bouts.tool(mut t, icones.LAYERS, "Minicarte", if p.map { look.ICE } else { look.DIM }, .Panel(.Map), 23.0)
+        bouts.label(mut t, if d.crlf { "CRLF" } else { "LF" })
+        bouts.label(mut t, if d.error != "" { "À vérifier" } else if dirty { "Modifié  ⌘ S" } else { "Enregistré" }, 12.0, if dirty || d.error != "" { 0xecc087ff } else { 0x90dcb9ff })
+    }
+}
+
+// ----------------------------------------------------------------------------------------- Kernel
+
+priv fn kernel(p: Panel, mut t: toile.Tree) needs { prose.Ruler } {
+    t.col(toile.Box { id: toile.name("kernel"), flex: 1.0, w: toile.FULL, scroll: true, gap: 8.0 }) { mut t =>
+        bouts.label(mut t, "PROCESSUS   ·   ${p.commands.len()}")
+        if p.commands.len() == 0 { bouts.label(mut t, "Aucun processus signalé par cette session.") }
+        for k in 0..p.commands.len() {
+            let c: view Process = p.commands[k]
+            let on = p.selected == c.id
+            t.col(toile.Box { bg: 0x1c232bff, px: 12.0, py: 12.0, radius: 6.0, hover: 0x333335ff }) { mut t =>
+                t.on(.Panel(.Watch(c.id.clone())))
+                bouts.label(mut t, c.info, 12.0, look.ICE)
+                t.text(c.command, toile.Type { size: 12.0, face: look.FACE_MENLO, wrap: true })
+            }
+            if on {
+                t.col(toile.Box { id: toile.name("sortie"), max_h: 240.0, scroll: true, bg: 0x0b0e12ff, radius: 6.0, px: 8.0, py: 8.0 }) { mut t =>
+                    t.text(if p.tail == "" { "Aucune sortie" } else { p.tail }, toile.Type { size: 12.0, face: look.FACE_MENLO, wrap: true })
+                }
+            }
+        }
+        bouts.label(mut t, "VARIABLES   ·   ${p.variables.len()}", 12.0, look.DIM, toile.Box { mt: 16.0 })
+        for (name, kind) in p.variables {
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                t.text(name, toile.Type { size: 12.0, face: look.FACE_MENLO, cut: true }, toile.Box { flex: 1.0 })
+                bouts.label(mut t, kind)
+            }
+        }
+    }
+}
+
+test "l'état du Python se lit, et une disposition se retrouve" {
+    let p = Panel {}
+    p.heard(r#"{"commands":[{"id":"a","status":"running","command":"npm run dev","ports":[3000]},{"id":"b","status":"done","exitCode":1}],"variables":[{"name":"x","type":"int"}]}"#)
+    assert p.commands.len() == 2 && p.commands[0].info == "● En cours   :3000" && p.commands[1].info == "Terminé · code 1" && p.variables[0].1 == "int"
+    p.docs.push(Doc { path: "a.rs", buf: code.open("x", "a.rs"), base: "x" })
+    p.active = .Some(0)
+    let q = Panel {}
+    q.restore(p.saved(), "Git")
+    assert q.tab == .Git && q.layout is .Some(l) && l.paths == ["a.rs"] && l.active == .Some("a.rs")
+}

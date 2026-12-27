@@ -1,0 +1,133 @@
+/// Regarder une modification sans quitter le fil : celle que propose un outil, celle du dernier
+/// tour, ou le code d'une cellule. Lecture seule, sans ouvrir aucun fichier.
+namespace loupe
+
+const SIDE: u64 = 163840
+const MOST: u64 = 1000
+pub const LIST: u64 = 0x6c6f757065
+
+@derive(Copy, Eq) pub enum Kind { Ask, Turn, Tool }
+pub struct Source { pub kind: Kind, pub title: str, pub old: str, pub new: str }
+priv struct Line { a: Option<u64>, b: Option<u64>, text: str }
+
+pub struct Peek {
+    pub open: bool = false
+    kind: Kind = .Tool
+    title: str = ""
+    rows: Vec<Line> = []
+    /// 0 : le diff, 1 : avant, 2 : après.
+    pub view: u64 = 0
+    limited: bool = false
+    talk: Vec<(bool, str)> = []
+}
+
+pub fn source(c: chat.Chat) -> Option<Source> {
+    if c.asleep() || c.browsing { return .None }
+    if c.gate is .Some(g) && g.offer is .Some(o) { return .Some(Source { kind: .Ask, title: o.path.clone(), old: o.old.clone(), new: o.new.clone() }) }
+    if !c.busy() && c.review.current() is .Some(f) { return .Some(Source { kind: .Turn, title: f.path.clone(), old: (f.before ?? "").clone(), new: (f.after ?? "").clone() }) }
+    let from: u64 = if c.thread.run is .Some(r) { r.prompt } else { c.thread.last_ask() }
+    let i = c.thread.entries.len()
+    while i > from {
+        i -= 1
+        let e: view fil.Entry = c.thread.entries[i]
+        if e.role == .Cell && e.code != "" { return .Some(Source { kind: .Tool, title: e.text.clone(), old: "", new: e.code.clone() }) }
+    }
+    .None
+}
+
+pub fn open(s: Source, talk: Vec<(bool, str)>) -> Peek {
+    let p = Peek { open: true, kind: s.kind, title: s.title.clone(), talk: talk.clone() }
+    let a = clipped(s.old)
+    let b = clipped(s.new)
+    p.limited = whole(a) != s.old.len() || whole(b) != s.new.len()
+    if s.kind == .Tool { for k in 0..b.len() { put(mut p, .Some(k), .Some(k), b[k]) }; return p }
+    let i: u64 = 0
+    let j: u64 = 0
+    let gaps = ecarts.between(a, b, 2000) ?? [ecarts.Gap { a: 0, b: a.len(), c: 0, d: b.len() }]
+    for g in gaps {
+        while i < g.a { put(mut p, .Some(i), .Some(j), a[i]); i += 1; j += 1 }
+        while i < g.b { put(mut p, .Some(i), .None, a[i]); i += 1 }
+        while j < g.d { put(mut p, .None, .Some(j), b[j]); j += 1 }
+    }
+    while i < a.len() && j < b.len() { put(mut p, .Some(i), .Some(j), a[i]); i += 1; j += 1 }
+    p
+}
+priv fn clipped(t: str) -> Vec<str> { let all = tour.lines(t[..t.floor_char_boundary(std.num.min<u64>(t.len(), SIDE))]); all.truncate(MOST); all }
+priv fn whole(all: Vec<str>) -> u64 { let n: u64 = 0; for l in all { n += l.len() }; n }
+
+priv fn put(mut p: Peek, a: Option<u64>, b: Option<u64>, line: str) {
+    let text = prose.take(line.replace("\r", "").replace("\n", ""), 480).replace("\t", "    ")
+    if prose.count(line) > 482 { text.push("…"); p.limited = true }
+    if !line.ends_with("\n") { text.push("  ∅ LF") } else if line.ends_with("\r\n") { text.push("  ↵") }
+    p.rows.push(Line { a, b, text })
+}
+
+pub fn Peek.shift(mut p: Peek, next: bool) { if p.kind != .Tool { p.view = if next { (p.view + 1) % 3 } else { (p.view + 2) % 3 } } }
+pub fn Peek.modes(p: Peek) -> bool { p.kind != .Tool }
+
+pub fn view(p: Peek, m: cadre.Page, h: f32, on: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let split = m.width >= 888.0
+    let w = if split { std.f32.round(std.num.clamp<f32>(m.width * 0.49, 468.0, 570.0)) } else { m.width }
+    let tool = p.kind == .Tool
+    t.row(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h, block: true, bg: look.BG, align: .Stretch }) { mut t =>
+        if split {
+            t.col(toile.Box { id: LIST + 2, flex: 1.0, h: toile.FULL, scroll: true, px: 20.0, py: 20.0, gap: 16.0 }) { mut t =>
+                if p.talk.len() == 0 { bouts.label(mut t, "Conversation") }
+                for (mine, text) in p.talk { t.text(text, toile.Type { size: 14.0, line: 21.0, wrap: true }, if mine { toile.Box { bg: look.RAISED_2, radius: 8.0, px: 12.0, py: 12.0 } } else { toile.Box {} }) }
+            }
+        }
+        t.col(toile.Box { w, h: toile.FULL, bg: look.RAISED, rim_l: look.EDGE, fade: on, ml: 14.0 * (1.0 - on), mr: -14.0 * (1.0 - on) }) { mut t =>
+            t.row(toile.Box { h: 42.0, px: 12.0, gap: 8.0 }) { mut t =>
+                t.icon(icones.CODE6, 16.0, look.DIM)
+                t.text(prose.fit(p.title, 13.0, 0, w - (if tool { 98.0 } else { 284.0 })), toile.Type { size: 13.0, cut: true }, toile.Box { soft: true })
+                t.space()
+                if !tool {
+                    let names = ["Diff", "Avant", "Après"]
+                    for k in 0..3u64 {
+                        let chosen = p.view == k
+                        t.row(toile.Box { px: 8.0, radius: 6.0, h: 25.0, bg: if chosen { 0x404042ff } else { 0 }, hover: if chosen { 0 } else { 0xffffff0e } }) { mut t => t.on(.PeekMode(k)); t.text(names[k], toile.Type { size: 12.0, ink: if chosen { look.TEXT } else { look.SOFT } }) }
+                    }
+                }
+                bouts.tool(mut t, icones.CLOSE, "Retour au fil  Échap", look.SOFT, .Peek)
+            }
+            let info = match p.kind { .Ask => "Proposition de l’outil · non appliquée par Unharnessed", .Turn => "Dernier tour · comparaison locale", .Tool => "Entrée de l’outil · lecture seule" }
+            bouts.label(mut t, if p.limited { "$info · extrait limité" } else { info }, 12.0, look.DIM, toile.Box { px: 16.0, pb: 8.0 })
+            let shown: Vec<u64> = []
+            let most: u64 = 0
+            for k in 0..p.rows.len() {
+                if !(p.view == 0 || (p.view == 1 && p.rows[k].a is .Some(_)) || (p.view == 2 && p.rows[k].b is .Some(_))) { continue }
+                shown.push(k)
+                most = std.num.max<u64>(most, prose.count(p.rows[k].text))
+            }
+            if shown.len() == 0 { bouts.label(mut t, if p.rows.len() == 0 { "Aucun texte" } else { "Version vide" }, 12.0, look.DIM, toile.Box { px: 16.0, py: 16.0 }) }
+            let from = std.num.min<u64>((std.num.max<f32>(t.keep.scroll(LIST) - 8.0, 0.0) / 23.0).to_u64(), shown.len())
+            let end = std.num.min<u64>(from + (t.keep.room(LIST) / 23.0).to_u64() + 2, shown.len())
+            t.col(toile.Box { id: LIST, flex: 1.0, w: toile.FULL, scroll: true, py: 8.0 }) { mut t =>
+                t.row(toile.Box { id: LIST + 1, w: toile.FULL, scroll_x: true, align: .Start }) { mut t =>
+                    t.col(toile.Box { w: std.num.max<f32>(most.to_f32() * 8.0 + 88.0, w - 2.0) }) { mut t =>
+                        t.rect(toile.Box { h: from.to_f32() * 23.0 })
+                        for n in from..end {
+                            let l: view Line = p.rows[shown[n]]
+                            let (bg, tint, sign): (u32, u32, str) = if p.view != 0 || (l.a is .Some(_) && l.b is .Some(_)) { (0x1a1a1bff, look.DIM, " ") } else if l.a is .None { (0x1e332bff, 0x93d7b4ff, "+") } else { (0x392429ff, 0xffababff, "−") }
+                            let number = (if p.view == 1 { l.a } else if l.b is .Some(_) { l.b } else { l.a }) ?? 0
+                            t.row(toile.Box { h: 23.0, bg }) { mut t =>
+                                t.row(toile.Box { w: 49.0, justify: .End }) { mut t => t.text("${number + 1}", toile.Type { size: 12.5, face: look.FACE_MENLO, ink: look.DIM }) }
+                                t.row(toile.Box { w: 29.0, justify: .Center }) { mut t => t.text(sign, toile.Type { size: 12.5, face: look.FACE_MENLO, ink: tint }) }
+                                t.text(l.text, toile.Type { size: 12.5, face: look.FACE_MENLO })
+                            }
+                        }
+                        t.rect(toile.Box { h: (shown.len() - end).to_f32() * 23.0 })
+                    }
+                }
+            }
+            t.row(toile.Box { h: 35.0, px: 12.0, gap: 8.0, justify: .Between }) { mut t => bouts.label(mut t, "Lecture seule"); bouts.label(mut t, "⌘ J   Retour au fil") }
+        }
+    }
+}
+
+test "une proposition montre ses retraits puis ses ajouts" {
+    let p = open(Source { kind: .Ask, title: "a", old: "1\n2\n3\n", new: "1\nX\n3\n" }, [])
+    assert p.rows.len() == 4 && p.rows[1].b is .None && p.rows[2].a is .None && !p.limited
+    p.shift(false)
+    assert p.view == 2
+}

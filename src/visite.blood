@@ -1,0 +1,309 @@
+/// Glacier, le premier lancement : un compte, un dossier, puis le premier message. Rien n'ouvre une
+/// session ni un navigateur avant un clic qui le dit.
+namespace visite
+
+const STEPS: [str; 4] = ["BIENVENUE", "COMPTE", "PROJET", "PRÊT"];
+const ACCOUNT: u64 = 1
+const LAST: u64 = 3
+const MINT: u32 = 0x9fe5c3ff
+const NIGHT: u32 = 0x1a1a1bff
+const PANEL: u32 = 0x222223ff
+pub const WAVES: u32 = 50
+/// Proposés d'abord : ce que la plupart des gens paient déjà.
+const USUAL: [(str, str, str); 4] = [("anthropic", "Claude", "Abonnement Pro ou Max"), ("openai-codex", "ChatGPT", "Abonnement Plus ou Pro"), ("github-copilot", "GitHub Copilot", "Abonnement Copilot"), ("xai", "Grok", "Compte xAI")]
+
+pub struct Tour {
+    pub page: u64 = 0
+    pub folder: str = ""
+    pub note: str = ""
+    /// Ouverte plus tard, depuis un fil qui n'a pas de compte.
+    pub account_only: bool = false
+    /// Le début de la page, pour ses animations.
+    pub since: u64 = 0
+}
+
+@derive(Copy) pub enum Act { Show, Accounts, Leave, Next, Step(u64), Folder, Forget, Take(u64), Connect(u64), Providers, Detect }
+
+pub fn seen(dir: str) -> str { "$dir/glacier-v2.seen" }
+
+/// Au premier lancement, sauf si l'introduction a déjà été vue dans la version Rust.
+pub fn first(mut d: desk.Desk) needs { desk.World } {
+    if d.warning != "" || (std.sys.Fs.exists(seen(d.dir)) ?? true) || (std.sys.Fs.exists("${d.home}/Library/Application Support/Unharnessed Perso/glacier-v2.seen") ?? false) { return }
+    d.tour = .Some(Tour { since: d.now })
+}
+
+pub fn allowed(d: desk.Desk) -> bool { !d.chats.any({ c => c.busy() || (c.queue.next is .Some(_)) || (c.gate is .Some(_)) || c.review.busy }) }
+
+pub fn show(mut d: desk.Desk, accounts: bool) {
+    if !allowed(d) { return }
+    d.notice = ""
+    d.tour = .Some(Tour { page: if accounts { ACCOUNT } else { 0 }, account_only: accounts, since: d.now })
+    d.focus = .None
+}
+
+pub fn leave(mut d: desk.Desk) needs { desk.World } {
+    d.tour = .None
+    d.focus = .Draft
+    if d.warning == "" { let _ = try { std.sys.Fs.make_dir_all(d.dir)?; std.sys.Fs.write_atomic(seen(d.dir), "")? } }
+}
+
+pub fn step(mut d: desk.Desk, page: u64) {
+    if d.tour is .Some(t) && !t.account_only { d.tour = .Some(Tour { page: std.num.min<u64>(page, LAST), note: "", since: d.now, folder: t.folder.clone() }) }
+}
+
+/// La page suivante. Après la dernière : le dossier à ouvrir, ou « . » pour écrire sans projet.
+pub fn next(mut d: desk.Desk) -> str needs { desk.World } {
+    let .Some(t) = d.tour else { return "" }
+    if t.account_only { leave(mut d); return "" }
+    if t.page < LAST { let n = t.page + 1; step(mut d, n); return "" }
+    let folder = t.folder.clone()
+    if folder == "" { leave(mut d); return if d.cli is .Some(_) && d.at() is .None { "." } else { "" } }
+    if !(std.sys.Fs.exists(folder) ?? false) { note(mut d, "Dossier introuvable. Choisis un autre dossier à l’étape 03."); return "" }
+    if d.cli is .None { step(mut d, ACCOUNT); return "" }
+    leave(mut d)
+    folder
+}
+pub fn note(mut d: desk.Desk, what: str) { if d.tour is .Some(t) { d.tour = .Some(Tour { page: t.page, folder: t.folder.clone(), note: what.clone(), account_only: t.account_only, since: t.since }) } }
+pub fn choose(mut d: desk.Desk, folder: str) { if d.tour is .Some(t) { d.tour = .Some(Tour { page: t.page, folder: folder.clone(), account_only: t.account_only, since: t.since }) } }
+
+/// Le compte d'un bouton : son identifiant, et son nom.
+pub fn account(k: u64) -> (str, str) { (USUAL[k].0.clone(), USUAL[k].1.clone()) }
+
+// ------------------------------------------------------------------------------------- Le décor
+
+priv fn curve(p: f32, c: f32, e: f32, q: f32, v: f32) -> f32 { let r = 1.0 - v; r * r * r * p + 3.0 * r * r * v * c + 3.0 * r * v * v * e + v * v * v * q }
+/// Où passe un éclat, le long des deux courbes du relief.
+priv fn glint(a: f32, t: f32) -> (f32, f32) {
+    if t < 0.5 { let k = t * 2.0; return (curve(-8.0, 270.0, 460.0, 750.0, k), curve(200.0 + a * 14.0, 60.0 + a * 8.0, 410.0 + a * 14.0, 220.0, k)) }
+    let v = t * 2.0 - 1.0
+    (curve(750.0, 950.0, 1110.0, 1508.0, v), curve(220.0, 70.0 - a * 15.0, 400.0 + a * 5.0, 153.0 + a * 18.0, v))
+}
+priv fn thaw(t: f32, row: u64) -> f32 {
+    let far = if row > 20 { row - 20 } else { 20 - row }
+    1.0 - toile.ease((t - (0.08 + 0.038 * far.to_f32() + 0.014 * ((row * 7) % 5).to_f32())) / 0.67)
+}
+priv fn side(w: f32, h: f32) -> f32 { std.num.min<f32>(std.num.clamp<f32>(w * 0.084, 84.0, 132.0), h * 0.154) }
+priv fn part(rgba: u32, a: f32) -> u32 { (rgba & 0xffffff00) | (std.num.clamp<f32>(a, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Le relief est une image fixe. Seuls le dégel, les anneaux et les éclats se peignent à chaque image.
+pub fn paint(t: Tour, z: ui.Rect, mut k: toile.Keep, mut b: toile.Brush) {
+    let done = t.page == LAST
+    let run = !k.still
+    let at = k.now.saturating_sub(t.since).to_f32() / 1_000_000_000.0
+    if run { k.moving = true }
+    if !done && run && at < 1.6 {
+        for i in 0..32u64 {
+            let v = thaw(at, i)
+            if v > 0.0 { b.plate(0.0, std.f32.floor(z.h * i.to_f32() / 32.0), z.w, std.f32.ceil(z.h / 32.0) + 1.0, part(NIGHT, v)) }
+        }
+    }
+    let rise = if run { toile.ease((at - 0.18) / 0.7) } else { 1.0 }
+    let cy = z.h * 0.66
+    let s = side(z.w, z.h)
+    for (ratio, alpha) in [(0.94f32, 0.17f32), (1.28, 0.08)] { b.arc(z.w * 0.5, cy, s * (ratio + (if run { 0.018 * std.f32.sin(at * 1.75) } else { 0.0 })), 1.0, 0.0, 1.0, part(look.ICE, alpha * rise)) }
+    if !run { return }
+    for i in 0..5u64 {
+        let n = i.to_f32()
+        let elapsed = at - 0.15 - n * 0.69
+        if elapsed < 0.0 { continue }
+        let turns = elapsed / (5.0 + n * 0.57)
+        let u = turns - std.f32.floor(turns)
+        let (x, y) = glint(n * 3.0 - 7.0, u)
+        let (px, py) = (x * z.w / 1500.0, cy + (y - 220.0) * std.num.min<f32>(z.h * 0.45, 500.0) / 440.0)
+        for (radius, light) in [(4.5f32, 0.1f32), (1.65, 0.96)] { b.plate(px - radius, py - radius, radius * 2.0, radius * 2.0, part(0xbdeeffff, light * std.f32.sin(u * 3.1415927) * rise), radius) }
+    }
+}
+
+priv fn landscape(d: desk.Desk, t: Tour, w: f32, h: f32, mut tr: toile.Tree) {
+    let hero = t.page == 0 || t.page == LAST
+    let fjord = tr.keep.photos.ask(if hero { .File("${d.assets}/Fjord.webp") } else { .Night("${d.assets}/Fjord.webp") }, 2400)
+    let core = tr.keep.photos.ask(.File("${d.assets}/Glacier.png"), 480)
+    tr.col(toile.Box { abs: true, left: 0.0, top: 0.0, w, h, clip: true, bg: NIGHT }) { mut tr =>
+        if fjord != 0 { tr.col(toile.Box { abs: true, left: 0.0, top: 0.0, w, h }) { mut tr => tr.picture(fjord, w, h) } }
+        if !hero { return }
+        tr.hole(WAVES, toile.Box { abs: true, left: 0.0, top: 0.0, w, h })
+        let s = side(w, h)
+        let outer = s * 1.875
+        tr.col(toile.Box { id: toile.name("glacier", t.page), abs: true, left: (w - outer) * 0.5, top: h * 0.66 - outer * 0.5, w: outer, h: outer, rise: 14.0, rise_ms: 610.0 }) { mut tr =>
+            if core != 0 { tr.picture(core, outer, outer) }
+            if t.page == LAST { tr.row(toile.Box { abs: true, bottom: s * 0.35, right: s * 0.35, w: 31.0, h: 31.0, radius: 15.5, justify: .Center, rim: NIGHT, rim_w: 2.0, bg: MINT }) { mut tr => tr.icon(icones.CHECK, 16.0, NIGHT) } }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------- Vue
+
+priv fn go(a: Act) -> desk.Msg { .Tour(a) }
+
+priv fn pill(mut t: toile.Tree, text: str, main: bool, a: Act) {
+    t.row(toile.Box { h: 39.0, px: 16.0, gap: 12.0, radius: 19.5, justify: .Center, group: true, rim: if main { 0xe9f7feff } else { 0xd3ebff30 }, bg: if main { 0xeff9ffff } else { 0x11161cff }, glide: if main { look.ICE } else { 0x25313aff } }) { mut t =>
+        t.on(go(a))
+        t.text(text, toile.Type { size: 15.0, ink: if main { NIGHT } else { 0xd7e0e8ff } })
+        if main { t.icon(icones.RIGHT, 14.0, NIGHT) }
+    }
+}
+priv fn panel(w: f32) -> toile.Box { toile.Box { w, radius: 16.0, rim: look.EDGE, bg: PANEL, shadow: 2, clip: true } }
+priv fn pair(mut t: toile.Tree, top: str, bottom: str) { t.col(toile.Box { flex: 1.0, gap: 4.0 }) { mut t => t.text(top, toile.Type { size: 15.0, cut: true }); t.text(bottom, toile.Type { size: 12.0, ink: look.DIM, cut: true }) } }
+priv fn mono(mut t: toile.Tree, text: str, ink: u32) { t.text(text, toile.Type { size: 12.0, face: look.FACE_MENLO, ink, line: 25.0 }, toile.Box { px: 16.0 }) }
+
+priv fn card(mut t: toile.Tree, w: f32, icon: marques.Mark, key: u32, name: str, about: str, done: bool, a: Act) {
+    t.row(toile.Box { w, h: 62.0, px: 14.0, gap: 12.0, radius: 13.0, rim: if done { 0x3f6b5bff } else { look.EDGE }, bg: PANEL, hover: look.RAISED_2 }) { mut t =>
+        t.on(go(a))
+        if key != 0 { t.icon(key, 22.0, look.ICE) } else { bouts.small(mut t, icon, 24.0) }
+        pair(mut t, name, about)
+        t.icon(if done { icones.CHECK } else { icones.RIGHT }, if done { 16.0 } else { 14.0 }, if done { MINT } else { look.DIM })
+    }
+}
+
+priv fn accounts(d: desk.Desk, wide: f32, mut t: toile.Tree) {
+    let half = (wide - 10.0) * 0.5
+    let shown: Vec<u64> = []
+    for k in 0..USUAL.len() { let id = USUAL[k].0.clone(); if !d.accounts_known || d.accounts.any({ a => a.id == id && a.browser }) { shown.push(k) } }
+    // Les comptes hors de cette liste comptent aussi.
+    let others: u64 = 0
+    for a in d.accounts { if a.connected { let usual = false; for u in USUAL { if u.0 == a.id && a.browser { usual = true } }; if !usual { others += 1 } } }
+    t.col(toile.Box { w: wide, gap: 12.0 }) { mut t =>
+        t.col(toile.Box { gap: 10.0 }) { mut t =>
+            let n = shown.len() + 1
+            for r in 0..(n + 1) / 2 {
+                t.row(toile.Box { gap: 10.0 }) { mut t =>
+                    for c in r * 2..std.num.min<u64>(r * 2 + 2, n) {
+                        if c == shown.len() { card(mut t, half, marques.Mark { icon: 0, ink: 0 }, icones.KEY7, "Clé API ou autre", if others == 0 { "Gemini, OpenRouter, modèle local…" } else if others == 1 { "1 autre accès connecté" } else { "$others autres accès connectés" }, false, .Providers); continue }
+                        let k = shown[c]
+                        let id = USUAL[k].0.clone()
+                        let done = d.accounts.any({ a => a.id == id && a.connected })
+                        card(mut t, half, marques.provider(id, false), 0, USUAL[k].1, if done { "Connecté" } else { USUAL[k].2.clone() }, done, .Connect(k))
+                    }
+                }
+            }
+        }
+        t.text("La connexion se fait sur le site du fournisseur. Tes accès restent sur cet ordinateur.", toile.Type { size: 12.0, ink: look.DIM, line: 18.0, wrap: true })
+    }
+}
+
+/// Le CLI est introuvable : où le prendre, ou lequel choisir.
+priv fn install(d: desk.Desk, wide: f32, mut t: toile.Tree) {
+    t.col(toile.Box { px: 16.0, py: 16.0, gap: 12.0, ..panel(wide) }) { mut t =>
+        t.row(toile.Box { gap: 12.0 }) { mut t => t.icon(icones.TERM, 24.0, look.ICE); pair(mut t, "Unharnessed CLI", "Installe le CLI ou sélectionne son exécutable."); bouts.label(mut t, "Non détecté", 12.0, 0xf6c991ff) }
+        t.col(toile.Box { py: 8.0, radius: 8.0, bg: NIGHT }) { mut t => mono(mut t, "› unharnessed --mode acp", look.ICE); mono(mut t, "Aucune commande exécutée pendant la détection.", look.DIM) }
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.icon_button(mut t, "Choisir le CLI…", icones.FOLDER, look.ICE, .PickCli)
+            bouts.button(mut t, "Détecter", go(.Detect))
+            bouts.button(mut t, "Site officiel ↗", .Browse("https://unharnessed.dev/fr"))
+        }
+        if d.notice != "" { bouts.label(mut t, d.notice, 12.0, look.ICE) }
+    }
+}
+
+priv fn folders(d: desk.Desk, t: Tour, wide: f32, mut tr: toile.Tree) {
+    tr.col(toile.Box { w: wide, gap: 8.0 }) { mut tr =>
+        tr.row(toile.Box { gap: 12.0, px: 12.0, py: 12.0, radius: 12.0, bg: PANEL, rim: look.EDGE }) { mut tr =>
+            tr.icon(icones.FOLDER, 23.0, look.ICE)
+            pair(mut tr, if t.folder == "" { "Aucun dossier choisi" } else { std.path.file_name(t.folder) ?? t.folder }, if t.folder == "" { "Tu peux aussi continuer sans projet." } else { t.folder.clone() })
+            pill(mut tr, "Choisir…", false, .Folder)
+            if t.folder != "" { bouts.action(mut tr, icones.CLOSE, "Retirer le dossier", go(.Forget)) }
+        }
+        for k in 0..std.num.min<u64>(d.recent.len(), 3) {
+            let path = d.recent[k].clone()
+            tr.row(toile.Box { h: 40.0, gap: 12.0, px: 12.0, radius: 8.0, bg: if t.folder == path { look.RAISED_2 } else { PANEL }, hover: 0x24343fff }) { mut tr =>
+                tr.on(go(.Take(k)))
+                tr.icon(icones.HISTORY, 15.0, look.DIM)
+                tr.text(std.path.file_name(path) ?? path, toile.Type { size: 15.0, cut: true }, toile.Box { max_w: 210.0 })
+                tr.text(path, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+            }
+        }
+        bouts.label(mut tr, "Le dossier ne sera ouvert qu’après ton accord à la dernière étape.")
+    }
+}
+
+/// Les deux lignes du titre, l'explication, puis le bouton.
+priv fn words(d: desk.Desk, t: Tour) -> (str, str, str, str) {
+    let cli = d.cli is .Some(_)
+    if t.page == 0 { return ("Unharnessed.", "Du code à la revue.", "Tes modèles, tes fichiers et ton terminal, réunis sur ton Mac.", "Découvrir") }
+    if t.page == ACCOUNT && cli {
+        let done = d.accounts_known && !quotas.missing(d)
+        return (if done { "C’est bon." } else { "Une seule étape." }, if done { "Ton compte est connecté." } else { "Connecte ton compte." }, "Tout le reste est déjà installé. Utilise l’abonnement ou la clé que tu as déjà.", if t.account_only { "Revenir au fil" } else if done { "Continuer" } else { "Plus tard" })
+    }
+    if t.page == ACCOUNT { return ("Sur ton Mac.", "Installe le CLI.", "Le CLI relie ton espace de travail aux modèles et gère tes identifiants.", "Continuer") }
+    if t.page == 2 { return ("Ton espace de travail.", "Par où commencer ?", "Choisis un dossier de confiance. L’agent pourra exécuter des commandes et modifier ses fichiers.", "Continuer") }
+    if t.folder != "" { return ("Ton projet.", "Place au code.", "Écris ta première demande : l’agent travaillera dans ce dossier.", if cli { "Ouvrir le projet" } else { "Configurer le CLI" }) }
+    ("À ton rythme.", "Tout est prêt.", "Écris ta première demande. Tu pourras ouvrir un dossier à tout moment avec ⌘ O.", "Commencer")
+}
+
+pub fn view(d: desk.Desk, t: Tour, mut tr: toile.Tree) needs { prose.Ruler } {
+    let (w, h) = (d.info.w, d.info.h)
+    let hero = t.page == 0 || t.page == LAST
+    let small = h < 710.0
+    let frame = std.num.min<f32>(w * (if w < 1050.0 { 0.91 } else { 0.82 }), 1190.0)
+    let pad = std.num.min<f32>(w * 0.042, 72.0)
+    let room = frame - pad * 2.0 - 2.0
+    let scale = if hero { std.num.min<f32>(std.num.clamp<f32>(w * 0.047, 39.0, 74.0), h * 0.076) } else { std.num.min<f32>(std.num.clamp<f32>(w * 0.038, 36.0, 57.0), h * 0.063) }
+    let (one, two, detail, action) = words(d, t)
+    landscape(d, t, w, h, mut tr)
+    tr.col(toile.Box { w, h, align: .Center }) { mut tr =>
+        tr.row(toile.Box { w, h: if small { 46.0 } else { 58.0 }, pl: 94.0, pr: w * 0.031, gap: 12.0, rim_b: 0xffffff18 }) { mut tr =>
+            bouts.wordmark(mut tr, 20.0)
+            bouts.label(mut tr, "Blood")
+            tr.col(toile.Box { flex: 1.0, h: toile.FULL }) { mut tr => tr.on_down(.Grab) }
+            tr.text("0${t.page + 1} / 04", toile.Type { size: 12.0, face: look.FACE_MENLO, ink: look.DIM })
+            bouts.button(mut tr, if t.page == LAST || t.account_only { "Fermer" } else { "Passer l’introduction" }, go(.Leave))
+        }
+        tr.col(toile.Box { w: frame, px: pad, flex: 1.0, rim_l: 0xd3ebff12, rim_r: 0xd3ebff12 }) { mut tr =>
+            tr.col(toile.Box { pt: if small { 20.0 } else if hero { h * 0.06 } else { h * 0.043 }, gap: if small { 9.0 } else { 16.0 } }) { mut tr =>
+                tr.row(toile.Box { gap: 12.0 }) { mut tr => tr.rect(toile.Box { w: 25.0, h: 1.0, bg: look.ICE }); tr.text(STEPS[t.page], toile.Type { size: 11.0, face: look.FACE_MENLO, ink: 0xb1ccdbff }) }
+                tr.col(toile.Box {}) { mut tr =>
+                    tr.text(one, toile.Type { size: scale, line: scale * 1.07, ink: 0x89939eff })
+                    // Le point final est en couleur.
+                    let cut = prose.take(two, prose.count(two) - 1).len()
+                    tr.row(toile.Box {}) { mut tr => tr.text(two[..cut], toile.Type { size: scale, line: scale * 1.07 }); tr.text(two[cut..], toile.Type { size: scale, line: scale * 1.07, ink: look.ICE }) }
+                }
+                let info = toile.Type { size: if small { 15.0 } else { 17.0 }, line: if small { 20.0 } else { 24.0 }, ink: 0xb4bdc8ff, wrap: true }
+                let most = if !hero { std.num.min<f32>(room - 265.0, 520.0) } else if t.page == LAST { room * 0.61 } else { room }
+                if hero {
+                    tr.text(detail, info, toile.Box { max_w: most, own: .Start })
+                    tools(t, action, mut tr)
+                } else { tr.row(toile.Box { justify: .Between, gap: 12.0, align: .End }) { mut tr => tr.text(detail, info, toile.Box { max_w: most, soft: true }); tools(t, action, mut tr) } }
+                if t.page == LAST { summary(d, t, std.num.min<f32>(room * 0.32, 314.0), small, if small { 42.0 } else { h * 0.11 }, mut tr) }
+            }
+            if t.note != "" { bouts.label(mut tr, t.note, 12.0, 0xffababff) }
+            tr.col(toile.Box { flex: 1.0, justify: .Center, align: .Center }) { mut tr =>
+                tr.col(toile.Box { id: toile.name("scene", t.page), rise: 10.0, rise_ms: 290.0 }) { mut tr =>
+                    let wide = std.num.min<f32>(room, 660.0)
+                    if t.page == ACCOUNT { if d.cli is .Some(_) { accounts(d, wide, mut tr) } else { install(d, wide, mut tr) } }
+                    if t.page == 2 { folders(d, t, wide, mut tr) }
+                }
+            }
+            tr.row(toile.Box { h: if small { 45.0 } else { 62.0 }, rim_t: 0xffffff15, justify: .Between }) { mut tr =>
+                tr.row(toile.Box { w: 150.0 }) { mut tr => tr.text("GLACIER   /   ${palette.VERSION}", toile.Type { size: 11.0, face: look.FACE_MENLO, ink: look.DIM }) }
+                tr.row(toile.Box { gap: 4.0 }) { mut tr =>
+                    for j in 0..STEPS.len() {
+                        tr.row(toile.Box { w: 37.0, h: 32.0 }) { mut tr => tr.on(go(.Step(j))); tr.tip(STEPS[j]); tr.rect(toile.Box { w: 37.0, h: 2.0, bg: if j == t.page { look.ICE } else if j < t.page { 0x447182ff } else { 0x363d45ff } }) }
+                    }
+                }
+                tr.row(toile.Box { w: 150.0, justify: .End, gap: 8.0 }) { mut tr => bouts.keycap(mut tr, "←"); bouts.keycap(mut tr, "→"); bouts.label(mut tr, "Naviguer") }
+            }
+        }
+    }
+}
+
+priv fn tools(t: Tour, action: str, mut tr: toile.Tree) {
+    tr.row(toile.Box { gap: 8.0, own: .Start }) { mut tr =>
+        if t.page > 0 && !t.account_only { pill(mut tr, "Retour", false, .Step(t.page - 1)) }
+        pill(mut tr, action, true, .Next)
+    }
+}
+
+priv fn summary(d: desk.Desk, t: Tour, w: f32, small: bool, top: f32, mut tr: toile.Tree) {
+    let state = if d.cli is .None { "CLI à installer" } else if !d.accounts_known { "Vérification…" } else if quotas.missing(d) { "À connecter" } else { "Connecté" }
+    let rows: Vec<(str, str)> = [("Compte", state), ("Projet", if t.folder == "" { "Plus tard" } else { std.path.file_name(t.folder) ?? t.folder }), ("Python", if d.cli is .Some(_) { "Prêt" } else { "Plus tard" })]
+    tr.col(toile.Box { abs: true, right: 0.0, top, id: toile.name("resume"), rise: 7.0, rise_ms: 330.0, ..panel(w) }) { mut tr =>
+        for (key, value) in rows {
+            tr.row(toile.Box { h: if small { 38.0 } else { 46.0 }, rim_b: look.EDGE, gap: 8.0, px: 12.0 }) { mut tr => bouts.label(mut tr, key); tr.text(value, toile.Type { size: 15.0, cut: true, at: 1.0 }, toile.Box { flex: 1.0 }) }
+        }
+    }
+}
+
+test "les éclats suivent le relief d'un bord à l'autre, et le dégel finit par tout montrer" {
+    assert glint(0.0, 0.0).0 == -8.0 && (glint(0.0, 0.4999).0 - 750.0).abs() < 1.0 && (glint(0.0, 0.5).0 - 750.0).abs() < 1.0
+    assert thaw(0.0, 20) == 1.0 && thaw(1.6, 0) < 0.01 && thaw(1.6, 31) < 0.01
+}

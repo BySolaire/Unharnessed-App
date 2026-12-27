@@ -1,0 +1,136 @@
+/// L'accueil : le fond animé, le mot-symbole, le dernier fil, et un brouillon qui ne part nulle
+/// part tant qu'aucun projet n'est choisi.
+namespace accueil
+
+const CENTER: f32 = 0.43
+pub const FIELD: u32 = 2
+
+pub fn title_size(m: cadre.Page) -> f32 { if m.short || m.width < 565.0 { 37.0 } else { 46.0 } }
+
+/// Le mot-symbole tient dans la place libre au-dessus de la rédaction.
+pub fn headline(m: cadre.Page, alpha: f32, mut t: toile.Tree) {
+    let size = title_size(m)
+    t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h: std.num.min<f32>(m.stage * CENTER + size * 0.705, m.height), align: .Center, justify: .End, fade: m.alpha * alpha }) { mut t => bouts.wordmark(mut t, size) }
+}
+
+/// Le fond couvre toute la page et contourne la rédaction.
+pub fn vista(mut t: toile.Tree, alpha: f32) {
+    t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h: toile.FULL, clip: true, fade: alpha }) { mut t => t.hole(FIELD, toile.Box { w: toile.FULL, h: toile.FULL }) }
+}
+
+pub fn view(d: desk.Desk, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let draft = d.welcome.text != ""
+    t.col(toile.Box { flex: 1.0 }) { mut t =>
+        vista(mut t, 1.0)
+        t.col(toile.Box { flex: 1.0, clip: true, align: .Center }) { mut t =>
+            t.on_down(.Write)
+            headline(m, 1.0, mut t)
+            last(d, m, mut t)
+        }
+        redac.tray(d, m, mut t, { mut t =>
+            bouts.square(mut t, icones.PLUS, "Ouvrir un projet  ⌘ O", .OpenProject, toile.Box { mb: 9.0 })
+            t.rect(toile.Box { w: 4.0 })
+            t.hole(redac.EDITOR, toile.Box { id: redac.EDITOR.to_u64(), w: m.field(), h: toile.FULL, clip: true, cursor: .Text })
+            t.space()
+            bouts.press(mut t, "preparer", icones.UP, if draft { .Ready } else { .Off }, "Choisir le projet sans envoyer  ↵", .Recents, toile.Box { mb: 9.0 })
+        }, { mut t =>
+            t.row(toile.Box { px: 4.0, gap: 6.0, h: 25.0, radius: 7.0, group: true, glide: 0x333335ff }) { mut t =>
+                t.on(.Recents)
+                t.control(icones.FOLDER, 14.0, look.SOFT, d.recents_open)
+                bouts.label(mut t, "Choisir un projet", 12.5, look.SOFT)
+                t.chevron(d.recents_open, true, 11.0)
+            }
+            t.space()
+            bouts.label(mut t, if d.cli is .None { "CLI à configurer" } else if draft && m.column > 510.0 { "Brouillon · aucun envoi à l’ouverture" } else { "Brouillon local" }, 12.0, look.DIM, toile.Box { soft: true })
+        }, { mut t => if d.recents_open { chooser(d, m, mut t) } })
+    }
+}
+
+/// Le dernier onglet fermé, ou le dernier fil regardé.
+priv fn last(d: desk.Desk, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let closed = d.closed.len() > 0
+    if !closed && d.tabs.len() == 0 { return }
+    let i = if closed { d.closed[d.closed.len() - 1].0 } else { d.tabs[d.tabs.len() - 1] }
+    if i >= d.chats.len() { return }
+    let c = d.chats[i]
+    t.col(toile.Box { abs: true, left: 0.0, w: toile.FULL, top: m.stage * CENTER + (if m.short { 38.0 } else { 48.0 }), align: .Center }) { mut t =>
+        t.row(toile.Box { h: 34.0, fade: m.alpha, radius: 17.0, rim: 0xffffff26, bg: look.BG, hover: look.RAISED, px: 12.0, gap: 8.0 }) { mut t =>
+            t.on(if closed { desk.Msg.Reopen } else { desk.Msg.Go(i) })
+            t.tip("${if closed { "Rouvrir  ⇧ ⌘ T" } else { "Afficher" }} · ${projets.name(d, c.path)} · ${c.title()}")
+            if closed { bouts.label(mut t, "Rouvrir") }
+            t.text(prose.fit(c.title(), 13.0, 0, 205.0), toile.Type { size: 13.0 })
+            t.icon(icones.RIGHT, 12.0, look.DIM)
+        }
+    }
+}
+
+priv fn line(d: desk.Desk, m: cadre.Page, k: u64, icon: u32, name: str, note: str, key: str, path: str, mut t: toile.Tree) {
+    t.row(toile.Box { id: toile.name("recent", k), h: if m.short { 32.0 } else { 36.0 }, gap: 8.0, px: 8.0, group: true }) { mut t =>
+        t.on(.Recent(k))
+        t.on_over(.Aim(k))
+        if path != "" { t.tip(path) }
+        bouts.menu_cursor(mut t, d.choice == k)
+        if !blason.paint(d, path, 15.0, mut t) { t.control(icon, if note != "" { 15.0 } else { 16.0 }, look.DIM) }
+        t.text(name, toile.Type { size: 14.0, cut: true }, toile.Box { max_w: 144.0 })
+        if note != "" {
+            t.text(note, toile.Type { size: 12.0, ink: look.DIM, cut: true, at: 1.0 }, toile.Box { flex: 1.0 })
+            t.icon(icones.RIGHT, 12.0, 0xb5c1ceff)
+        } else { t.space() }
+        if key != "" { bouts.keycap(mut t, key) }
+    }
+}
+
+/// Les projets récents, puis un autre dossier, puis aucun projet.
+priv fn chooser(d: desk.Desk, m: cadre.Page, mut t: toile.Tree) {
+    let any = d.recent.len() > 0
+    t.col(toile.Box { abs: true, left: 0.0, bottom: m.tray + 8.0, w: std.num.min<f32>(m.column, 470.0), rise: 4.0, rise_ms: 140.0, px: 6.0, py: 6.0, ..bouts.popover() }) { mut t =>
+        t.row(toile.Box { justify: .Between, px: 8.0, h: 27.0 }) { mut t =>
+            bouts.label(mut t, if any { "Projets récents" } else { "Où travailler ?" })
+            if any {
+                t.row(toile.Box { group: true }) { mut t =>
+                    t.on(.ClearRecents)
+                    t.text("Effacer la liste", toile.Type { size: 12.0, ink: look.DIM, hot: look.ICE })
+                }
+            }
+        }
+        for k in 0..d.recent.len() { line(d, m, k, icones.FOLDER, projets.name(d, d.recent[k]), chat.short_path(d.recent[k], d.home), "", d.recent[k], mut t) }
+        line(d, m, d.recent.len(), icones.PLUS, "Autre dossier…", "", "⌘ O", "", mut t)
+        line(d, m, d.recent.len() + 1, icones.THREAD, "Sans projet", "", "", "", mut t)
+    }
+}
+
+/// Un fil retrouvé : son agent dort jusqu'à ce que l'utilisateur le réveille.
+pub fn sleeping(d: desk.Desk, i: u64, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let c = d.chats[i]
+    let lead = c.draft.text
+    t.col(toile.Box { flex: 1.0, h: toile.FULL, clip: true, align: .Center, justify: .Center, gap: 12.0 }) { mut t =>
+        vista(mut t, 1.0)
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            if !blason.paint(d, c.path, 16.0, mut t) { t.icon(icones.FOLDER, 16.0, 0xb5c1ceff) }
+            bouts.label(mut t, prose.fit(projets.name(d, c.path), 12.0, 0, m.width * 0.75 - 24.0))
+        }
+        t.text(prose.fit(c.title(), 21.0, 0, m.width * 0.78), toile.Type { size: 20.0, face: ui.FACE_SEMIBOLD })
+        if c.meta.interrupted { bouts.label(mut t, "Tour interrompu · vérifie les fichiers avant de continuer", 12.0, 0xf6c991ff) }
+        if c.queue.items.len() > 0 {
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                bouts.label(mut t, "File en pause · ${c.queue.items.len()}", 12.0, 0xf6c991ff)
+                bouts.icon_button(mut t, "Copier la file", icones.COPY, look.ICE, .CopyQueue, look.ICE)
+            }
+        }
+        bouts.label(mut t, if c.trouble != "" { c.trouble } else if lead != "" { "Brouillon retrouvé · envoi manuel" } else { "Espace restauré · agent en veille" })
+        t.row(toile.Box { gap: 8.0, mt: 8.0 }) { mut t =>
+            t.row(toile.Box { px: 20.0, py: 8.0, radius: 18.5, bg: look.ICE, glide: 0xbdeeffff }) { mut t =>
+                t.on(.Wake(i))
+                t.text(if c.trouble == "" { "Reprendre" } else { "Réessayer" }, toile.Type { size: 13.0, ink: 0x06141cff })
+            }
+            if c.trouble == agent.AWAY { bouts.button(mut t, "Changer de dossier…", .Project { path: c.path.clone(), act: .Move }) }
+            bouts.button(mut t, "Rechercher   ⌘ F", .Find(false))
+        }
+        if lead != "" {
+            t.row(toile.Box { max_w: m.width * 0.85, gap: 8.0, radius: 8.0, px: 12.0, py: 4.0, bg: look.RAISED }) { mut t =>
+                bouts.label(mut t, prose.take(lead.lines()[0], 74), 12.0, look.DIM, toile.Box { soft: true })
+                bouts.icon_button(mut t, "Copier le brouillon", icones.COPY, look.ICE, .CopyDraft, look.ICE)
+            }
+        }
+    }
+}

@@ -1,0 +1,92 @@
+/// La comparaison de deux textes, ligne à ligne : le plus petit nombre de retraits et d'ajouts
+/// (algorithme de Myers).
+namespace ecarts
+
+/// Les lignes `a..b` d'avant deviennent les lignes `c..d` d'après.
+@derive(Copy, Eq, Show) pub struct Gap { pub a: u64, pub b: u64, pub c: u64, pub d: u64 }
+
+priv fn far(row: Vec<i32>, at: i64) -> i64 { if at < 0 || at >= row.len().to_i64() { -1 } else { row[at.to_u64()].to_i64() } }
+
+/// Rien quand il faut plus de `most` retraits et ajouts.
+pub fn between(x: Vec<str>, y: Vec<str>, most: u64) -> Option<Vec<Gap>> {
+    // Le début et la fin communs ne se cherchent pas.
+    let lead: u64 = 0
+    while lead < x.len() && lead < y.len() && x[lead] == y[lead] { lead += 1 }
+    let tail: u64 = 0
+    while tail < x.len() - lead && tail < y.len() - lead && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    let n = (x.len() - lead - tail).to_i64()
+    let m = (y.len() - lead - tail).to_i64()
+    if n == 0 || m == 0 { return .Some(if n + m == 0 { [] } else { [Gap { a: lead, b: lead + n.to_u64(), c: lead, d: lead + m.to_u64() }] }) }
+    let max = std.num.min<i64>(n + m, most.to_i64())
+    let mid = max + 1
+    let v: Vec<i32> = Vec.filled((2 * max + 3).to_u64(), 0)
+    // Pour chaque nombre d'écarts, le point le plus loin sur chaque diagonale.
+    let trace: Vec<Vec<i32>> = []
+    let end: i64 = -1
+    for d in 0..=max {
+        let k = 0 - d
+        while k <= d {
+            let at = (mid + k).to_u64()
+            let i: i64 = if k == 0 - d || (k != d && v[at - 1] < v[at + 1]) { v[at + 1].to_i64() } else { v[at - 1].to_i64() + 1 }
+            if d == 0 { i = 0 }
+            let j = i - k
+            while i < n && j < m && x[lead + i.to_u64()] == y[lead + j.to_u64()] { i += 1; j += 1 }
+            v[at] = i.to_i32()
+            if i >= n && j >= m { end = d; break }
+            k += 2
+        }
+        let row: Vec<i32> = []
+        for p in (mid - d - 1).to_u64()..(mid + d + 2).to_u64() { row.push(v[p]) }
+        trace.push(move row)
+        if end >= 0 { break }
+    }
+    if end < 0 { return .None }
+    // On remonte du bout vers le début.
+    let out: Vec<Gap> = []
+    let i = n
+    let j = m
+    let d = end
+    while d > 0 {
+        let k = i - j
+        let row: view Vec<i32> = trace[(d - 1).to_u64()]
+        // La diagonale q est à la place q + d dans la rangée d'avant.
+        let down = k == 0 - d || (k != d && far(row, k - 1 + d) < far(row, k + 1 + d))
+        let q = if down { k + 1 } else { k - 1 }
+        let pi = far(row, q + d)
+        let pj = pi - q
+        let from = if down { Gap { a: pi.to_u64(), b: pi.to_u64(), c: pj.to_u64(), d: (pj + 1).to_u64() } } else { Gap { a: pi.to_u64(), b: (pi + 1).to_u64(), c: pj.to_u64(), d: pj.to_u64() } }
+        let last = out.len()
+        // Des écarts qui se touchent forment un seul changement.
+        if last > 0 && out[last - 1].a == from.b && out[last - 1].c == from.d { out[last - 1].a = from.a; out[last - 1].c = from.c } else { out.push(from) }
+        i = pi
+        j = pj
+        d -= 1
+    }
+    out.reverse()
+    for g in mut out { g.a += lead; g.b += lead; g.c += lead; g.d += lead }
+    .Some(out)
+}
+
+test "les écarts trouvés suffisent à passer d'un texte à l'autre" {
+    let r = std.rand.seeded(7)
+    for round in 0..400u64 {
+        let a: Vec<str> = []
+        let b: Vec<str> = []
+        for _ in 0..r.below(12) { a.push("${r.below(4)}") }
+        for _ in 0..r.below(12) { b.push("${r.below(4)}") }
+        let .Some(gaps) = between(a, b, 100) else { assert false; return }
+        let out: Vec<str> = []
+        let i: u64 = 0
+        for g in gaps {
+            assert g.a >= i && (g.b > g.a || g.d > g.c)
+            while i < g.a { out.push(a[i].clone()); i += 1 }
+            for k in g.c..g.d { out.push(b[k].clone()) }
+            i = g.b
+        }
+        while i < a.len() { out.push(a[i].clone()); i += 1 }
+        assert out == b
+        let _ = round
+    }
+    assert between("a b c d".split(" "), "a X c d".split(" "), 9) == .Some([Gap { a: 1, b: 2, c: 1, d: 2 }])
+    assert between("a b".split(" "), "c d".split(" "), 3) is .None
+}

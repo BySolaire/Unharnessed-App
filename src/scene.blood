@@ -1,0 +1,96 @@
+/// Des gestes rejoués sans fenêtre, pour comparer l'interface à la version Rust.
+namespace scene
+
+priv fn num(w: Vec<str>, i: u64) -> f32 { if i < w.len() { (std.num.parse_f64(w[i]) ?? 0.0).to_f32() } else { 0.0 } }
+
+priv fn key_of(s: str) -> ui.KeyIn {
+    match s { "enter" => .Enter, "esc" => .Escape, "tab" => .Tab, "up" => .Up, "down" => .Down, "left" => .Left, "right" => .Right, "back" => .Backspace, _ => .Char { ch: s.byte(0).to_u32() } }
+}
+
+/// Un message suit le même chemin que dans une vraie fenêtre : la liste de ce qu'elle surveille, le curseur
+/// et la place du texte sont redemandés à chaque fois.
+priv fn go(mut d: desk.Desk, move m: desk.Msg, mut cmds: ui.Cmds<desk.Post>) needs { desk.World } {
+    d.deliver(desk.Post { m: move m }, mut cmds)
+    let sh = ui.app.Shell.new<u64, desk.Post>()
+    veille.watch(d, mut sh)
+    let _ = d.tree.cursor()
+    let _ = d.caret()
+    let _ = d.pane()
+}
+
+/// Un geste : `move x y`, `click x y`, `rclick x y`, `down x y`, `up x y`, `double x y`, `wheel dy`, `wait ms`,
+/// `type texte`, `key touche [cmd shift alt ctrl]`, `projet action dossier`.
+pub fn play(mut d: desk.Desk, line: str, mut cmds: ui.Cmds<desk.Post>) needs { desk.World } {
+    if line == "" { return }
+    let w = line.split(" ")
+    let (x, y) = (num(w, 1), num(w, 2))
+    match w[0] {
+        "move" => go(mut d, .Moved { x, y }, mut cmds)
+        // Entre l'appui et le relâchement, une vraie fenêtre a le temps de se redessiner.
+        "click" | "rclick" => {
+            go(mut d, .Moved { x, y }, mut cmds)
+            go(mut d, .Pressed { x, y, right: w[0] == "rclick", clicks: 1, mods: ui.Mods { cmd: line.contains(" cmd"), shift: line.contains(" shift"), opt: false, ctrl: line.contains(" ctrl") } }, mut cmds)
+            go(mut d, .Frame, mut cmds)
+            go(mut d, .Released { x, y }, mut cmds)
+        }
+        "double" => for n in 1..3u32 { go(mut d, .Pressed { x, y, right: false, clicks: n, mods: ui.Mods {} }, mut cmds); go(mut d, .Released { x, y }, mut cmds) }
+        "down" => go(mut d, .Pressed { x, y, right: false, clicks: 1, mods: ui.Mods {} }, mut cmds)
+        "up" => go(mut d, .Released { x, y }, mut cmds)
+        "leave" => go(mut d, .Left, mut cmds)
+        "size" => go(mut d, .Resized(ui.WindowInfo { w: x, h: y, scale: 2.0, focused: true }), mut cmds)
+        "blur" => go(mut d, .Resized(ui.WindowInfo { focused: false, ..d.info }), mut cmds)
+        "wheel" => go(mut d, .Wheeled { dx: 0.0, dy: x }, mut cmds)
+        "wait" => {
+            let left = x
+            while left > 0.0 {
+                std.sys.Clock.sleep(std.time.millis(16))
+                if d.shell_path is .None { go(mut d, .Shell, mut cmds) }
+                for i in 0..d.chats.len() {
+                    if d.chats[i].link.is_open() { go(mut d, .Arrived(i), mut cmds) }
+                    if d.chats[i].thread.pull.link.is_open() { go(mut d, .PullNews(i), mut cmds) }
+                    if d.chats[i].panel.shell is .Some(s) && s.running() { go(mut d, .Console(i), mut cmds) }
+                }
+                if d.prefs is .Some(p) && p.client.is_open() { go(mut d, .PrefsHeard, mut cmds) }
+                let live: Vec<u64> = []
+                for s in d.servers { live.push(s.id) }
+                for n in live { go(mut d, .Served(n), mut cmds) }
+                let ids: Vec<u64> = []
+                for j in d.jobs { ids.push(j.id) }
+                for n in ids { go(mut d, .Work(n), mut cmds) }
+                let more: Vec<u64> = []
+                for e in d.errands { more.push(e.id) }
+                for n in more { go(mut d, .Errands(n), mut cmds) }
+                go(mut d, .Frame, mut cmds)
+                left -= 16.0
+            }
+        }
+        "type" => go(mut d, .Typed(line[5..].clone()), mut cmds)
+        "key" => go(mut d, .Key { key: key_of(w[1]), mods: ui.Mods { cmd: line.contains(" cmd"), shift: line.contains(" shift"), opt: line.contains(" alt"), ctrl: line.contains(" ctrl") } }, mut cmds)
+        "tick" => go(mut d, .Tick, mut cmds)
+        "attach" => { if d.at() is .Some(i) { desk.attach(mut d, i, [line[7..].clone()]) }; go(mut d, .Frame, mut cmds) }
+        "detach" => if x.to_u64() < d.chats.len() { provide { prose.Ruler.Host(d.host) } { desk.perform(mut d, x.to_u64(), .Detach, mut cmds) }; go(mut d, .Frame, mut cmds) }
+        // Le menu de macOS ne s'ouvre pas ici : son choix arrive directement.
+        "projet" => if w.len() > 2 { go(mut d, .Project { path: w[2].clone(), act: match w[1] { "serveur" => .Serve, "sortie" => .Output, "arret" => .Halt, "epingle" => .Fix, "nom" => .Rename, _ => .None } }, mut cmds) }
+        "tour" => { go(mut d, .Tour(if w.len() < 2 { .Show } else { .Step(x.to_u64()) }), mut cmds) }
+        "dictee" => {
+            let v = voix.Session { chat: d.index, before: "", levels: [] }
+            for k in 0..34u64 { v.levels.push(((k * 37) % 23).to_f32() / 23.0) }
+            d.voice = .Some(v)
+            if d.at() is .Some(i) { d.chats[i].draft.dictate("Ajoute un test pour la recherche"); d.chats[i].draft.tentative = .Some(19) }
+            go(mut d, .Frame, mut cmds)
+        }
+        // Des chiffres inventés : aucun compte n'est lu pendant un essai.
+        "quota" => {
+            let now = d.clock
+            d.board.all[0] = quotas.State { plan: "Max 20x", read: now, parts: [quotas.Part { period: "5 h", left: 42.0, resets: now + 5400, length: 18000 }, quotas.Part { period: "Semaine", left: 71.0, resets: now + 300000, length: 604800 }, quotas.Part { period: "Semaine", model: "Opus", left: 12.0, resets: now + 300000, length: 604800 }] }
+            d.board.all[1] = quotas.State { plan: "Pro", read: now, parts: [quotas.Part { period: "5 h", left: 90.0, resets: now + 9000, length: 18000 }, quotas.Part { period: "Semaine", left: 8.0, resets: now + 200000, length: 604800 }], resets: [quotas.Reset { id: "r", expires: now + 60000 }] }
+            d.board.all[3] = quotas.State { read: now, parts: [quotas.Part { period: "Mois", left: 55.0, resets: now + 900000, length: 2592000 }] }
+            let y = compte.Tally { id: "anthropic", periods: [compte.Sum { threads: 3, tokens: 4200000, cached: 3900000 }, compte.Sum { threads: 14, tokens: 61000000, cached: 55000000 }, compte.Sum { threads: 40, tokens: 210000000, cached: 180000000 }] }
+            for k in 0..compte.DAYS { y.days.push((k * 7919) % 97 * 21000) }
+            y.top = [compte.Top { session: "s0", file: "", folder: "/", title: "x", tokens: 2400000, here: true }, compte.Top { session: "z", file: "", folder: "/x", title: "Réécrire le moteur de rendu en Rust", tokens: 910000 }]
+            d.board.tally = [y, compte.Tally { id: "openai-codex" }, compte.Tally { id: "google-antigravity" }, compte.Tally { id: "xai" }]
+            go(mut d, .Frame, mut cmds)
+        }
+        _ => {}
+    }
+}

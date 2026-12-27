@@ -1,0 +1,403 @@
+/// Les agents : un processus du CLI par fil, sa file d'attente, et ce que l'on fait de ses messages.
+namespace agent
+
+/// Pour que l'agent pose ses questions sous forme de boutons.
+pub const GUIDE: str = "When you cannot continue without a choice from the user, end your message with one fenced code block whose language is `question`: the question on its first line, then two to six short options, one `- option` per line, the recommended one first. This app shows them as buttons. Never use it for anything else."
+
+priv fn post(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } {
+    let bytes = std.mem.replace(mut d.chats[i].session.wire, std.bytes.Bytes.new())
+    d.chats[i].link.send(bytes.view_of())
+}
+
+pub const AWAY: str = "Dossier du projet introuvable"
+
+/// Reprend une session dans le dossier du fil, même s'il a changé de place depuis.
+pub fn back_to(path: str, file: str) -> Vec<str> { ["--cwd", path.clone(), "--resume", file.clone()] }
+
+/// Envoie ce que la session a préparé.
+pub fn flush(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } { post(mut d, i) }
+
+/// Lance le CLI dans `dir`, avec les droits choisis. Un accès restreint est imposé par macOS à tout
+/// le processus, pas seulement demandé à l'agent.
+pub fn program(mut d: desk.Desk, dir: str, access: str, more: Vec<str>) -> Result<pipe.Link, str> needs { desk.World } {
+    let .Some(cli) = d.cli else { return .Err("CLI absent · ouvre le guide de configuration") }
+    let args: Vec<str> = ["--mode", "acp"]
+    // Pour les essais : un autre modèle, ou des sessions à l'écart de celles de l'utilisateur.
+    for word in (std.sys.Env.var("UH_BLOOD_CLI_ARGS") ?? "").split(" ") { if word != "" { args.push(word.clone()) } }
+    for a in more { args.push(a.clone()) }
+    let name = cli.path.clone()
+    if acces.sandbox(access, dir, d.home) is .Some(all) {
+        all.push(name)
+        for a in args { all.push(a.clone()) }
+        args = move all
+        name = "/usr/bin/sandbox-exec"
+    }
+    let link = try pipe.Link.open(name, args, dir, engine.environment(d.vars, cli, d.shell_path ?? ""), d.floor)
+    d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
+    match move link { .Ok(l) => .Ok(move l), .Err(e) => .Err("Le CLI ne démarre pas · ${e.message()}") }
+}
+
+/// Lance l'agent d'un fil, ou relit sa conversation enregistrée.
+pub fn wake(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if d.chats[i].link.is_open() { return }
+    let path = d.chats[i].path.clone()
+    if chat.loose(path) { let _ = try std.sys.Fs.make_dir_all(path) }
+    if d.chats[i].meta.thread != "" {
+        // Une conversation entre plusieurs agents se relit dans son journal.
+        let known = d.chats[i].shared() || relais.recall(mut d, i)
+        d.chats[i].trouble = if !(std.sys.Fs.exists(path) ?? false) { AWAY } else if !known { "Conversation illisible · fichier conservé dans « threads »" } else { "" }
+        if d.chats[i].trouble == "" { relais.connect(mut d, i) }
+        return
+    }
+    let file = d.chats[i].meta.file ?? ""
+    let resume = file != "" && (std.sys.Fs.exists(file) ?? false)
+    d.chats[i].trouble = if !(std.sys.Fs.exists(path) ?? false) { AWAY } else if !resume && (d.chats[i].meta.has_messages || d.chats[i].meta.interrupted) && d.chats[i].is_empty() { "Session introuvable · vérifie l’historique du projet" } else { "" }
+    if d.chats[i].trouble != "" { d.chats[i].phase = .Asleep; return }
+    if d.cli is .Some(_) && d.shell_path is .None { d.chats[i].phase = .Waiting; return }
+    let args: Vec<str> = ["--append-system-prompt", "$GUIDE${acces.brief(d.chats[i].meta.access)}"]
+    if resume { for a in back_to(path, file) { args.push(a.clone()) } }
+    let access = d.chats[i].meta.access.clone()
+    let got = program(mut d, path, access, args)
+    match move got {
+        .Ok(l) => {
+            d.chats[i].link = move l
+            d.chats[i].session = acp.Session.open(path, if resume { d.chats[i].id } else { "" })
+            d.chats[i].phase = .Opening
+            d.chats[i].access_due = false
+            // La conversation est relue en entier par le CLI : on repart d'un fil vide.
+            if resume { d.chats[i].thread = fil.Thread.new(true) }
+            post(mut d, i)
+            git.ask_facts(mut d, i)
+        }
+        .Err(why) => lost(mut d, i, why)
+    }
+}
+
+/// Rejoint une session sans la rejouer : la conversation est déjà à l'écran.
+pub fn join(mut d: desk.Desk, i: u64, more: Vec<str>, resume: str) needs { desk.World } {
+    let path = d.chats[i].path.clone()
+    if d.cli is .Some(_) && d.shell_path is .None { d.chats[i].phase = .Waiting; return }
+    let access = d.chats[i].meta.access.clone()
+    let got = program(mut d, path, access, more)
+    match move got {
+        .Ok(l) => {
+            d.chats[i].link = move l
+            d.chats[i].session = acp.Session.open(path, resume)
+            d.chats[i].session.guest = true
+            d.chats[i].phase = .Opening
+            d.chats[i].access_due = false
+            post(mut d, i)
+            git.ask_facts(mut d, i)
+        }
+        .Err(why) => lost(mut d, i, why)
+    }
+}
+
+/// Relance l'agent d'un fil en gardant tout ce qui est à l'écran.
+pub fn relaunch(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if d.chats[i].shared() { relais.connect(mut d, i); return }
+    let file = (d.chats[i].meta.file ?? "").clone()
+    let resume = file != "" && (std.sys.Fs.exists(file) ?? false)
+    d.chats[i].link.close()
+    let more: Vec<str> = ["--append-system-prompt", "$GUIDE${acces.brief(d.chats[i].meta.access)}"]
+    if resume { for a in back_to(d.chats[i].path, file) { more.push(a.clone()) } }
+    let id = if resume { d.chats[i].id.clone() } else { "" }
+    join(mut d, i, more, id)
+}
+
+/// Arrête le processus d'un fil sans toucher à sa conversation.
+pub fn sleep(mut d: desk.Desk, i: u64) needs { desk.World } {
+    d.chats[i].link.close()
+    d.chats[i].thread.pull.link.close()
+    d.chats[i].phase = .Asleep
+    d.chats[i].gate = .None
+    d.chats[i].thread = fil.Thread.new(false)
+}
+
+pub fn lost(mut d: desk.Desk, i: u64, why: str) needs { desk.World } {
+    if d.chats[i].shared() && relais.restart_lost(mut d, i) { return }
+    settle_steers(mut d, i)
+    d.chats[i].link.close()
+    d.chats[i].phase = .Lost
+    d.chats[i].stopping = false
+    d.chats[i].gate = .None
+    d.chats[i].thread.loading = false
+    if d.chats[i].busy() { d.chats[i].meta.interrupted = true }
+    d.chats[i].queue.pause()
+    d.chats[i].thread.stop(.Failed, d.now, "")
+    let _ = d.chats[i].thread.take(.Fault(why.clone()), d.now)
+    if d.chats[i].shared() { relais.dropped(mut d, i) }
+    if d.index != i { d.chats[i].unread = true }
+}
+
+pub fn arrived(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if i >= d.chats.len() || !d.chats[i].link.is_open() { return }
+    let link = std.mem.replace(mut d.chats[i].link, pipe.Link.none())
+    let open = link.pump()
+    let lines: Vec<Vec<u8>> = []
+    link.each { line => lines.push(line.to_vec()) }
+    d.chats[i].link = move link
+    let events: Vec<acp.Event> = []
+    for line in lines { d.chats[i].session.take(line, mut events) }
+    post(mut d, i)
+    for e in events { heed(mut d, i, e) }
+    if !open && d.chats[i].link.is_open() { lost(mut d, i, "Connexion au CLI interrompue") }
+}
+
+priv fn heed(mut d: desk.Desk, i: u64, e: acp.Event) needs { desk.World } {
+    match e {
+        .Ready { id, file, settings } => {
+            d.chats[i].phase = .Ready
+            d.chats[i].id = id.clone()
+            if file != "" { d.chats[i].meta.file = .Some(file.clone()) }
+            d.chats[i].settings = settings.clone()
+            d.chats[i].thread.loading = false
+            d.chats[i].thread.settle(d.now)
+            d.chats[i].meta.interrupted = false
+            d.dirty = .Some(d.now)
+            if d.chats[i].shared() { relais.joined(mut d, i, id, file) }
+            if d.chats[i].found is .Some(p) { let q = p.clone(); d.chats[i].found = .None; d.seek_passage(i, q) }
+            step(mut d, i)
+        }
+        .Settings(list) => { d.chats[i].settings = list.clone(); relais.remember(mut d, i) }
+        .Applied => { d.chats[i].setting = false; step(mut d, i) }
+        .Commands(list) => d.chats[i].commands = list.clone()
+        .Kernel(raw) => d.chats[i].panel.heard(raw)
+        .Tail { handle, text } => if d.chats[i].panel.selected == handle { d.chats[i].panel.tail = text.clone() }
+        .Prefs { tag, ok, body } => d.answered_prefs(tag, ok, body)
+        .LoginUpdate(raw) => d.login_update(raw)
+        .History(rows) => d.chats[i].history = .Some(.Ok(rows.clone()))
+        .NoHistory(why) => d.chats[i].history = .Some(.Err(why.clone()))
+        .Usage { tokens, window, compacting, cost } => {
+            if tokens > 0 { d.chats[i].tokens = tokens }
+            if window > 0 { d.chats[i].window = window }
+            d.chats[i].thread.compacting = compacting
+            d.chats[i].usage = cost
+        }
+        .Permission { token, title, details, offer } => {
+            d.chats[i].gate = .Some(chat.Gate { token, title: title.clone(), details: details.clone(), offer: offer.clone() })
+            d.chats[i].peek = loupe.Peek {}
+            d.chats[i].browsing = false
+            if d.index != i { d.chats[i].unread = true }
+            d.call(i, "Autorisation demandée : $title")
+        }
+        .Steered { token, ok } => {
+            for k in 0..d.chats[i].steering.len() {
+                if d.chats[i].steering[k].token != token { continue }
+                if ok { d.chats[i].steering[k].accepted = true } else {
+                    // Le tour était déjà fini : le message devient le suivant.
+                    let s = d.chats[i].steering.remove(k) catch { NotFound {} => return }
+                    d.chats[i].queue.first(s.text, s.files)
+                    if d.chats[i].ready() { d.chats[i].queue.next = .Some(d.now) }
+                }
+                break
+            }
+            step(mut d, i)
+        }
+        .SteerRead => {
+            for k in 0..d.chats[i].steering.len() {
+                if !d.chats[i].steering[k].accepted { continue }
+                let s = d.chats[i].steering.remove(k) catch { NotFound {} => return }
+                d.chats[i].thread.redirect(s.text, d.now, s.files)
+                break
+            }
+        }
+        .Lost(why) => lost(mut d, i, why)
+        .Fault(why) => {
+            d.chats[i].limit = pastille.limit(why, d.clock)
+            let _ = d.chats[i].thread.take(e, d.now)
+        }
+        .Done(end) => finish(mut d, i, end)
+        .Picture { data, mime } => if images.received(d.dir, data, mime) is .Some(f) { d.chats[i].thread.picture(f) }
+        _ => { let _ = d.chats[i].thread.take(e, d.now) }
+    }
+}
+
+priv fn settle_steers(mut d: desk.Desk, i: u64) {
+    // À la fin d'un tour, rien de ce qui a été écrit ne doit se perdre.
+    while (try d.chats[i].steering.pop()).ok() is .Some(s) { d.chats[i].queue.first(s.text, s.files) }
+}
+
+priv fn finish(mut d: desk.Desk, i: u64, end: acp.End) needs { desk.World } {
+    let real = if d.chats[i].stopping { acp.End.Cancelled } else { end }
+    let (_, _, _, h, m) = chat.civil(d.clock, d.zone)
+    d.chats[i].thread.stop(real, d.now, "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m")
+    d.chats[i].stopping = false
+    d.chats[i].gate = .None
+    d.chats[i].thread.compacting = false
+    d.chats[i].meta.touched = d.clock
+    d.chats[i].meta.has_messages = true
+    let model = d.chats[i].value("model")
+    quotas.spent(mut d, model)
+    settle_steers(mut d, i)
+    demande.turned(mut d, i)
+    if relais.handed_over(mut d, i, real) { d.read_repo(i); return }
+    if real != .Success { d.chats[i].queue.pause() } else if d.chats[i].queue.waiting() && !d.chats[i].queue.paused { d.chats[i].queue.next = .Some(d.now + 650_000_000) }
+    if d.index != i || !d.info.focused { d.chats[i].unread = true }
+    d.dirty = .Some(d.now)
+    let dir = d.chats[i].path.clone()
+    if d.chats[i].before is .Some(_) { taches.script(mut d, .Shot { chat: i, after: true }, dir, tour.LIST) }
+    d.read_repo(i)
+    d.follow_files(i)
+    if real != .Cancelled && d.chats[i].queue.next is .None { d.call(i, real.caption()) }
+    step(mut d, i)
+}
+
+/// Applique un réglage en attente, ou envoie le message dont l'heure est venue.
+pub fn step(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if !d.chats[i].ready() || d.chats[i].setting { return }
+    if d.chats[i].wishes.len() > 0 {
+        let (key, value) = d.chats[i].wishes.remove(0) ?? ("", "")
+        if !offered(d.chats[i], key, value) { if key == "model" { d.chats[i].error = GONE }; return }
+        d.chats[i].setting = true
+        d.chats[i].session.set(key, value)
+        post(mut d, i)
+        return
+    }
+    let .Some(at) = d.chats[i].queue.next else { return }
+    if d.chats[i].queue.paused || at > d.now || d.chats[i].queue.items.len() == 0 { return }
+    d.chats[i].queue.next = .None
+    let item = d.chats[i].queue.items[0].clone()
+    match images.blocks(item.text, item.files) {
+        .Ok(prompt) => { let _ = d.chats[i].queue.take(item.id); if relais.routed(d, i, item.text) { relais.direct(mut d, i, item.text, item.files) } else { ask(mut d, i, prompt, item.text, item.files) } }
+        .Err(why) => { d.chats[i].queue.pause(); d.chats[i].error = "File en pause · $why" }
+    }
+}
+
+/// Ouvre un tour.
+priv fn ask(mut d: desk.Desk, i: u64, prompt: str, text: str, files: Vec<vault.File>) needs { desk.World } {
+    d.chats[i].meta.interrupted = false
+    d.chats[i].meta.touched = d.clock
+    d.chats[i].credit()
+    d.chats[i].limit = .None
+    d.chats[i].error = ""
+    d.chats[i].review.begin()
+    d.chats[i].peek = loupe.Peek {}
+    d.chats[i].thread.say(text, d.now, files)
+    d.chats[i].meta.has_messages = true
+    if d.chats[i].meta.name == "" { d.chats[i].meta.preview = d.chats[i].thread.title() }
+    d.dirty = .Some(d.now)
+    launch(mut d, i, prompt)
+}
+
+/// La même chose pour l'agent qui prend la parole dans un fil partagé.
+pub fn send(mut d: desk.Desk, i: u64, prompt: str) needs { desk.World } {
+    d.chats[i].meta.touched = d.clock
+    d.chats[i].credit()
+    d.chats[i].limit = .None
+    d.chats[i].review.begin()
+    d.dirty = .Some(d.now)
+    launch(mut d, i, prompt)
+}
+
+/// Le message part dès que le projet a été relevé : la comparaison du tour en dépend.
+priv fn launch(mut d: desk.Desk, i: u64, prompt: str) needs { desk.World } {
+    d.chats[i].pending = prompt.clone()
+    let dir = d.chats[i].path.clone()
+    if git.has(d) { taches.script(mut d, .Shot { chat: i, after: false }, dir, tour.LIST) } else { d.chats[i].before = .None; captured(mut d, i) }
+}
+
+/// Envoie le message qui attendait la capture du projet.
+pub fn captured(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } {
+    if d.chats[i].pending == "" { return }
+    let prompt = std.mem.take(mut d.chats[i].pending)
+    if !d.chats[i].busy() { return }
+    d.chats[i].session.ask(prompt)
+    post(mut d, i)
+}
+
+/// Le message de l'utilisateur : tout de suite, pendant le tour, ou après lui.
+pub fn submit(mut d: desk.Desk, i: u64, later: bool) needs { desk.World } {
+    let text = d.chats[i].draft.text.trim()
+    if text == "" || d.chats[i].stopping { return }
+    d.chats[i].limit = .None
+    let files = images.keep(d.dir, d.chats[i].files)
+    let prompt = match images.blocks(text, files) { .Ok(p) => p.clone(), .Err(why) => { d.chats[i].error = why.clone(); return } }
+    let opening = d.chats[i].phase == .Opening || d.chats[i].phase == .Waiting
+    if d.chats[i].phase == .Lost && !d.chats[i].shared() { relaunch(mut d, i); opening = true }
+    let me = relais.speaker(d.chats[i]).id
+    let mine = equipe.mentions(d.roles, text).all({ r => r.id == me })
+    if d.chats[i].busy() && !later && mine && d.chats[i].queue.edit is .None {
+        // Écrire pendant une demande la refuse, et dit quoi faire à la place.
+        if d.chats[i].gate is .Some(_) { decide(mut d, i, false) }
+        if d.chats[i].session.steer(prompt) is .Some(token) {
+            d.chats[i].steering.push(chat.Steer { token, text, files })
+            sent(mut d, i)
+            post(mut d, i)
+            return
+        }
+    }
+    if opening || d.chats[i].busy() || d.chats[i].queue.waiting() || d.chats[i].queue.edit is .Some(_) || d.chats[i].setting {
+        if !d.chats[i].queue.push(text, files) { d.chats[i].error = "File pleine · 12 messages maximum"; return }
+        if opening { d.chats[i].queue.next = .Some(d.now) }
+        sent(mut d, i)
+        return
+    }
+    if relais.routed(d, i, text) { relais.direct(mut d, i, text, files); sent(mut d, i); return }
+    if d.chats[i].phase != .Ready { return }
+    ask(mut d, i, prompt, text, files)
+    sent(mut d, i)
+}
+
+priv fn sent(mut d: desk.Desk, i: u64) {
+    d.chats[i].draft.clear()
+    d.chats[i].files.clear()
+    d.chats[i].error = ""
+    d.chats[i].thread.bottom()
+}
+
+pub fn decide(mut d: desk.Desk, i: u64, yes: bool) needs { std.os.FdAtSys, std.os.Libc } {
+    let .Some(g) = d.chats[i].gate else { return }
+    if d.chats[i].session.decide(g.token, yes) { let _ = d.chats[i].thread.take(.Note(if yes { "Action autorisée une fois" } else { "Action refusée" }), d.now) }
+    d.chats[i].gate = .None
+    post(mut d, i)
+}
+
+pub fn cancel(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if !d.chats[i].busy() || d.chats[i].stopping { return }
+    d.chats[i].queue.pause()
+    // Le message n'était pas encore parti : rien à arrêter.
+    if d.chats[i].pending != "" { d.chats[i].pending = ""; d.chats[i].stopping = true; finish(mut d, i, .Cancelled); return }
+    d.chats[i].stopping = true
+    d.chats[i].gate = .None
+    d.chats[i].session.cancel()
+    post(mut d, i)
+}
+
+/// Donne à l'agent qui travaille un message de la file.
+pub fn hurry(mut d: desk.Desk, i: u64, id: u64) needs { desk.World } {
+    let found: Option<chat.Item> = .None
+    for q in d.chats[i].queue.items { if q.id == id { found = .Some(q.clone()) } }
+    let .Some(item) = found else { return }
+    let me = relais.speaker(d.chats[i]).id
+    if !equipe.mentions(d.roles, item.text).all({ r => r.id == me }) { d.chats[i].error = "Ce message s’adresse à un autre rôle : il attend son tour."; return }
+    match images.blocks(item.text, item.files) {
+        .Ok(prompt) => if d.chats[i].session.steer(prompt) is .Some(token) {
+            let _ = d.chats[i].queue.take(id)
+            d.chats[i].steering.push(chat.Steer { token, text: item.text.clone(), files: item.files.clone() })
+            post(mut d, i)
+        }
+        .Err(why) => d.chats[i].error = why.clone()
+    }
+}
+
+const GONE: str = "Ce modèle n’est plus proposé par cet agent."
+/// L'agent propose-t-il cette valeur ? Un nouveau modèle n'a pas toujours tous les réglages de l'ancien.
+priv fn offered(c: chat.Chat, key: str, value: str) -> bool {
+    let .Some(s) = c.setting_of(key) else { return c.settings.len() == 0 }
+    s.choices.len() == 0 || s.choices.any({ o => o.value == value })
+}
+
+/// Un réglage du fil : montré tout de suite, appliqué dès que l'agent est libre.
+pub fn wish(mut d: desk.Desk, i: u64, key: str, value: str) needs { desk.World } {
+    if !offered(d.chats[i], key, value) { if key == "model" { d.chats[i].error = GONE }; return }
+    d.chats[i].wishes.retain { w => w.0 != key }
+    d.chats[i].wishes.push((key.clone(), value.clone()))
+    for s in mut d.chats[i].settings { if s.id == key { s.now = value.clone() } }
+    step(mut d, i)
+}
+
+/// Demande la fin de la sortie d'un processus de l'agent.
+pub fn tail(mut d: desk.Desk, i: u64, id: str) needs { std.os.FdAtSys, std.os.Libc } { d.chats[i].session.tail(id); post(mut d, i) }
+
+pub fn ask_history(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } { d.chats[i].history = .None; d.chats[i].session.history(); post(mut d, i) }

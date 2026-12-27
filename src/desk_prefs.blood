@@ -1,0 +1,367 @@
+/// Ce que changent les réglages. Rien n'est écrit dans le CLI sans sa réponse.
+namespace desk
+
+const REFUSED: str = "Opération refusée ou non prise en charge par le CLI."
+const CUT: str = "CLI indisponible · ferme les réglages et réessaie."
+
+/// Ouvre les réglages, ou les referme.
+priv fn toggle_prefs(mut d: Desk) needs { World } {
+    if d.prefs is .Some(_) { exit_prefs(mut d); return }
+    let _ = lift(mut d)
+    let _ = close_menus(mut d)
+    let p = reglages.Panel { query: draft.Draft.from(""), client: rpc.Client.none() }
+    // L'agent du fil affiché répond s'il est là ; sinon, un agent à part, sans session.
+    if d.tour is .None && d.at() is .Some(i) && d.chats[i].phase == .Ready && !d.chats[i].browsing { p.source = .Some(i) } else {
+        let got = agent.program(mut d, d.home, "full", [])
+        match move got { .Ok(l) => p.client.begin(move l), .Err(why) => { p.note = why.clone(); p.bad = true } }
+    }
+    d.prefs = .Some(move p)
+    d.focus = .Prefs(1)
+    load_page(mut d)
+}
+
+priv fn exit_prefs(mut d: Desk) needs { World } {
+    let old = std.mem.take(mut d.prefs)
+    let .Some(p) = move old else { return }
+    if p.editing() { p.note = "Opération en cours · attends la confirmation ou annule la connexion."; p.bad = true; d.prefs = .Some(move p); return }
+    if p.login is .Some(_) { unlogin(mut d, mut p) }
+    p.client.close()
+    d.focus = .Draft
+    if p.linked { refresh_empty(mut d) }
+}
+
+/// Un fil vide parti sans compte garde un modèle que personne ne peut utiliser : il repart.
+priv fn refresh_empty(mut d: Desk) needs { World } {
+    for i in 0..d.chats.len() { if d.chats[i].is_empty() && d.chats[i].ready() && quotas.usable(d, d.chats[i].value("model")) == .Some(false) { relaunch(mut d, i) } }
+}
+
+/// Applique `f` aux réglages ouverts.
+priv fn on_prefs(mut d: Desk, f: (mut reglages.Panel) -> ()) {
+    let old = std.mem.take(mut d.prefs)
+    if move old is .Some(p) { f(mut p); d.prefs = .Some(move p) }
+}
+
+priv fn unlogin(mut d: Desk, mut p: reglages.Panel) needs { World } {
+    if p.source is .Some(i) { d.chats[i].session.unlogin(); agent.flush(mut d, i) } else { p.client.tell("_unharnessed/providers/login_cancel", "{}") }
+}
+
+/// Envoie une demande. `extra` accompagne une connexion déjà en cours.
+priv fn call(mut d: Desk, method: str, params: str, extra: bool = false) needs { World } {
+    let old = std.mem.take(mut d.prefs)
+    let .Some(p) = move old else { return }
+    if !extra {
+        if p.asked != "" { d.prefs = .Some(move p); return }
+        p.asked = method.clone()
+        p.since = d.now
+        p.limit_ns = if method == "providers/login" { 600_000_000_000 } else { 40_000_000_000 }
+        p.note = ""
+        let key = if method == "settings/set" { acp.text_at(std.json.Value.parse(params) catch { std.json.Bad { .. } => std.json.Value.Null }, ["key"]) } else { "" }
+        p.later = method == "skills/set" || method == "skills/create" || method == "mcp/logout" || method == "mcp/set_token" || (key != "" && p.data is .Some(g) && g.restart.contains(key))
+    } else { p.extra = true }
+    let tag = if extra { "extra" } else { method.clone() }
+    if p.source is .Some(i) { d.chats[i].session.prefs(tag, method, params); agent.flush(mut d, i) } else { p.client.call(tag, "_unharnessed/$method", params) }
+    d.prefs = .Some(move p)
+}
+
+priv fn load_page(mut d: Desk) needs { World } {
+    let .Some(p) = d.prefs else { return }
+    if p.editing() { return }
+    let method = p.page.info().3
+    on_prefs(mut d) { mut p => { p.asked = ""; p.data = .None } }
+    if method != "" { call(mut d, method, "{}") }
+}
+
+/// Une réponse du CLI, par l'agent du fil ou par celui des réglages.
+pub fn Desk.answered_prefs(mut d: Desk, tag: str, ok: bool, body: str) needs { World } {
+    let .Some(old) = d.prefs else { return }
+    if tag == "extra" { on_prefs(mut d) { mut p => { p.extra = false; if !ok { p.note = REFUSED; p.bad = true } } }; return }
+    // La page a changé entre-temps : cette réponse ne concerne plus rien.
+    if old.asked != tag { return }
+    let page = old.page
+    let later = old.later
+    let source = old.source
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let why = if ok { "" } else { REFUSED }
+    let access = tag == "providers/set_api_key" || tag == "providers/login" || tag == "providers/logout"
+    if ok && access && acp.text_at(v, ["outcome"]) != "done" { why = if acp.text_at(v, ["outcome"]) == "cancelled" { "Connexion annulée." } else { "Connexion ou modification non confirmée par le CLI." } }
+    let got: Option<reglages.Data> = if why == "" { reglages.read(tag, v) } else { .None }
+    if why == "" && got is .None { why = REFUSED }
+    let empty = old.data is .None
+    on_prefs(mut d) { mut p => { p.asked = ""; p.extra = false; p.login = .None; p.confirm = .None } }
+    if why != "" {
+        if empty && tag == "providers/login" { load_page(mut d) }
+        on_prefs(mut d) { mut p => { p.note = why.clone(); p.bad = true } }
+        return
+    }
+    if access { quotas.forget(mut d); for i in 0..d.chats.len() { if !d.chats[i].asleep() && source != .Some(i) { d.chats[i].reload_auth = true } } }
+    if tag.starts_with("providers/") && got is .Some(g) { quotas.learn(mut d, g.items) }
+    let linked = page == .Providers && (tag == "providers/set_api_key" || tag == "providers/login")
+    if tag == "providers/login" && page == .Mcp { load_page(mut d); on_prefs(mut d) { mut p => { p.note = "Connexion terminée · nouvel agent requis."; p.bad = false } }; return }
+    let data = got.clone()
+    on_prefs(mut d) { mut p =>
+        p.linked = p.linked || linked
+        p.skill = .None
+        p.data = data.clone()
+        if p.asked == "" && !(tag == "settings/get" || tag == "providers/list" || tag == "skills/list" || tag == "mcp/list" || tag == "providers/reload") {
+            p.note = if later { "Enregistré · effectif au prochain démarrage de l’agent." } else { "Modification confirmée par le CLI." }
+            p.bad = false
+        }
+    }
+}
+
+/// Ce que le CLI dit pendant une connexion : une page à ouvrir, une question, un état.
+pub fn Desk.login_update(mut d: Desk, raw: str) needs { World } {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return }
+    let .Some(u) = v.get_view("update") else { return }
+    let kind = acp.text_at(u, ["kind"])
+    let prompt = acp.number_at(u, ["promptId"])
+    let teams: Vec<(str, str)> = []
+    if u.get_view("teams") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { teams.push((acp.text_at(t, ["id"]), acp.text_at(t, ["name"]))) } } }
+    let open = false
+    on_prefs(mut d) { mut p =>
+        if p.login is .Some(old) {
+            let l = old.clone()
+            if kind == "url" { open = p.direct && !l.url && !p.extra; l.url = true; l.info = acp.text_at(u, ["instructions"]) }
+            if (kind == "team" || kind == "prompt") && prompt is .Some(_) { l.prompt = prompt; l.team = kind == "team"; l.ask = acp.text_at(u, ["message"]); l.optional = acp.true_at(u, ["optional"]); l.teams = teams.clone() }
+            if (kind == "progress" || kind == "waiting") && l.info == "" { l.info = acp.text_at(u, ["message"]) }
+            p.login = .Some(move l)
+        }
+    }
+    if open { call(mut d, "providers/login_open", "{}", true) }
+}
+
+/// L'agent à part a parlé.
+priv fn heard_prefs(mut d: Desk) needs { World } {
+    let old = std.mem.take(mut d.prefs)
+    let .Some(p) = move old else { return }
+    let (replies, open) = p.client.pump()
+    if !open { p.client.close(); p.note = CUT; p.bad = true; p.asked = ""; p.login = .None; p.confirm = .None }
+    d.prefs = .Some(move p)
+    for r in replies {
+        if r.tag == "!_unharnessed/providers/login_update" { d.login_update(r.body.encode()) } else if r.tag != "" && !r.tag.starts_with("!") { d.answered_prefs(r.tag, r.ok, r.body.encode()) }
+    }
+}
+
+/// Une demande restée sans réponse ne bloque pas les réglages.
+priv fn tend_prefs(mut d: Desk) needs { World } {
+    let .Some(p) = d.prefs else { return }
+    if p.asked != "" && d.now > p.since + p.limit_ns {
+        let login = p.asked == "providers/login"
+        let old = std.mem.take(mut d.prefs)
+        if move old is .Some(q) { if login { unlogin(mut d, mut q) }; q.asked = ""; q.login = .None; q.confirm = .None; q.note = "Délai dépassé · actualise avant de réessayer."; q.bad = true; d.prefs = .Some(move q) }
+        return
+    }
+    // Un modèle choisi ici se confirme dans les réglages du fil.
+    if p.choice is .Some(c) && p.source is .Some(i) && !d.chats[i].setting && d.chats[i].wishes.len() == 0 {
+        let ok = d.chats[i].value(c.0) == c.1
+        on_prefs(mut d) { mut p => { p.choice = .None; if p.page == .Models { p.note = if ok { "Choix appliqué par le CLI." } else { "Choix non confirmé · vérifie la connexion au fournisseur." }; p.bad = !ok } } }
+    }
+}
+
+priv fn go_page(mut d: Desk, page: reglages.Page) needs { World } {
+    let .Some(p) = d.prefs else { return }
+    if p.editing() { return }
+    on_prefs(mut d) { mut p => { p.index = false; p.page = page; p.confirm = .None; p.skill = .None; p.role = .None; p.recording = ""; p.note = ""; p.scope = 0; p.most = 60; p.query = draft.Draft.from("") } }
+    d.tree.keep.scroll_to(reglages.LIST, 0.0)
+    d.focus = .Prefs(0)
+    load_page(mut d)
+}
+
+priv fn secret(d: Desk) -> str needs { ui.WindowHost } { let t = clipboard(d).trim(); if t == "" || t.len() > 16384 || t.contains("\n") || t.contains("\t") { "" } else { t } }
+
+priv fn confirm_prefs(mut d: Desk) needs { World } {
+    let .Some(p) = d.prefs else { return }
+    let .Some(op) = p.confirm else { return }
+    if p.extra || (p.login is .Some(l) && l.cancelled) || (p.login is .None && p.asked != "") { return }
+    let id = acp.quote(op.id)
+    let method = op.method.clone()
+    if method == "providers/logout" { call(mut d, method, "{\"providerId\":$id}"); return }
+    if method == "mcp/logout" { call(mut d, method, "{\"id\":$id}"); return }
+    if method == "providers/login" && p.login is .None { on_prefs(mut d) { mut p => p.login = .Some(reglages.Login {}) }; call(mut d, method, "{\"providerId\":$id}"); return }
+    let prompt: Option<u64> = if p.login is .Some(l) { if l.team { .None } else { l.prompt } } else { .None }
+    if method == "providers/login" && prompt is .None { return }
+    let value = secret(d)
+    if value == "" { on_prefs(mut d) { mut p => { p.note = "Copie une valeur non vide sur une seule ligne."; p.bad = true } }; return }
+    let word = acp.quote(value)
+    if prompt is .Some(n) { call(mut d, "providers/login_answer", "{\"promptId\":$n,\"answer\":{\"kind\":\"text\",\"value\":$word}}", true); drop_prompt(mut d) } else if method == "mcp/set_token" { call(mut d, method, "{\"id\":$id,\"token\":$word}") } else { call(mut d, method, "{\"providerId\":$id,\"apiKey\":$word}") }
+}
+priv fn drop_prompt(mut d: Desk) { on_prefs(mut d) { mut p => if p.login is .Some(l) { p.login = .Some(reglages.Login { prompt: .None, ..l.clone() }) } } }
+
+priv fn abort_prefs(mut d: Desk) needs { World } {
+    let old = std.mem.take(mut d.prefs)
+    let .Some(p) = move old else { return }
+    if p.login is .Some(l) {
+        if !l.cancelled { p.login = .Some(reglages.Login { cancelled: true, ..l.clone() }); p.since = d.now; p.limit_ns = 5_000_000_000; unlogin(mut d, mut p) }
+        d.prefs = .Some(move p)
+        return
+    }
+    if !p.editing() { p.confirm = .None; p.skill = .None; p.role = .None; p.note = "" }
+    let empty = p.data is .None
+    d.prefs = .Some(move p)
+    d.focus = .Prefs(0)
+    if empty { load_page(mut d) }
+}
+
+/// Échap : ferme d'abord ce qui est ouvert dans la page.
+priv fn leave_prefs(mut d: Desk) needs { World } {
+    let .Some(p) = d.prefs else { return }
+    if p.recording != "" { on_prefs(mut d) { mut p => p.recording = "" }; return }
+    if p.role is .Some(_) || p.confirm is .Some(_) || p.skill is .Some(_) { abort_prefs(mut d); return }
+    if d.focus == .Prefs(1) && p.query.text != "" { on_prefs(mut d) { mut p => p.query = draft.Draft.from("") }; return }
+    exit_prefs(mut d)
+}
+
+priv fn restyle(mut d: Desk) needs { World } {
+    d.dress()
+    for c in mut d.chats { c.thread.remeasure() }
+    apparence.save(d.dir, d.style, d.keys)
+}
+
+/// Une touche tapée pour un raccourci. Vrai quand elle a servi à cela.
+priv fn record_key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) -> bool needs { World } {
+    let .Some(p) = d.prefs else { return false }
+    let id = p.recording.clone()
+    if id == "" { return false }
+    if k is .Escape && !mods.cmd && !mods.ctrl { on_prefs(mut d) { mut p => p.recording = "" }; return true }
+    let key = raccourcis.name(k, mods)
+    let why = raccourcis.refuse(id, key, d.keys)
+    if why != "" { on_prefs(mut d) { mut p => { p.note = why.clone(); p.bad = true } }; return true }
+    d.keys.retain { o => o.0 != id }
+    if raccourcis.of(id, []) != key { d.keys.push((id.clone(), key)) }
+    apparence.save(d.dir, d.style, d.keys)
+    on_prefs(mut d) { mut p => { p.recording = ""; p.note = "" } }
+    true
+}
+
+priv fn store_roles(mut d: Desk, list: Vec<equipe.Role>, done: str) needs { World } {
+    let ok = equipe.save(d.dir, list)
+    if ok { d.roles = list.clone(); relais.edited(mut d, list) }
+    on_prefs(mut d) { mut p => { if ok { p.role = .None }; p.note = if ok { done.clone() } else { "Rôles non enregistrés" }; p.bad = !ok } }
+    if ok { d.focus = .Prefs(0) }
+}
+
+priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let .Some(p) = d.prefs else { return }
+    match act {
+        .Index => { if !p.editing() { go_page(mut d, .General); on_prefs(mut d) { mut p => p.index = true }; d.focus = .Prefs(1) } }
+        .Go(page) => go_page(mut d, page)
+        .Reload => { quotas.refresh(mut d); load_page(mut d) }
+        .Set { key, value } => call(mut d, "settings/set", "{\"key\":${acp.quote(key)},\"value\":$value}")
+        .Ask(op) => if p.asked == "" { on_prefs(mut d) { mut p => { p.confirm = .Some(op.clone()); p.note = "" } }; d.tree.keep.scroll_to(reglages.LIST, 0.0); d.focus = .Prefs(0) }
+        .Confirm => confirm_prefs(mut d)
+        .Abort => abort_prefs(mut d)
+        .Open => if !p.extra { call(mut d, "providers/login_open", "{}", true) }
+        .Team(id) => if !p.extra && p.login is .Some(l) && l.prompt is .Some(n) {
+            let team = if id is .Some(t) { acp.quote(t) } else { "null" }
+            call(mut d, "providers/login_answer", "{\"promptId\":$n,\"answer\":{\"kind\":\"team\",\"teamId\":$team}}", true)
+            drop_prompt(mut d)
+        }
+        .Scope(k) => { on_prefs(mut d) { mut p => { p.scope = k; p.most = 60 } }; d.tree.keep.scroll_to(reglages.LIST, 0.0) }
+        .More => on_prefs(mut d) { mut p => p.most += 60 }
+        .Clear(all) => { on_prefs(mut d) { mut p => { if all { p.scope = 0 }; p.most = 60; p.query = draft.Draft.from("") } }; d.focus = .Prefs(1) }
+        .Effort(v) => if p.source is .Some(i) { agent.wish(mut d, i, "thought_level", v); on_prefs(mut d) { mut p => { p.choice = .Some(("thought_level", v.clone())); p.note = "" } } }
+        .Model(v) => if p.source is .Some(i) { agent.wish(mut d, i, "model", v); on_prefs(mut d) { mut p => { p.choice = .Some(("model", v.clone())); p.note = "" } } }
+        .Skill { path, on } => call(mut d, "skills/set", "{\"path\":${acp.quote(path)},\"enabled\":$on}")
+        .NewSkill => { on_prefs(mut d) { mut p => { p.note = ""; p.skill = .Some((draft.Draft.from(""), draft.Draft.from(""))) } }; d.focus = .Prefs(2) }
+        .MakeSkill => if p.skill is .Some(f) {
+            let (name, detail) = (f.0.text.trim(), f.1.text.trim())
+            if !reglages.valid_skill(name, detail) { on_prefs(mut d) { mut p => { p.note = "Nom court en minuscules, chiffres et tirets · description sur une ligne."; p.bad = true } } } else { call(mut d, "skills/create", "{\"name\":${acp.quote(name)},\"description\":${acp.quote(detail)}}"); d.focus = .Prefs(0) }
+        }
+        .Role(k) => {
+            let r = if k is .Some(n) { d.roles[n].clone() } else { equipe.Role {} }
+            on_prefs(mut d) { mut p => { p.note = ""; p.role = .Some(reglages.Form { index: k, name: draft.Draft.from(r.name), text: draft.Draft.from(r.instructions), model: r.model.clone(), read: r.read }) } }
+            d.tree.keep.scroll_to(reglages.LIST, 0.0)
+            d.focus = .Prefs(2)
+        }
+        .RoleModel(m) => on_prefs(mut d) { mut p => if p.role is .Some(f) { p.role = .Some(reglages.Form { model: m.clone(), ..f.clone() }) } }
+        .RoleRead => on_prefs(mut d) { mut p => if p.role is .Some(f) { p.role = .Some(reglages.Form { read: !f.read, ..f.clone() }) } }
+        .SaveRole => if p.role is .Some(f) {
+            let r = equipe.Role { id: equipe.slug(f.name.text), name: f.name.text.trim(), model: f.model.clone(), read: f.read, instructions: f.text.text.trim() }
+            let taken = r.id == equipe.PLAIN
+            for k in 0..d.roles.len() { if d.roles[k].id == r.id && f.index != .Some(k) { taken = true } }
+            let why = if !equipe.valid(r.id) { "Donne un nom d’au moins deux lettres." } else if taken { "@${r.id} existe déjà." } else if r.instructions == "" { "Ajoute des consignes : elles définissent ce rôle." } else { "" }
+            if why != "" { on_prefs(mut d) { mut p => { p.note = why.clone(); p.bad = true } }; return }
+            let list = d.roles.clone()
+            let done = "@${r.id} enregistré."
+            if f.index is .Some(k) && k < list.len() { r.effort = list[k].effort.clone(); list[k] = move r } else { list.push(move r) }
+            store_roles(mut d, list, done)
+        }
+        .DropRole(k) => if k < d.roles.len() {
+            let list = d.roles.clone()
+            let gone = list[k].id.clone()
+            let _ = try list.remove(k)
+            store_roles(mut d, list, "@$gone supprimé · les conversations existantes le gardent.")
+        }
+        .ResetRoles => {
+            let list = equipe.defaults()
+            for r in d.roles { if !list.any({ o => o.id == r.id }) { list.push(r.clone()) } }
+            store_roles(mut d, list, "Rôles d’origine rétablis, les tiens sont conservés.")
+        }
+        .Accent(v) => { d.style.accent = v.clone(); restyle(mut d) }
+        .Base(v) => { d.style.base = v.clone(); restyle(mut d) }
+        .Size(v) => { d.style.text = v.clone(); restyle(mut d) }
+        .Width(v) => { d.style.width = v.clone(); restyle(mut d) }
+        .PlainLook => { d.style = apparence.Interface {}; d.mat = false; d.field_paused = false; restyle(mut d); stir(mut d) }
+        .Record(id) => { on_prefs(mut d) { mut p => { p.recording = if p.recording == id { "" } else { id.clone() }; p.note = "" } }; d.focus = .Prefs(0) }
+        .Forget(id) => { d.keys.retain { o => o.0 != id }; apparence.save(d.dir, d.style, d.keys) }
+        .Suggest => { d.suggest = !d.suggest; stir(mut d) }
+        .Alerts => { d.alerts = !d.alerts; stir(mut d) }
+    }
+    let _ = cmds
+}
+
+/// Le champ des réglages qui a le clavier.
+priv fn pref_field(mut d: Desk, n: u8, f: (mut draft.Draft) -> ()) {
+    on_prefs(mut d) { mut p =>
+        if n == 1 { f(mut p.query) }
+        if p.skill is .Some(s) && (n == 2 || n == 3) { let c = s.clone(); if n == 2 { f(mut c.0) } else { f(mut c.1) }; p.skill = .Some(move c) }
+        if p.role is .Some(r) && (n == 2 || n == 4) { let c = r.clone(); if n == 2 { f(mut c.name) } else { f(mut c.text) }; p.role = .Some(move c) }
+    }
+}
+priv fn pref_text(d: Desk, n: u8) -> draft.Draft {
+    let .Some(p) = d.prefs else { return draft.Draft.from("") }
+    if n == 1 { return p.query.clone() }
+    if p.skill is .Some(s) { return if n == 2 { s.0.clone() } else { s.1.clone() } }
+    if p.role is .Some(r) { return if n == 2 { r.name.clone() } else { r.text.clone() } }
+    draft.Draft.from("")
+}
+
+// ---------------------------------------------------------------------------- Le premier lancement
+
+/// Demande une fois au CLI quels comptes sont connectés, sans ouvrir de session.
+priv fn check_accounts(mut d: Desk) needs { World } {
+    if d.cli is .None || d.errands.any({ e => e.goal is .Accounts }) { return }
+    errand(mut d, .Accounts, d.home, [])
+}
+
+priv fn tour(mut d: Desk, a: visite.Act, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    match a {
+        .Show => { let _ = lift(mut d); visite.show(mut d, false) }
+        .Accounts => { let _ = lift(mut d); let _ = close_menus(mut d); visite.show(mut d, true); check_accounts(mut d) }
+        .Leave => visite.leave(mut d)
+        .Next => { let to = visite.next(mut d); if to == "." { launch(mut d, d.talks()) } else if to != "" { launch(mut d, to) } }
+        .Step(k) => visite.step(mut d, k)
+        .Folder => if d.free {
+            let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Sélectionner le dossier"), can_choose_files: false, can_choose_directories: true })
+            match got { .Ok(.Some(paths)) => if paths.len() > 0 { visite.choose(mut d, paths[0]) }, .Ok(.None) => {}, .Err(_) => visite.note(mut d, "Sélection impossible. Réessaie.") }
+        }
+        .Forget => visite.choose(mut d, "")
+        .Take(k) => if k < d.recent.len() { let path = d.recent[k].clone(); visite.choose(mut d, path) }
+        .Connect(k) => connect(mut d, k)
+        .Providers => if d.prefs is .None && d.cli is .Some(_) { toggle_prefs(mut d); go_page(mut d, .Providers) }
+        .Detect => handle(mut d, .DetectCli, mut cmds)
+    }
+}
+
+/// Un clic sur un nom connu va droit à sa page de connexion. Le CLI a parfois quelque chose à dire
+/// d'abord : c'est alors montré, et confirmé.
+priv fn connect(mut d: Desk, k: u64) needs { World } {
+    if d.prefs is .Some(_) || d.cli is .None { return }
+    let (id, label) = visite.account(k)
+    let warning = ""
+    for a in d.accounts { if a.id == id && a.browser { warning = a.warning.clone() } }
+    toggle_prefs(mut d)
+    go_page(mut d, .Providers)
+    on_prefs(mut d) { mut p => { p.asked = ""; p.direct = true; p.confirm = .Some(reglages.Intent { method: "providers/login", id: id.clone(), label: label.clone(), warning: warning.clone() }) } }
+    if warning == "" { confirm_prefs(mut d) }
+}

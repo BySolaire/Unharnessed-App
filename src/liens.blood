@@ -1,0 +1,243 @@
+/// Les adresses web : trouvées dans un texte, montrées en couleur avec le logo de leur site. Ce qui
+/// est copié, envoyé ou ouvert reste toujours l'adresse entière.
+namespace liens
+
+/// Longueur de `https://` ou `http://` au début d'une adresse, sinon 0.
+pub fn scheme(url: str) -> u64 { if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 } }
+
+priv fn stops(b: u8) -> bool { b <= 32 || b == '<' || b == '>' || b == '"' || b == '`' || b == '|' || b == '\\' || b == '^' || b == '{' || b == '}' || b == 127 }
+priv fn letter(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }
+
+priv fn many(s: str, c: u8) -> u64 { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) == c { n += 1 } }; n }
+
+/// Les adresses écrites dans un texte, sans la ponctuation de la phrase.
+pub fn find(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    loop {
+        let hit = text.find_from("http", at) catch { NotFound {} => break }
+        at = hit + 4
+        let skip = scheme(text[hit..])
+        if skip == 0 || (hit > 0 && letter(text.byte(hit - 1))) { continue }
+        let end = hit + skip
+        while end < text.len() && !stops(text.byte(end)) { end += 1 }
+        // Les guillemets et espaces typographiques ferment aussi une adresse.
+        let url = text[hit + skip..end].clone()
+        for mark in ["«", "»", "“", "”", "\u{a0}", "\u{202f}", "\u{2003}"] { let cut = url.find(mark) ?? url.len(); url = url[..cut].clone() }
+        loop {
+            let n = url.len()
+            if n == 0 { break }
+            let c = url.byte(n - 1)
+            let loose = if c == ')' { many(url, '(') < many(url, ')') } else if c == ']' { many(url, '[') < many(url, ']') } else { c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == 39 || c == '*' || c == '_' }
+            if loose { url = url[..n - 1].clone(); continue }
+            if url.ends_with("’") || url.ends_with("…") { url = url[..n - 3].clone(); continue }
+            break
+        }
+        if url == "" || !letter(url.byte(0)) || url.byte(0) >= 128 { continue }
+        out.push((hit, hit + skip + url.len()))
+        at = hit + skip + url.len()
+    }
+    out
+}
+
+/// Le texte entier est-il une adresse ?
+pub fn whole(text: str) -> bool { let all = find(text); all.len() == 1 && all[0].0 == 0 && all[0].1 == text.len() }
+
+/// Le site qui répond vraiment : `https://github.com@evil.fr` est `evil.fr`.
+pub fn host(url: str) -> str {
+    let rest = url[scheme(url)..].clone()
+    for c in ["/", "?", "#", "\\"] { let cut = rest.find(c) ?? rest.len(); rest = rest[..cut].clone() }
+    let parts = rest.split("@")
+    let name = parts[parts.len() - 1].split(":")[0].lower()
+    while name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    if name.len() > 120 || name.starts_with(".") { return "" }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { return "" } }
+    name
+}
+
+const SIDE: f32 = 14.0
+/// La place d'un logo dans un brouillon. Ces lettres ne se voient jamais : elles sont aussi longues en
+/// octets que ce qu'elles remplacent, et une ligne ne se coupe jamais après elles.
+priv fn pad(skip: u64) -> str { if skip == 7 { "ŧŧŧl" } else { "ŧŧŧŧ" } }
+
+/// Le même texte, sans aucun `https://` visible, octet pour octet.
+pub fn hide(text: str, links: Vec<(u64, u64)>) -> str {
+    if links.len() == 0 { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    for (a, b) in links { let skip = scheme(text[a..b]); out = "$out${text[from..a]}${pad(skip)}"; from = a + skip }
+    "$out${text[from..]}"
+}
+
+/// Le début caché d'une adresse se déplace et s'efface comme une seule lettre.
+pub fn beside(text: str, links: Vec<(u64, u64)>, at: u64, before: bool) -> u64 {
+    for (a, b) in links { let end = a + scheme(text[a..b]); if a < at && at < end { return if before { a } else { end } } }
+    at
+}
+
+/// Le nom du site est-il complet, pendant qu'un texte s'écrit encore ?
+pub fn settled(text: str, a: u64, b: u64) -> bool {
+    if text[a + scheme(text[a..b])..b].contains("/") { return true }
+    if b >= text.len() { return false }
+    let c = text.byte(b)
+    c != '.' && c != '-' && c != ':'
+}
+
+/// Les machines d'un réseau privé ne sont jamais contactées.
+pub fn public(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    let last = parts[parts.len() - 1].clone()
+    if last.len() < 2 { return false }
+    for p in ["local", "localhost", "internal", "intranet", "lan", "home", "corp", "test", "invalid", "example", "arpa"] { if last == p { return false } }
+    for i in 0..last.len() { let c = last.byte(i); if c >= 'a' && c <= 'z' { return true } }
+    false
+}
+
+/// Le logo du site d'une adresse, ou le globe. `x` et `y` sont le début de l'adresse, en haut de sa ligne.
+pub fn paint(url: str, sure: bool, x: f32, y: f32, line: f32, mut k: toile.Keep, mut b: toile.Brush) {
+    let left = x + 1.0
+    let top = y + std.f32.round((line - SIDE) * 0.5)
+    let name = host(url)
+    if marques.site(name) is .Some(m) { b.icon(m.icon, left, top, SIDE, m.ink); return }
+    if public(name) && k.photos.site(name, sure) is .Some(p) {
+        let (id, w, h, plate) = p
+        if plate { b.plate(left - 1.0, top - 1.0, SIDE + 2.0, SIDE + 2.0, 0xf4f4f6ff, 3.5) }
+        let r = SIDE / std.num.max<f32>(std.num.max<u32>(w, h).to_f32(), 1.0)
+        let (fw, fh) = (w.to_f32() * r, h.to_f32() * r)
+        b.image(id, left + (SIDE - fw) * 0.5, top + (SIDE - fh) * 0.5, fw, fh, 3.0)
+        return
+    }
+    b.icon(icones.WORLD, left, top, SIDE, look.ICE)
+}
+
+// --------------------------------------------------------------------------------- Aller chercher
+
+/// Lu chez le site lui-même, sans cookies, et jamais par un tiers. `$1` : le dossier des logos.
+const GET: str = """
+    t=$$(/usr/bin/mktemp -d "$$1/.logo.XXXXXX") || exit 1
+    trap '/bin/rm -rf "$$t"' EXIT
+    get() { /usr/bin/curl -q -fsSL --proto =https --proto-redir =https --max-redirs 5 --max-time 8 -A 'Mozilla/5.0 (Macintosh)' -w '%{stderr}%{url_effective}' --url "$$1" 2>"$$t/fin" | /usr/bin/head -c "$$2"; }
+
+    """
+const PAGE: str = """
+    get "https://$$2/" 524288 > "$$t/page"
+    /usr/bin/tail -n 1 "$$t/fin"; printf '\n'; /bin/cat "$$t/page"
+    """
+/// Toute sorte d'icône en entrée, un petit PNG en sortie : c'est tout ce que l'application garde.
+const KEEP: str = """
+    dir=$$1; name=$$2; shift 2
+    for u in "$$@"; do
+      get "$$u" 1048576 > "$$t/icone"
+      [ -s "$$t/icone" ] || continue
+      /usr/bin/sips -s format png -Z 32 "$$t/icone" --out "$$t/icone.png" >/dev/null 2>&1 || continue
+      /bin/mv -f "$$t/icone.png" "$$dir/$$name.png" && exit 0
+    done
+    exit 1
+    """
+
+priv fn set(mut d: desk.Desk, name: str, state: photo.Logo) { for x in mut d.tree.keep.photos.sites { if x.host == name { x.state = state } } }
+
+/// Demande les logos attendus, trois à la fois. Un logo déjà gardé sert sans rien demander : vrai s'il
+/// y en a un à montrer.
+pub fn fetch(mut d: desk.Desk) -> bool needs { desk.World } {
+    let ready = false
+    let busy: u64 = 0
+    for j in d.jobs { if j.task is .Logo { .. } { busy += 1 } }
+    let names: Vec<str> = []
+    for x in d.tree.keep.photos.sites { if x.state == .Wanted { names.push(x.host.clone()) } }
+    let dir = "${d.dir}/sites"
+    for name in names {
+        if std.sys.Fs.exists("$dir/$name.png") ?? false { set(mut d, name, .Ready); ready = true; continue }
+        // Un essai sans fenêtre ne contacte personne.
+        if !d.free { set(mut d, name, .Missing); continue }
+        if busy >= 3 { break }
+        busy += 1
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        set(mut d, name, .Coming)
+        taches.start(mut d, .Logo { host: name.clone(), icons: false }, "/bin/sh", ["-c", "$GET$PAGE", "uh", dir.clone(), name.clone()], d.home)
+    }
+    ready
+}
+
+/// La page est lue, ou le logo est arrivé.
+pub fn fetched(mut d: desk.Desk, name: str, icons: bool, out: str, code: i32) needs { desk.World } {
+    if icons { set(mut d, name, if code == 0 { .Ready } else { .Missing }); return }
+    let cut = out.find("\n") ?? out.len()
+    let real = host(out[..cut])
+    let root = "https://${if real != "" && scheme(out[..cut]) > 0 { real } else { name.clone() }}"
+    let args: Vec<str> = ["-c", "$GET$KEEP", "uh", "${d.dir}/sites", name.clone()]
+    for u in declared(out[cut..], root) { args.push(u.clone()) }
+    args.push("$root/favicon.ico")
+    taches.start(mut d, .Logo { host: name.clone(), icons: true }, "/bin/sh", args, d.home)
+}
+
+priv fn attribute(tag: str, name: str) -> str {
+    let low = tag.lower()
+    let from: u64 = 0
+    loop {
+        let i = low.find_from(name, from) catch { NotFound {} => return "" }
+        from = i + name.len()
+        if i == 0 { continue }
+        let before = low.byte(i - 1)
+        if !(before <= 32 || before == '"' || before == 39) { continue }
+        let rest = tag[from..].trim()
+        if !rest.starts_with("=") { continue }
+        let value = rest[1..].trim()
+        if value == "" { return "" }
+        let q = value.byte(0)
+        if q == '"' || q == 39 { let inner = value[1..].clone(); return inner[..inner.find(if q == 39 { "'" } else { "\"" }) ?? inner.len()].clone() }
+        let end: u64 = 0
+        while end < value.len() && value.byte(end) > 32 && value.byte(end) != '>' { end += 1 }
+        return value[..end].clone()
+    }
+}
+
+/// Les icônes déclarées par une page, la meilleure d'abord, en adresses complètes.
+pub fn declared(page: str, root: str) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
+    let parts = page.split("<link")
+    for k in 1..parts.len() {
+        let tag = parts[k].split(">")[0].clone()
+        let rel = attribute(tag, "rel").lower()
+        let href = attribute(tag, "href")
+        if href == "" || !rel.contains("icon") || rel.contains("mask") || href.split("?")[0].ends_with(".svg") || href.starts_with("data:") { continue }
+        let size = std.num.parse_u64(attribute(tag, "sizes").lower().split("x")[0]) ?? 0
+        let rank: u64 = if rel.contains("apple") { 1 } else if size >= 32 { 0 } else { 2 }
+        let clean = href.replace("&amp;", "&")
+        let url = ""
+        if clean.starts_with("https://") { url = clean } else if clean.starts_with("//") { url = "https:$clean" } else if clean.contains("://") { continue } else {
+            while clean.starts_with("./") { clean = clean[2..].clone() }
+            while clean.starts_with("/") { clean = clean[1..].clone() }
+            url = "$root/$clean"
+        }
+        found.push((rank, url))
+    }
+    let out: Vec<str> = []
+    for rank in 0..3u64 { for f in found { if f.0 == rank && out.len() < 3 { out.push(f.1.clone()) } } }
+    out
+}
+
+test "les adresses se trouvent sans la ponctuation de la phrase" {
+    let s = "Voir https://a.fr/x_(y), puis (https://b.fr). « https://c.fr/é » xhttps://non.fr"
+    let got: Vec<str> = []
+    for (a, b) in find(s) { got.push(s[a..b].clone()) }
+    assert got == ["https://a.fr/x_(y)", "https://b.fr", "https://c.fr/é"]
+    assert whole("https://a.fr") && !whole("a https://a.fr")
+    assert host("https://github.com@evil.fr/x") == "evil.fr" && host("https://GitHub.com:443/") == "github.com"
+}
+
+test "un brouillon cache le début des adresses, octet pour octet" {
+    let t = "voir https://a.fr/x et http://b.fr."
+    let l = find(t)
+    let h = hide(t, l)
+    assert h.len() == t.len() && h == "voir ŧŧŧŧa.fr/x et ŧŧŧlb.fr."
+    assert beside(t, l, 7, true) == 5 && beside(t, l, 7, false) == 13 && beside(t, l, 5, true) == 5 && beside(t, l, 14, false) == 14
+    assert settled(t, l[0].0, l[0].1) && !settled(t, l[1].0, l[1].1)
+}
+
+test "les icônes d'une page, et les machines privées" {
+    let page = "<head><link rel=\"stylesheet\" href=\"a.css\"><link rel='mask-icon' href='m.svg'><link rel=\"icon\" href=\"/petit.png\"><link rel=\"apple-touch-icon\" href=\"//cdn.fr/a.png\"><link rel=icon sizes=\"64x64\" href=\"./grand.png?v=1&amp;x=2\"></head>"
+    assert declared(page, "https://s.fr") == ["https://s.fr/grand.png?v=1&x=2", "https://cdn.fr/a.png", "https://s.fr/petit.png"]
+    assert public("docs.rs") && !public("machine.local") && !public("localhost") && !public("10.0.0.1")
+}

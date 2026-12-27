@@ -1,0 +1,207 @@
+/// Le serveur de développement d'un projet : la commande qu'il déclare, lancée dans un terminal à elle,
+/// l'adresse qu'elle annonce, et de quoi tout arrêter. Il vit avec l'app, et s'arrête avec elle.
+namespace serveur
+
+/// `Quiet` : il tourne, mais n'a donné aucune adresse.
+@derive(Copy, Eq) pub enum State { Starting, Ready, Quiet, Halting, Ended }
+
+pub struct Server {
+    pub id: u64
+    pub path: str
+    pub command: str
+    pub shell: tty.Shell
+    pid: i32
+    since: u64
+    /// L'adresse annoncée, ce qu'elle vaut, et depuis quand on la connaît.
+    site: str = ""
+    worth: u64 = 0
+    known: u64 = 0
+    /// Un de ses ports est déjà pris.
+    pub taken: bool = false
+    /// Le début d'une ligne qui n'est pas finie.
+    rest: Vec<u8> = []
+    /// Arrêt demandé : l'heure où il devient sans appel.
+    halting: u64 = 0
+    /// Repart dès qu'il est arrêté.
+    again: bool = false
+    ended: u64 = 0
+}
+
+/// La taille de son terminal, celle de la fenêtre qui le montre.
+const ROWS: u64 = 24
+const COLS: u64 = 96
+/// Une adresse sûre sert tout de suite. Les autres attendent : le site suit souvent son API.
+const WAIT: [u64; 4] = [0, 6_000_000_000, 2_000_000_000, 0]
+const SILENCE: u64 = 20_000_000_000
+const GRACE: u64 = 3_000_000_000
+
+pub fn Server.state(s: Server, now: u64) -> State {
+    if s.shell.ended { return .Ended }
+    if s.halting > 0 { return .Halting }
+    if s.worth > 0 && now >= s.known + WAIT[s.worth] { return .Ready }
+    if now >= s.since + SILENCE { .Quiet } else { .Starting }
+}
+
+/// Son adresse, dès qu'elle est sûre.
+pub fn Server.url(s: Server, now: u64) -> str { if s.state(now) == .Ready { s.site.clone() } else { "" } }
+/// « localhost:5173 ».
+pub fn Server.place(s: Server) -> str { let t = s.site[liens.scheme(s.site)..].clone(); if t.ends_with("/") { t[..t.len() - 1].clone() } else { t } }
+
+/// L'heure où son état change de lui-même.
+pub fn Server.due(s: Server, now: u64) -> Option<u64> {
+    if s.ended > 0 { return if s.halting > 0 { .Some(s.ended) } else { .None } }
+    if s.shell.ended { return .None }
+    let at = if s.halting > 0 { s.halting } else if s.worth > 0 { s.known + WAIT[s.worth] } else { s.since + SILENCE }
+    if at > now { .Some(at) } else { .None }
+}
+
+pub fn of(d: desk.Desk, path: str) -> Option<view Server> { for k in 0..d.servers.len() { if d.servers[k].path == path { return d.servers.get_view(k) } }; .None }
+
+// ------------------------------------------------------------------------------------ La commande
+
+/// Ce qui installe les paquets de ce projet. Son verrou peut être à la racine du dépôt, plus haut.
+priv fn manager(root: str, home: str, v: std.json.Value) -> str needs { std.sys.Fs } {
+    let said = acp.text_at(v, ["packageManager"]).split("@")[0].clone()
+    if said == "npm" || said == "pnpm" || said == "yarn" || said == "bun" { return said }
+    let at = root.clone()
+    for _ in 0..5 {
+        for (file, name) in [("bun.lock", "bun"), ("bun.lockb", "bun"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm")] { if std.sys.Fs.exists("$at/$file") ?? false { return name.clone() } }
+        if at == home || (std.sys.Fs.exists("$at/.git") ?? false) { break }
+        at = std.path.parent(at) ?? "/"
+    }
+    "npm"
+}
+
+/// La commande qui lance le serveur d'un projet, ou rien s'il n'en déclare pas.
+pub fn declared(root: str, home: str) -> str needs { std.sys.Fs } {
+    for (file, key) in [("package.json", "scripts"), ("deno.json", "tasks")] {
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$root/$file", 1_048_576)
+        let .Some(b) = raw else { continue }
+        let v = std.json.Value.parse(b.to_str() ?? "") catch { std.json.Bad { .. } => continue }
+        for name in ["dev", "develop", "start", "serve"] {
+            if acp.dig(v, [key.clone(), name.clone()]) is .None { continue }
+            return if key == "tasks" { "deno task $name" } else { "${manager(root, home, v)} run $name" }
+        }
+    }
+    if std.sys.Fs.exists("$root/bin/dev") ?? false { "bin/dev" } else { "" }
+}
+
+// --------------------------------------------------------------------------------------- L'adresse
+
+/// Une ligne de terminal, sans ses couleurs ni ses déplacements.
+priv fn plain(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < raw.len() {
+        let b = raw[k]
+        k += 1
+        if b != 27 { if b >= 32 || b == 9 { out.push_byte(b) }; continue }
+        if k >= raw.len() { break }
+        let kind = raw[k]
+        k += 1
+        if kind == '[' { while k < raw.len() && (raw[k] < 0x40 || raw[k] > 0x7e) { k += 1 }; k += 1 }
+        if kind == ']' { while k < raw.len() && raw[k] != 7 && raw[k] != 27 { k += 1 }; k += if k < raw.len() && raw[k] == 27 { 2 } else { 1 } }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// L'adresse que donne une ligne, et ce qu'elle vaut : 3 quand elle se dit locale, 2 pour une autre de cette
+/// machine, 1 pour celle d'une API ou un simple port. 0 : aucune. Une erreur cite aussi des ports.
+priv fn address(line: str) -> (u64, str) {
+    let low = line.lower()
+    for no in ["error", "eaddr", "refused", "failed", "in use", "already", "occupied", "trying", "déjà", "erreur"] { if low.contains(no) { return (0, "") } }
+    for (a, b) in liens.find(line) {
+        let url = line[a..b].clone()
+        let host = liens.host(url)
+        if host != "localhost" && host != "127.0.0.1" && host != "0.0.0.0" && !host.ends_with(".localhost") { continue }
+        let words = "${line[..a]} ${line[b..]}".lower()
+        return (if words.contains("local") { 3 } else if words.contains("api") { 1 } else { 2 }, url.replace("://0.0.0.0", "://localhost"))
+    }
+    let says = false
+    for yes in ["listen", "running", "started", "ready", "serving", "server", "serveur", "écoute", "démarr"] { says = says || low.contains(yes) }
+    if !says { return (0, "") }
+    let at = low.find("port") ?? low.len()
+    if at == low.len() || (at > 0 && low.byte(at - 1) >= 'a' && low.byte(at - 1) <= 'z') { return (0, "") }
+    let from = at + 4
+    while from < low.len() && from < at + 7 && !(low.byte(from) >= '0' && low.byte(from) <= '9') { from += 1 }
+    let to = from
+    while to < low.len() && low.byte(to) >= '0' && low.byte(to) <= '9' { to += 1 }
+    let n: Option<u64> = try std.num.parse_u64(low[from..to])
+    if n is .Some(port) && port >= 80 && port <= 65535 { (1, "http://localhost:$port") } else { (0, "") }
+}
+
+priv fn scan(mut s: Server, raw: [u8], now: u64) {
+    for b in raw {
+        if s.worth == 3 { return }
+        if b != 10 && b != 13 { if s.rest.len() < 4096 { s.rest.push(b) }; continue }
+        let line = plain(s.rest)
+        s.rest.clear()
+        s.taken = s.taken || line.contains("EADDRINUSE") || (line.contains("already in use") && line.lower().contains("port"))
+        let (worth, site) = address(line)
+        if worth > s.worth { s.worth = worth; s.site = site; s.known = now }
+    }
+}
+
+// -------------------------------------------------------------------------------------------- Agir
+
+/// Lance la commande du projet. Un serveur qui tourne déjà s'arrête d'abord.
+pub fn start(mut d: desk.Desk, path: str) needs { desk.World } {
+    if of(d, path) is .Some(s) && !s.shell.ended {
+        halt(mut d, path)
+        for s in mut d.servers { if s.path == path { s.again = true } }
+        return
+    }
+    let command = declared(path, d.home)
+    d.servers.retain { s => s.path != path }
+    if command == "" { return }
+    let shell = tty.start(path, taches.environment(d), command, ROWS, COLS)
+    let pid = shell.link.pid
+    d.serial += 1
+    d.servers.push(Server { id: d.serial, path: path.clone(), command, shell: move shell, pid, since: d.now })
+}
+
+/// Demande l'arrêt. Un serveur déjà mort s'oublie, avec sa sortie.
+pub fn halt(mut d: desk.Desk, path: str) needs { natif.Mac } {
+    for s in mut d.servers { if s.path == path && !s.shell.ended { s.again = false; if s.halting == 0 { let _ = natif.Mac.pty_stop(s.pid, 0); s.halting = d.now + GRACE } } }
+    d.servers.retain { s => s.path != path || !s.shell.ended }
+}
+
+/// Lit ce qu'un serveur vient d'écrire. Vrai s'il est mort avant d'être prêt.
+pub fn heard(mut d: desk.Desk, id: u64) -> bool needs { desk.World } {
+    for k in 0..d.servers.len() {
+        if d.servers[k].id != id || d.servers[k].shell.ended { continue }
+        let young = d.servers[k].state(d.now) == .Starting
+        let raw = d.servers[k].shell.pump()
+        scan(mut d.servers[k], raw, d.now)
+        if !d.servers[k].shell.ended { return false }
+        // Ce qui lui survivrait garderait son port.
+        let _ = natif.Mac.pty_stop(d.servers[k].pid, 1)
+        d.servers[k].ended = d.now
+        return young
+    }
+    false
+}
+
+/// Ce qui arrive à son heure : un arrêt qui traîne, un serveur à relancer. Le nouveau attend un autre message :
+/// la fenêtre reconnaît un terminal à son numéro, et doit d'abord oublier l'ancien.
+pub fn tend(mut d: desk.Desk) needs { desk.World } {
+    let back: Vec<str> = []
+    for s in mut d.servers {
+        if s.halting > 0 && !s.shell.ended && d.now >= s.halting { let _ = natif.Mac.pty_stop(s.pid, 1); s.halting = d.now + GRACE }
+        if s.halting > 0 && s.again && s.ended > 0 && d.now > s.ended { back.push(s.path.clone()) }
+    }
+    let now = d.now
+    d.servers.retain { s => s.halting == 0 || s.ended == 0 || now <= s.ended }
+    for path in back { start(mut d, path) }
+}
+
+/// L'app se ferme : ils s'arrêtent tous, sans la retenir plus d'une seconde et demie.
+pub fn leave(mut d: desk.Desk) needs { desk.World } {
+    for s in d.servers { if !s.shell.ended { let _ = natif.Mac.pty_stop(s.pid, 0) } }
+    let stop = std.sys.Clock.now() + 1_500_000_000
+    while d.servers.any({ s => !s.shell.ended }) && std.sys.Clock.now() < stop {
+        std.sys.Clock.sleep(std.time.millis(30))
+        for s in mut d.servers { let _ = s.shell.pump() }
+    }
+    for s in mut d.servers { let _ = natif.Mac.pty_stop(s.pid, 1); s.shell.close() }
+}

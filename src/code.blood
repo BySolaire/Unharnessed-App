@@ -1,0 +1,229 @@
+/// Un fichier ouvert : le même éditeur que le brouillon, avec une police fixe, des lignes
+/// numérotées et des couleurs.
+namespace code
+
+pub const SIZE: f32 = 13.0
+const LEAD: f32 = 22.0
+/// Place des numéros de ligne.
+const GUTTER: f32 = 46.0
+const PAD: f32 = 4.0
+
+pub struct Buffer {
+    pub d: draft.Draft
+    /// Numéro de chaque ligne à l'écran, ou 0 pour la suite d'une longue ligne.
+    numbers: Vec<u64> = []
+    marks: Vec<prose.Mark> = []
+    /// Première ligne visible.
+    pub top: u64 = 0
+    room: u64 = 0
+    /// Texte et largeur pour lesquels les lignes sont justes.
+    seen: u64 = 0xffffffffffffffff
+    cols: u64 = 0
+    caret: u64 = 0xffffffffffffffff
+    turn: f32 = 0.0
+    lang: str = ""
+}
+
+pub fn open(text: str, path: str) -> Buffer {
+    let name = std.path.file_name(path) ?? path
+    let parts = name.split(".")
+    let d = draft.Draft.from("")
+    d.size = SIZE
+    d.face = look.FACE_MENLO
+    d.reset(text)
+    Buffer { d: move d, lang: if parts.len() > 1 { parts[parts.len() - 1].clone() } else { name.lower() } }
+}
+
+pub fn Buffer.reload(mut b: Buffer, text: str) { b.d.reset(text); b.top = 0 }
+
+/// Coupe à la largeur de la fenêtre, sans jamais ajouter de retour à la ligne.
+pub fn wrap(text: str, cols: u64, mut numbers: Vec<u64>) -> Vec<draft.Row> {
+    let out: Vec<draft.Row> = []
+    numbers.clear()
+    let from: u64 = 0
+    let n: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        n += 1
+        numbers.push(n)
+        let start = from
+        if end - from > cols {
+            let count: u64 = 0
+            let i = from
+            while i < end {
+                let next = i + 1
+                while next < end && !ui.utf8_is_lead(text.byte(next)) { next += 1 }
+                let wide: u64 = if next == i + 1 { 1 } else if next - i >= 3 { 2 } else { 1 }
+                if count + wide > cols { out.push(draft.Row { from: start, to: i }); numbers.push(0); start = i; count = 0 }
+                count += wide
+                i = next
+            }
+        }
+        out.push(draft.Row { from: start, to: end })
+        if end >= text.len() { return out }
+        from = end + 1
+    }
+}
+
+/// Refait les lignes quand le texte ou la largeur a changé, et garde le curseur visible.
+pub fn Buffer.layout(mut b: Buffer, w: f32, h: f32) {
+    let cols = std.num.max<f32>((w - PAD * 2.0 - 54.0) / 7.84, 4.0).to_u64()
+    let room = std.num.max<f32>((h - PAD * 2.0) / LEAD, 1.0).to_u64()
+    let again = b.seen != b.d.rev || b.cols != cols || b.d.mark != ""
+    if again {
+        let numbers: Vec<u64> = []
+        b.d.rows = wrap(b.d.shown(), cols, mut numbers)
+        b.numbers = move numbers
+        if b.seen != b.d.rev { b.marks = if b.d.text.len() > 32000 { [] } else { folio.paint(b.d.text, b.lang) } }
+        b.seen = if b.d.mark == "" { b.d.rev } else { 0xffffffffffffffff }
+        b.cols = cols
+    }
+    if again || b.caret != b.d.caret || b.room != room {
+        let at = draft.row_of(b.d, b.d.caret)
+        if at < b.top { b.top = at }
+        if at >= b.top + room { b.top = at + 1 - room }
+    }
+    b.caret = b.d.caret
+    b.room = room
+    b.top = std.num.min<u64>(b.top, b.d.rows.len().saturating_sub(room))
+}
+
+pub fn Buffer.wheel(mut b: Buffer, dy: f32) {
+    b.turn += dy
+    let n = (b.turn / LEAD).to_i64()
+    b.turn -= n.to_f32() * LEAD
+    let most = b.d.rows.len().saturating_sub(b.room)
+    let to = b.top.to_i64() + n
+    b.top = if to < 0 { 0 } else { std.num.min<u64>(to.to_u64(), most) }
+}
+
+/// Le point d'un clic, dans le repère du texte.
+pub fn Buffer.point(mut b: Buffer, x: f32, y: f32, extend: bool, clicks: u32) needs { prose.Ruler } {
+    b.d.point(x - PAD - GUTTER, y - PAD + b.top.to_f32() * LEAD, extend, clicks)
+}
+
+/// Entrée garde le retrait de la ligne.
+pub fn Buffer.newline(mut b: Buffer) {
+    let (a, _) = b.d.range()
+    let from = a
+    while from > 0 && b.d.text.byte(from - 1) != '\n' { from -= 1 }
+    let end = from
+    while end < a && (b.d.text.byte(end) == ' ' || b.d.text.byte(end) == '\t') { end += 1 }
+    let indent = b.d.text[from..end].clone()
+    b.d.insert("\n$indent")
+}
+
+/// Amène le curseur au début d'une ligne, comptée à partir de 1.
+pub fn Buffer.jump(mut b: Buffer, line: u64) {
+    if line == 0 { return }
+    let at: u64 = 0
+    for _ in 1..line { let end = std.bytes.find_byte(b.d.text, at, b.d.text.len(), '\n'); if end >= b.d.text.len() { at = end; break }; at = end + 1 }
+    b.d.jump(at)
+    b.caret = 0xffffffffffffffff
+}
+
+/// Ligne et colonne du curseur, à partir de zéro.
+pub fn Buffer.place(b: Buffer) -> (u64, u64) {
+    let line: u64 = 0
+    let col: u64 = 0
+    for i in 0..b.d.caret { if b.d.text.byte(i) == '\n' { line += 1; col = 0 } else if ui.utf8_is_lead(b.d.text.byte(i)) { col += 1 } }
+    (line, col)
+}
+
+pub fn Buffer.lines(b: Buffer) -> u64 { let n: u64 = 1; for i in 0..b.d.text.len() { if b.d.text.byte(i) == '\n' { n += 1 } }; n }
+
+pub fn Buffer.paint(b: Buffer, at: ui.Rect, focused: bool, mut p: toile.Brush) needs { prose.Ruler } {
+    let old = p.enclose(at)
+    let x = at.x + PAD
+    let y = at.y + PAD
+    let w = at.w - PAD * 2.0
+    let text = b.d.shown()
+    let rows: view Vec<draft.Row> = b.d.rows
+    let (a, z) = b.d.range()
+    let caret = if b.d.mark == "" { b.d.caret } else { a + b.d.mark.len() }
+    let here = draft.row_of(b.d, caret)
+    let k: u64 = 0
+    let end = std.num.min<u64>(b.top + b.room, rows.len())
+    for r in b.top..end {
+        let row = rows[r]
+        let ry = y + (r - b.top).to_f32() * LEAD
+        if r == here { p.plate(x, ry, w, LEAD, 0x86defc0c) }
+        let tx = x + GUTTER
+        if b.d.mark == "" && a != z && a <= row.to && z > row.from {
+            let x0 = draft.pen(text, row, a, SIZE, b.d.face)
+            let x1 = draft.pen(text, row, z, SIZE, b.d.face)
+            p.plate(tx + x0, ry, std.num.max<f32>(x1 - x0, 3.0), LEAD, 0x86defc4d)
+        }
+        if b.numbers[r] > 0 {
+            let s = "${b.numbers[r]}"
+            p.word(s, x + 6.62 * (5 - std.num.min<u64>(s.len(), 5)).to_f32(), ry, LEAD, 40.0, 11.0, b.d.face, if r == here { look.ICE } else { 0x707078ff })
+        }
+        if row.to > row.from {
+            if b.marks.len() == 0 { p.word(text[row.from..row.to], tx, ry, LEAD, w, SIZE, b.d.face, look.TEXT) } else {
+                while k > 0 && b.marks[k - 1].to > row.from { k -= 1 }
+                while k + 1 < b.marks.len() && b.marks[k].to <= row.from { k += 1 }
+                let from = row.from
+                let j = k
+                while from < row.to {
+                    let to = if j < b.marks.len() { std.num.min<u64>(std.num.max<u64>(b.marks[j].to, from), row.to) } else { row.to }
+                    if to > from { p.word(text[from..to], tx + draft.pen(text, row, from, SIZE, b.d.face), ry, LEAD, w, SIZE, b.d.face, if j < b.marks.len() { b.marks[j].ink } else { look.TEXT }) }
+                    from = to
+                    j += 1
+                }
+            }
+        }
+        if r == here && focused && (a == z || b.d.mark != "") {
+            let cx = draft.pen(text, row, caret, SIZE, b.d.face)
+            p.plate(tx + cx - (if caret == row.from { 1.5 } else { 0.5 }), ry + 1.0, 1.5, LEAD - 2.0, look.ICE, 0.75)
+        }
+    }
+    if rows.len() > b.room {
+        let all = rows.len().to_f32()
+        p.plate(at.x + at.w - PAD - 2.0, y + (at.h - PAD * 2.0) * b.top.to_f32() / all, 2.0, (at.h - PAD * 2.0) * b.room.to_f32() / all, 0xffffff44)
+    }
+    p.clip = old
+}
+
+/// Le fichier entier en miniature, avec la ligne du curseur.
+pub fn Buffer.paint_map(b: Buffer, at: ui.Rect, mut p: toile.Brush) {
+    let count = b.lines()
+    let step = std.num.min<f32>(at.h / count.to_f32(), 3.0)
+    let stride = std.num.max<u64>(count / 400, 1)
+    let i: u64 = 0
+    for l in b.d.text.split("\n") {
+        if i % stride == 0 {
+            let body = l.trim()
+            let left: u64 = 0
+            while left < l.len() && left < 18 && (l.byte(left) == ' ' || l.byte(left) == '\t') { left += 1 }
+            let long = std.num.min<f32>(body.len().to_f32() * 0.52, 39.0 - left.to_f32())
+            if long > 0.0 { p.plate(at.x + left.to_f32() + 1.0, at.y + i.to_f32() * step, long, 1.0, 0x56636eff) }
+        }
+        i += 1
+    }
+    p.plate(at.x, at.y + b.place().0.to_f32() * step, 41.0, 2.0, look.ICE)
+}
+
+/// La ligne sous un clic dans la miniature.
+pub fn Buffer.pick(b: Buffer, y: f32, h: f32) -> u64 {
+    let count = b.lines()
+    let step = std.num.min<f32>(h / count.to_f32(), 3.0)
+    if step <= 0.0 { return 1 }
+    std.num.min<u64>((std.num.max<f32>(y, 0.0) / step).to_u64(), count - 1) + 1
+}
+
+test "les longues lignes se coupent sans rien ajouter, et gardent leur numéro" {
+    let n: Vec<u64> = []
+    let rows = wrap("1234a\n🪐\n", 4, mut n)
+    assert rows.len() == 4 && rows[0] == draft.Row { from: 0, to: 4 } && rows[1] == draft.Row { from: 4, to: 5 } && rows[2] == draft.Row { from: 6, to: 10 } && rows[3] == draft.Row { from: 11, to: 11 }
+    assert n == [1, 0, 2, 3]
+    provide { prose.Ruler.Even } {
+        let b = open("fn a() {\n    un\n}", "x.rs")
+        b.jump(2)
+        assert b.place().0 == 1 && b.place().1 == 0
+        b.d.go(.Line, true, false)
+        b.newline()
+        assert b.d.text == "fn a() {\n    un\n    \n}"
+        b.layout(600.0, 200.0)
+        assert b.d.rows.len() == 4 && b.top == 0
+    }
+}

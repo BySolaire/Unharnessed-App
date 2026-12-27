@@ -1,0 +1,177 @@
+/// GitHub par `gh`, avec le compte que l'utilisateur y a déjà connecté. L'application ne voit jamais son
+/// jeton. Ces fonctions attendent leur réponse : elles ne tournent que dans l'assistant (`ouvrier`).
+namespace github
+
+const LIMIT: u64 = 45
+
+priv fn gh(args: Vec<str>, input: str = "") -> Result<str, str> needs { depot.World } {
+    let program = std.sys.Env.var("UH_GH") ?? ""
+    if program == "" { return .Err("GitHub CLI (gh) absent") }
+    let all: Vec<str> = [program]
+    for a in args { all.push(a.clone()) }
+    match depot.finish(std.sys.Env.var("TMPDIR") ?? "/tmp", all, LIMIT, input) { .Ok(o) => if o.code == 0 { .Ok(o.text) } else { .Err(plain(depot.reason(o))) }, .Err(e) => .Err(e) }
+}
+priv fn plain(why: str) -> str {
+    let text = if why.starts_with("GraphQL: ") { why[9..].clone() } else { why.clone() }
+    if !text.ends_with(")") { return text }
+    let parts = text.split(" (")
+    if parts.len() < 2 { return text }
+    text[..text.len() - parts[parts.len() - 1].len() - 2].clone()
+}
+
+@derive(Copy, Eq, std.Json) pub enum Method { Merge, Squash, Rebase }
+priv fn Method.flag(m: Method) -> str { match m { .Merge => "--merge", .Squash => "--squash", .Rebase => "--rebase" } }
+pub fn Method.text(m: Method) -> str { match m { .Merge => "avec un commit de fusion", .Squash => "en un seul commit", .Rebase => "commit par commit" } }
+
+@derive(std.Json)
+pub struct Repo {
+    pub base: str
+    pub method: Method = .Merge
+    /// Ce compte peut y envoyer une branche.
+    pub writes: bool = false
+}
+
+priv fn parse_repo(v: std.json.Value) -> Option<Repo> {
+    let wanted = match acp.text_at(v, ["viewerDefaultMergeMethod"]) { "SQUASH" => Method.Squash, "REBASE" => Method.Rebase, _ => Method.Merge }
+    let open = [acp.true_at(v, ["mergeCommitAllowed"]), acp.true_at(v, ["squashMergeAllowed"]), acp.true_at(v, ["rebaseMergeAllowed"])]
+    let place: u64 = match wanted { .Merge => 0, .Squash => 1, .Rebase => 2 }
+    if !open[place] { if open[0] { wanted = .Merge } else if open[1] { wanted = .Squash } else if open[2] { wanted = .Rebase } else { return .None } }
+    let base = acp.text_at(v, ["defaultBranchRef", "name"])
+    if base == "" { return .None }
+    let right = acp.text_at(v, ["viewerPermission"])
+    // Une copie du projet de quelqu'un d'autre y envoie ses pull requests : ce n'est pas traité ici.
+    .Some(Repo { base, method: wanted, writes: !acp.true_at(v, ["isFork"]) && (right == "ADMIN" || right == "MAINTAIN" || right == "WRITE") })
+}
+
+pub fn repo(slug: str) -> Option<Repo> needs { depot.World } {
+    let .Ok(text) = gh(["repo", "view", slug.clone(), "--json", "defaultBranchRef,isFork,viewerPermission,viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"]) else { return .None }
+    let v = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return .None }
+    parse_repo(v)
+}
+
+@derive(Copy, Eq, std.Json) pub enum Fate { Open, Merged, Closed }
+@derive(Copy, Eq, std.Json) pub enum Verdict { Waiting, Passed, Failed, Skipped }
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub verdict: Verdict = .Waiting, pub seconds: u64 = 0, pub timed: bool = false, pub url: str = "" }
+
+@derive(std.Json)
+pub struct Pull {
+    pub number: u64
+    pub title: str = ""
+    pub url: str = ""
+    pub fate: Fate = .Open
+    pub draft: bool = false
+    pub base: str = ""
+    pub branch: str = ""
+    /// Le dernier commit que GitHub connaît.
+    pub head: str = ""
+    /// Le commit de la base qui la contient, une fois fusionnée.
+    pub merged: str = ""
+    pub checks: Vec<Check> = []
+    /// GitHub lui-même voit des conflits, ou cherche encore.
+    pub dirty: bool = false
+    pub unsure: bool = false
+    /// Une règle du projet n'est pas encore remplie, comme une relecture.
+    pub blocked: str = ""
+}
+pub fn Pull.count(p: Pull, v: Verdict) -> u64 { let n: u64 = 0; for c in p.checks { if c.verdict == v { n += 1 } }; n }
+
+priv fn verdict(word: str) -> Verdict { match word { "SUCCESS" => .Passed, "SKIPPED" | "NEUTRAL" => .Skipped, "" | "PENDING" | "EXPECTED" => .Waiting, _ => .Failed } }
+
+priv fn parse_check(v: std.json.Value) -> Option<Check> {
+    let c = Check { name: "" }
+    // Deux sortes : une exécution de GitHub Actions, ou un état envoyé par un service.
+    if acp.text_at(v, ["__typename"]) == "StatusContext" {
+        c.name = acp.text_at(v, ["context"])
+        c.verdict = verdict(acp.text_at(v, ["state"]))
+        c.url = acp.text_at(v, ["targetUrl"])
+    } else {
+        c.name = acp.text_at(v, ["name"])
+        c.verdict = verdict(if acp.text_at(v, ["status"]) == "COMPLETED" { acp.text_at(v, ["conclusion"]) } else { "" })
+        c.url = acp.text_at(v, ["detailsUrl"])
+    }
+    if c.name == "" { return .None }
+    c.name = prose.take(c.name, 60)
+    if !c.url.starts_with("https://") { c.url = "" }
+    if c.verdict != .Waiting && pastille.iso(acp.text_at(v, ["startedAt"])) is .Some(a) && pastille.iso(acp.text_at(v, ["completedAt"])) is .Some(b) && b >= a { c.seconds = b - a; c.timed = true }
+    .Some(c)
+}
+
+priv fn hash(s: str) -> bool { if s.len() < 40 { return false }; for i in 0..s.len() { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }; true }
+
+pub fn parse(v: std.json.Value) -> Option<Pull> {
+    let number = acp.number_at(v, ["number"])?
+    let url = acp.text_at(v, ["url"])
+    let state = acp.text_at(v, ["state"])
+    if !url.starts_with("https://") || state == "" { return .None }
+    let p = Pull { number, title: acp.text_at(v, ["title"]), url, fate: match state { "MERGED" => .Merged, "CLOSED" => .Closed, _ => .Open }, draft: acp.true_at(v, ["isDraft"]), base: acp.text_at(v, ["baseRefName"]), branch: acp.text_at(v, ["headRefName"]), head: acp.text_at(v, ["headRefOid"]) }
+    let merged = acp.text_at(v, ["mergeCommit", "oid"])
+    if hash(merged) { p.merged = merged }
+    p.dirty = acp.text_at(v, ["mergeable"]) == "CONFLICTING"
+    p.unsure = acp.text_at(v, ["mergeable"]) == "UNKNOWN"
+    let review = acp.text_at(v, ["reviewDecision"])
+    p.blocked = if review == "CHANGES_REQUESTED" { "Modifications demandées" } else if review == "REVIEW_REQUIRED" { "Relecture attendue" } else if acp.text_at(v, ["mergeStateStatus"]) == "BLOCKED" { "Bloquée par une règle du projet" } else { "" }
+    if v.get_view("statusCheckRollup") is .Some(list) && !list.is_null() {
+        for i in 0..list.len() {
+            let .Some(raw) = list.at_view(i) else { continue }
+            let .Some(c) = parse_check(raw) else { continue }
+            // La même vérification peut venir d'une ancienne exécution : la dernière compte.
+            p.checks.retain { o => o.name != c.name }
+            p.checks.push(c)
+        }
+    }
+    .Some(p)
+}
+
+const FIELDS: str = "number,title,state,url,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,headRefName,baseRefName,mergeCommit,statusCheckRollup"
+
+/// Une réponse : lue, vide, ou la raison d'un échec.
+pub struct Answer { pub pull: Option<Pull> = .None, pub why: str = "" }
+
+pub fn numbered(slug: str, number: u64) -> Answer needs { depot.World } {
+    match gh(["pr", "view", "$number", "-R", slug.clone(), "--json", FIELDS]) {
+        .Ok(text) => { let v = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return Answer { why: "Réponse illisible de GitHub" } }; Answer { pull: parse(v) } }
+        .Err(e) => Answer { why: e.clone() }
+    }
+}
+/// La dernière d'une branche. Une liste ne prend jamais une branche pour un numéro, et n'échoue pas quand
+/// elle est vide.
+pub fn latest(slug: str, branch: str) -> Answer needs { depot.World } {
+    match gh(["pr", "list", "-R", slug.clone(), "--head", branch.clone(), "--state", "all", "-L", "1", "--json", FIELDS]) {
+        .Ok(text) => { let v = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return Answer { why: "Réponse illisible de GitHub" } }; if v.at_view(0) is .Some(one) { Answer { pull: parse(one) } } else { Answer {} } }
+        .Err(e) => Answer { why: e.clone() }
+    }
+}
+
+/// Le numéro de la nouvelle pull request, ou la raison du refus.
+pub fn create(slug: str, base: str, branch: str, title: str, body: str) -> Result<u64, str> needs { depot.World } {
+    // Une description vide ne passe pas par l'entrée : la commande l'attendrait.
+    let args: Vec<str> = ["pr", "create", "-R", slug.clone(), "--base", base.clone(), "--head", branch.clone(), "--title", title.clone()]
+    if body == "" { args.push("--body"); args.push("") } else { args.push("--body-file"); args.push("-") }
+    match gh(args, body) {
+        .Ok(text) => {
+            for l in text.split("\n") { if l.contains("/pull/") { let parts = l.trim().split("/"); let n: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1]); if n is .Some(k) { return .Ok(k) } } }
+            .Err("Pull request ouverte, mais son numéro est illisible")
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Seulement ce qui était à l'écran : GitHub refuse si la branche a bougé depuis.
+pub fn merge(slug: str, p: Pull, method: Method) -> str needs { depot.World } {
+    match gh(["pr", "merge", "${p.number}", "-R", slug.clone(), method.flag(), "--match-head-commit", p.head.clone()]) { .Ok(_) => "", .Err(e) => e.clone() }
+}
+
+test "la méthode du projet, et le droit d'y envoyer une branche" {
+    let v = std.json.decode<std.json.Value>(r#"{"defaultBranchRef":{"name":"main"},"isFork":false,"viewerPermission":"WRITE","viewerDefaultMergeMethod":"MERGE","mergeCommitAllowed":false,"squashMergeAllowed":true,"rebaseMergeAllowed":true}"#)?
+    assert parse_repo(v) is .Some(r) && r.base == "main" && r.method == .Squash && r.writes
+    let w = std.json.decode<std.json.Value>(r#"{"defaultBranchRef":{"name":"main"},"isFork":true,"viewerPermission":"ADMIN","mergeCommitAllowed":true}"#)?
+    assert parse_repo(w) is .Some(q) && !q.writes && q.method == .Merge
+}
+
+test "une pull request et ses vérifications" {
+    let v = std.json.decode<std.json.Value>(r#"{"number":7,"title":"T","state":"OPEN","url":"https://github.com/a/b/pull/7","mergeable":"CONFLICTING","reviewDecision":"REVIEW_REQUIRED","headRefName":"x","baseRefName":"main","headRefOid":"h","mergeCommit":null,"statusCheckRollup":[{"__typename":"CheckRun","name":"tests","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-24T11:09:00Z","completedAt":"2026-12-24T11:10:05Z","detailsUrl":"https://x"},{"__typename":"CheckRun","name":"tests","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-24T11:09:00Z","completedAt":"2026-12-24T11:10:05Z","detailsUrl":"http://x"},{"__typename":"StatusContext","context":"site","state":"PENDING"}]}"#)?
+    assert parse(v) is .Some(p) && p.number == 7 && p.dirty && p.blocked == "Relecture attendue" && p.checks.len() == 2 && p.checks[0].verdict == .Passed && p.checks[0].seconds == 65 && p.checks[0].url == "" && p.count(.Waiting) == 1 && p.merged == ""
+    assert plain("GraphQL: Head branch was modified (mergePullRequest)") == "Head branch was modified" && plain("simple") == "simple"
+}

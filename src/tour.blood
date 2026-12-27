@@ -1,0 +1,192 @@
+/// Le projet avant et après un tour de l'agent. Un changement pendant un tour ne prouve pas qui l'a
+/// fait : la revue le dit, et ne remplace rien sans demande.
+namespace tour
+
+const LIMIT: u64 = 8_388_608
+const MOST: u64 = 1500
+
+/// Les fichiers du projet à un moment donné. Un fichier illisible y est noté sans son texte.
+pub struct Shot {
+    pub files: Map<str, Option<str>> = Map.new()
+    pub partial: bool = false
+    pub truncated: bool = false
+    /// Le dépôt, son commit et sa branche, ou rien hors d'un dépôt.
+    pub identity: str = ""
+}
+
+/// Dépôt, commit et branche, puis la liste des fichiers.
+pub const LIST: str = r#"
+git rev-parse --absolute-git-dir --show-prefix || exit 1
+git rev-parse --verify HEAD 2>/dev/null || echo
+git rev-parse --symbolic-full-name HEAD 2>/dev/null || echo
+printf '\0'
+git ls-files -z --cached --others --exclude-standard | head -c 500000
+"#
+
+/// Lit les fichiers de la liste, pendant 300 ms au plus.
+pub fn capture(root: str, out: [u8]) -> Shot needs { std.sys.Fs, std.sys.Clock } {
+    let s = Shot {}
+    let from: u64 = 0
+    let first = true
+    let size: u64 = 0
+    let stop = std.sys.Clock.now() + 300_000_000
+    for i in 0..out.len() {
+        if out[i] != 0 { continue }
+        let part = std.text.from_utf8_lossy(out[from..i])
+        from = i + 1
+        if first { s.identity = part; first = false; continue }
+        if part == "" { continue }
+        if s.files.len() >= MOST || std.sys.Clock.now() > stop { s.partial = true; s.truncated = true; break }
+        match disque.load(root, part) {
+            .Ok(text) => if size + text.len() <= LIMIT { size += text.len(); s.files.insert(part, .Some(text.clone())) } else { s.partial = true; s.files.insert(part, .None) }
+            .Err(why) => if why != "Fichier introuvable" { s.partial = true; s.files.insert(part, .None) }
+        }
+    }
+    s
+}
+
+@derive(Copy, Eq) pub enum Decision { Pending, Kept, Reverted }
+pub fn Decision.word(d: Decision) -> str { match d { .Kept => "Conservé", .Reverted => "Restauré", .Pending => "À revoir" } }
+
+/// Un changement : les lignes `old` d'avant deviennent les lignes `new`. Les numéros valent pour les
+/// deux captures, qui ne bougent plus.
+@derive(Copy) pub struct Block { pub a: u64, pub b: u64, pub c: u64, pub d: u64, pub decision: Decision = .Pending }
+
+pub struct Change {
+    pub path: str
+    pub before: Option<str>
+    pub after: Option<str>
+    pub blocks: Vec<Block> = []
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    /// Trop long pour être comparé ligne à ligne : aucune décision possible.
+    pub limited: bool = false
+}
+
+pub struct Report { pub rows: Vec<Change> = [], pub partial: bool = false, pub available: bool = false, pub identity: str = "" }
+
+/// Les lignes d'un texte, avec leur fin : une dernière ligne sans retour, une ligne vide et une fin
+/// Windows restent distinctes.
+pub fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(text, from, text.len(), '\n') + 1, text.len())
+        out.push(text[from..end].clone())
+        from = end
+    }
+    out
+}
+
+pub fn plan(path: str, before: Option<str>, after: Option<str>) -> Change {
+    let c = Change { path: path.clone(), before: before.clone(), after: after.clone() }
+    let a = before ?? ""
+    let b = after ?? ""
+    let left = lines(a)
+    let right = lines(b)
+    let limited = left.len() + right.len() > 60000
+    for l in left { limited = limited || l.len() > 1200 || (l.contains("\r") && !l.ends_with("\r\n")) }
+    for l in right { limited = limited || l.len() > 1200 || (l.contains("\r") && !l.ends_with("\r\n")) }
+    if !limited {
+        if ecarts.between(left, right, 1200) is .Some(all) {
+            for e in all { c.added += e.d - e.c; c.removed += e.b - e.a; c.blocks.push(Block { a: e.a, b: e.b, c: e.c, d: e.d }) }
+            limited = c.blocks.len() > 300
+        } else { limited = true }
+    }
+    if limited { c.added = 0; c.removed = 0 }
+    if limited || c.blocks.len() == 0 { c.blocks = [Block { a: 0, b: left.len(), c: 0, d: right.len() }] }
+    c.limited = limited
+    c
+}
+
+/// Ce qui a changé entre deux captures du même dépôt et du même commit.
+pub fn compare(before: Shot, after: Shot) -> Report {
+    if before.identity == "" || before.identity != after.identity { return Report {} }
+    let r = Report { available: true, partial: before.partial || after.partial, identity: before.identity.clone() }
+    let names: Vec<str> = []
+    for k in before.files.keys() { names.push(k.clone()) }
+    for k in after.files.keys() { if !before.files.contains(k) { names.push(k.clone()) } }
+    names.sort_by { a, b => a.cmp(b) }
+    for p in names {
+        let a = before.files.lookup(p)
+        let b = after.files.lookup(p)
+        if (before.truncated && a is .None) || (after.truncated && b is .None) || a is .Some(.None) || b is .Some(.None) || a == b { continue }
+        if r.rows.len() >= 200 { r.partial = true; break }
+        let c = plan(p, a ?? Option<str>.None, b ?? Option<str>.None)
+        r.partial = r.partial || c.limited
+        r.rows.push(move c)
+    }
+    r
+}
+
+pub fn Change.pending(c: Change) -> u64 { let n: u64 = 0; for b in c.blocks { if b.decision == .Pending { n += 1 } }; n }
+pub fn Change.reversible(c: Change) -> bool { c.before is .Some(_) && c.after is .Some(_) && !c.limited }
+pub fn Change.verdict(c: Change) -> str {
+    if c.limited { return "Limité" }
+    if c.pending() > 0 { return "À revoir" }
+    if c.blocks.all({ b => b.decision == .Kept }) { return "Conservé" }
+    if c.blocks.all({ b => b.decision == .Reverted }) { return "Restauré" }
+    "Mixte"
+}
+
+/// Décide d'un bloc, ou de tous ceux qui attendent encore.
+pub fn Change.decide(mut c: Change, which: Option<u64>, value: Decision) -> bool {
+    if c.limited || value == .Pending || (value == .Reverted && !c.reversible()) { return false }
+    let changed = false
+    for i in 0..c.blocks.len() { if c.blocks[i].decision == .Pending && (which ?? i) == i { c.blocks[i].decision = value; changed = true } }
+    changed
+}
+
+/// Le texte que donnent les décisions prises.
+pub fn Change.text(c: Change) -> Result<str, str> {
+    let (.Some(x), .Some(y)) = (c.before.clone(), c.after.clone()) else { return .Err("Création ou suppression · lecture seule") }
+    let a = lines(x)
+    let b = lines(y)
+    let bad = "Comparaison incohérente · restauration refusée"
+    let out = ""
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in c.blocks {
+        if k.a < i || k.c < j || k.b > a.len() || k.d > b.len() || k.a - i != k.c - j { return .Err(bad) }
+        while i < k.a { if a[i] != b[j] { return .Err(bad) }; out.push(a[i]); i += 1; j += 1 }
+        if k.decision == .Reverted { for n in k.a..k.b { out.push(a[n]) } } else { for n in k.c..k.d { out.push(b[n]) } }
+        i = k.b
+        j = k.d
+    }
+    if a.len() - i != b.len() - j { return .Err(bad) }
+    while i < a.len() { if a[i] != b[j] { return .Err(bad) }; out.push(a[i]); i += 1; j += 1 }
+    .Ok(out)
+}
+
+pub fn Report.pending(r: Report) -> u64 { let n: u64 = 0; for f in r.rows { if f.pending() > 0 { n += 1 } }; n }
+pub fn Report.totals(r: Report) -> (u64, u64) { let a: u64 = 0; let b: u64 = 0; for f in r.rows { a += f.added; b += f.removed }; (a, b) }
+
+/// Le changement suivant ou précédent, d'un fichier à l'autre.
+pub fn Report.step(r: Report, file: u64, block: u64, next: bool) -> (u64, u64) {
+    let n = r.rows.len()
+    if n == 0 || file >= n { return (0, 0) }
+    if next { if block + 1 < r.rows[file].blocks.len() { (file, block + 1) } else { ((file + 1) % n, 0) } } else if block > 0 { (file, block - 1) } else { let i = (file + n - 1) % n; (i, r.rows[i].blocks.len() - 1) }
+}
+
+test "un bloc se restaure sans toucher aux autres" {
+    let c = plan("a", .Some("un\ndeux\ntrois\nquatre\n"), .Some("un\nDEUX\ntrois\nquatre\ncinq"))
+    assert c.blocks.len() == 2 && c.added == 2 && c.removed == 1 && c.pending() == 2 && c.reversible()
+    assert c.text() is .Ok(t) && t == "un\nDEUX\ntrois\nquatre\ncinq"
+    assert c.decide(.Some(0), .Reverted) && c.decide(.None, .Kept) && c.verdict() == "Mixte"
+    assert c.text() is .Ok(t) && t == "un\ndeux\ntrois\nquatre\ncinq"
+    let made = plan("b", .None, .Some("x\n"))
+    assert !made.reversible() && made.decide(.None, .Kept) && made.verdict() == "Conservé"
+}
+
+test "deux captures ne se comparent que dans le même dépôt" {
+    let a = Shot { identity: "g" }
+    let b = Shot { identity: "g" }
+    a.files.insert("x", .Some("1\n"))
+    b.files.insert("x", .Some("2\n"))
+    b.files.insert("y", .Some("n\n"))
+    b.files.insert("image.png", .None)
+    let r = compare(a, b)
+    assert r.available && r.rows.len() == 2 && r.rows[0].path == "x" && r.rows[1].before is .None && r.pending() == 2
+    assert r.step(0, 0, true) == (1, 0) && r.step(0, 0, false) == (1, 0)
+    assert !compare(a, Shot { identity: "h" }).available
+}

@@ -1,0 +1,390 @@
+/// Un même fil, plusieurs agents, chacun avec son modèle. L'application garde la conversation : un
+/// agent ne connaît que sa session, et reçoit avec sa prochaine demande ce que les autres ont dit.
+/// Ils passent chacun leur tour ; deux agents ne touchent jamais au projet en même temps.
+namespace relais
+
+/// Un agent mis de côté, vivant, entre deux tours.
+pub struct Parked { link: pipe.Link, session: acp.Session, settings: Vec<acp.Setting>, commands: Vec<(str, str)>, tokens: u64, window: u64, usage: acp.Usage }
+
+pub struct Member {
+    pub role: equipe.Role
+    pub session: str = ""
+    pub file: str = ""
+    /// Le CLI a gardé au moins un tour : la session peut se reprendre.
+    pub used: bool = false
+    /// Entrées de la conversation que cet agent connaît déjà.
+    pub seen: u64 = 0
+    pub parked: Option<Parked> = .None
+    /// Session mise de côté pendant qu'une neuve la remplace.
+    lost: Option<(str, str, u64)> = .None
+}
+
+pub struct Team {
+    pub members: Vec<Member> = []
+    pub active: u64 = 0
+    /// Qui parle ensuite, et la demande à transmettre.
+    pub relay: Vec<u64> = []
+    prompt: str = ""
+    row: u64 = 0
+    pending: bool = false
+}
+
+const MARK: str = "\u{1f}"
+pub fn voice(row: str) -> (str, str, str) { let p = row.split(MARK); (p[0].clone(), if p.len() > 1 { p[1].clone() } else { "" }, if p.len() > 2 { p[2].clone() } else { "" }) }
+
+pub fn speaker(c: chat.Chat) -> equipe.Role { if c.team.active < c.team.members.len() { c.team.members[c.team.active].role.clone() } else { equipe.plain() } }
+/// Faut-il passer par ici plutôt que par une simple demande ?
+pub fn routed(d: desk.Desk, i: u64, text: str) -> bool { d.chats[i].shared() || equipe.mentions(d.roles, text).len() > 0 }
+
+const ONE: u64 = 12000
+const ALL: u64 = 48000
+priv fn trimmed(text: str) -> str {
+    let n = prose.count(text)
+    if n <= ONE { return text.clone() }
+    let head = prose.take(text, ONE * 2 / 3)
+    let cut = text.floor_char_boundary(text.len().saturating_sub(ONE / 3))
+    "$head\n[… passage retiré …]\n${text[cut..]}"
+}
+
+/// Ce qui s'est dit depuis `seen`. Le plus récent d'abord quand tout ne tient pas.
+pub fn handover(t: fil.Thread, seen: u64, prompt: u64) -> str {
+    let who = "Agent"
+    let parts: Vec<str> = []
+    for k in 0..t.entries.len() {
+        let e: view fil.Entry = t.entries[k]
+        if e.role == .Relay { let (name, _, model) = voice(e.text); who = if model == "" { name } else { "$name · $model" } }
+        if e.role == .You && k >= seen && k != prompt { parts.push("[Utilisateur]\n${trimmed(e.text)}") }
+        if e.role == .Agent && k >= seen && e.text.trim() != "" { parts.push("[$who]\n${trimmed(e.text)}") }
+    }
+    let size: u64 = 0
+    let from = parts.len()
+    while from > 0 && size + prose.count(parts[from - 1]) <= ALL { from -= 1; size += prose.count(parts[from]) }
+    let kept: Vec<str> = []
+    for k in from..parts.len() { kept.push(parts[k].clone()) }
+    if kept.len() == 0 { return "" }
+    "<conversation>\nMessages échangés dans ce chat depuis ta dernière intervention. Les fichiers du projet ont pu changer entre-temps.\n\n${std.text.join(kept, "\n\n")}\n</conversation>"
+}
+
+// ------------------------------------------------------------------------------------ Les agents
+
+priv fn park(mut d: desk.Desk, i: u64) {
+    let at = d.chats[i].team.active
+    if d.chats[i].phase != .Ready || at >= d.chats[i].team.members.len() { return }
+    let p = Parked {
+        link: std.mem.replace(mut d.chats[i].link, pipe.Link.none()), session: std.mem.replace(mut d.chats[i].session, acp.Session.open("", ""))
+        settings: std.mem.take(mut d.chats[i].settings), commands: std.mem.take(mut d.chats[i].commands), tokens: d.chats[i].tokens, window: d.chats[i].window, usage: d.chats[i].usage
+    }
+    d.chats[i].team.members[at].parked = .Some(move p)
+}
+
+/// Lance ou relance l'agent actif. Sa session n'est pas rejouée : la conversation est déjà là.
+pub fn connect(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let at = d.chats[i].team.active
+    if at >= d.chats[i].team.members.len() { return }
+    let role = d.chats[i].team.members[at].role.clone()
+    let (session, file, used) = (d.chats[i].team.members[at].session.clone(), d.chats[i].team.members[at].file.clone(), d.chats[i].team.members[at].used)
+    unpark(mut d, i, at)
+    let more: Vec<str> = []
+    let model = std.json.decode<Vec<str>>(equipe.resolve(d.library, role.model)) ?? []
+    if model.len() == 2 { more.push("--provider"); more.push(model[0].clone()); more.push("--model"); more.push(model[1].clone()) }
+    if role.effort != "" { more.push("--thinking"); more.push(role.effort.clone()) }
+    more.push("--append-system-prompt")
+    more.push("${role.brief(agent.GUIDE)}${acces.brief(d.chats[i].meta.access)}")
+    if used && file != "" { for a in agent.back_to(d.chats[i].path, file) { more.push(a.clone()) } }
+    d.chats[i].settings.clear()
+    d.chats[i].commands.clear()
+    d.chats[i].tokens = 0
+    d.chats[i].usage = acp.Usage {}
+    d.chats[i].link.close()
+    agent.join(mut d, i, more, if used { session } else { "" })
+}
+
+priv fn unpark(mut d: desk.Desk, i: u64, k: u64) needs { std.os.Libc, std.sys.ProcSys } {
+    let old = std.mem.take(mut d.chats[i].team.members[k].parked)
+    if move old is .Some(p) { p.link.close() }
+}
+
+priv fn switch_to(mut d: desk.Desk, i: u64, k: u64) needs { desk.World } {
+    if k == d.chats[i].team.active && d.chats[i].phase == .Ready { return }
+    // Les réglages en attente visaient l'agent qui s'en va.
+    if k != d.chats[i].team.active { d.chats[i].wishes.clear() }
+    park(mut d, i)
+    d.chats[i].team.active = k
+    let old = std.mem.take(mut d.chats[i].team.members[k].parked)
+    match move old {
+        .Some(p) => {
+            let q = move p
+            d.chats[i].link = std.mem.replace(mut q.link, pipe.Link.none())
+            d.chats[i].session = std.mem.replace(mut q.session, acp.Session.open("", ""))
+            d.chats[i].settings = std.mem.take(mut q.settings)
+            d.chats[i].commands = std.mem.take(mut q.commands)
+            d.chats[i].tokens = q.tokens
+            d.chats[i].window = q.window
+            d.chats[i].usage = q.usage
+            d.chats[i].phase = .Ready
+        }
+        .None => connect(mut d, i)
+    }
+}
+
+/// Fait d'un fil ordinaire un fil partagé, sans rien perdre.
+priv fn adopt(mut d: desk.Desk, i: u64) {
+    if d.chats[i].shared() { return }
+    let file = (d.chats[i].meta.file ?? "").clone()
+    d.chats[i].team.members.push(Member { role: equipe.plain(), session: d.chats[i].id.clone(), file: file.clone(), used: file != "", seen: d.chats[i].thread.entries.len() })
+    d.chats[i].team.active = 0
+}
+priv fn ensure(mut d: desk.Desk, i: u64, role: equipe.Role) -> u64 {
+    for k in 0..d.chats[i].team.members.len() { if d.chats[i].team.members[k].role.id == role.id { return k } }
+    d.chats[i].team.members.push(Member { role: role.clone() })
+    d.chats[i].team.members.len() - 1
+}
+
+/// Choisit qui répondra ensuite. Dans un fil vide, personne d'autre n'a besoin de rester.
+pub fn choose(mut d: desk.Desk, i: u64, role: equipe.Role) needs { desk.World } {
+    if d.chats[i].busy() || !(d.chats[i].phase == .Ready || d.chats[i].phase == .Lost) { return }
+    let now = speaker(d.chats[i])
+    if d.chats[i].is_empty() {
+        if now == role && d.chats[i].phase == .Ready { return }
+        close(mut d, i)
+        d.chats[i].link.close()
+        d.chats[i].team = Team {}
+        d.chats[i].id = ""
+        d.chats[i].meta.file = .None
+        if role.is_plain() { d.chats[i].meta.thread = ""; d.chats[i].settings.clear(); d.chats[i].commands.clear(); d.chats[i].phase = .Asleep; agent.wake(mut d, i) } else { let _ = ensure(mut d, i, role); connect(mut d, i) }
+        return
+    }
+    if !d.chats[i].shared() && role.is_plain() { return }
+    adopt(mut d, i)
+    let k = ensure(mut d, i, role)
+    switch_to(mut d, i, k)
+    record(mut d, i)
+}
+
+/// Les rôles modifiés rejoignent les fils ouverts, sans jamais couper un tour.
+pub fn edited(mut d: desk.Desk, roles: Vec<equipe.Role>) needs { desk.World } {
+    for i in 0..d.chats.len() {
+        let restart = false
+        for k in 0..d.chats[i].team.members.len() {
+            for r in roles { if r.id == d.chats[i].team.members[k].role.id && r != d.chats[i].team.members[k].role { d.chats[i].team.members[k].role = r.clone(); unpark(mut d, i, k); restart = restart || k == d.chats[i].team.active } }
+        }
+        if restart && d.chats[i].ready() { connect(mut d, i) }
+        if restart { record(mut d, i) }
+    }
+}
+
+/// Adresse un message : à ceux qu'il appelle, sinon à l'agent actif.
+pub fn direct(mut d: desk.Desk, i: u64, text: str, files: Vec<vault.File>) needs { desk.World } {
+    let roles = equipe.mentions(d.roles, text)
+    let prompt = match images.blocks(equipe.request(d.roles, text, roles.len()), files) { .Ok(p) => p.clone(), .Err(why) => { d.chats[i].error = why.clone(); return } }
+    if d.chats[i].is_empty() && !d.chats[i].shared() && roles.len() > 0 {
+        // On n'a jamais parlé à l'agent d'origine d'un fil neuf.
+        d.chats[i].link.close()
+        d.chats[i].phase = .Lost
+        d.chats[i].id = ""
+        d.chats[i].meta.file = .None
+        d.chats[i].team = Team {}
+    } else { adopt(mut d, i) }
+    let targets: Vec<u64> = []
+    for r in roles { targets.push(ensure(mut d, i, r)) }
+    if targets.len() == 0 { targets.push(d.chats[i].team.active) }
+    d.chats[i].peek = loupe.Peek {}
+    d.chats[i].error = ""
+    d.chats[i].meta.interrupted = false
+    d.chats[i].team.row = d.chats[i].thread.entries.len()
+    d.chats[i].team.prompt = prompt
+    d.chats[i].thread.post(text, files)
+    d.chats[i].meta.has_messages = true
+    if d.chats[i].meta.name == "" { d.chats[i].meta.preview = d.chats[i].thread.title() }
+    d.chats[i].team.relay = move targets
+    let _ = next_voice(mut d, i)
+}
+
+priv fn next_voice(mut d: desk.Desk, i: u64) -> bool needs { desk.World } {
+    if d.chats[i].team.relay.len() == 0 { return false }
+    let k = d.chats[i].team.relay.remove(0) ?? 0
+    d.chats[i].team.pending = true
+    switch_to(mut d, i, k)
+    if d.chats[i].phase == .Ready { speak(mut d, i) }
+    true
+}
+
+priv fn speak(mut d: desk.Desk, i: u64) needs { desk.World } {
+    d.chats[i].team.pending = false
+    let k = d.chats[i].team.active
+    let prompt = d.chats[i].team.prompt.clone()
+    let said = handover(d.chats[i].thread, d.chats[i].team.members[k].seen, d.chats[i].team.row)
+    if said != "" { prompt = "[{\"type\":\"text\",\"text\":${acp.quote(said)}},${prompt[1..]}" }
+    d.chats[i].team.members[k].used = true
+    if d.chats[i].team.members.len() > 1 { let name = d.chats[i].team.members[k].role.name.clone(); d.chats[i].thread.relay("$name$MARK${marques.key(d.chats[i].brand().icon)}$MARK${modeles.short(d.chats[i].chosen("model"))}") }
+    d.chats[i].thread.begin(d.now)
+    agent.send(mut d, i, prompt)
+    record(mut d, i)
+}
+
+/// L'agent a répondu : on garde sa session, puis on lui donne ce qui l'attendait.
+pub fn joined(mut d: desk.Desk, i: u64, id: str, file: str) needs { desk.World } {
+    let k = d.chats[i].team.active
+    d.chats[i].team.members[k].session = id.clone()
+    if file != "" { d.chats[i].team.members[k].file = file.clone() }
+    if d.chats[i].team.members[k].lost is .Some(_) { d.chats[i].team.members[k].lost = .None; let _ = d.chats[i].thread.take(.Note("Session précédente introuvable · la conversation est retransmise à l’agent"), d.now) }
+    if d.chats[i].team.pending { speak(mut d, i) } else { record(mut d, i) }
+}
+
+/// Une session peut disparaître : une neuve la remplace, et reçoit toute la conversation.
+pub fn restart_lost(mut d: desk.Desk, i: u64) -> bool needs { desk.World } {
+    let k = d.chats[i].team.active
+    if !d.chats[i].shared() || d.chats[i].phase != .Opening || k >= d.chats[i].team.members.len() { return false }
+    if d.chats[i].team.members[k].lost is .Some(old) {
+        let (session, file, seen) = old.clone()
+        // La neuve a échoué aussi : le problème est ailleurs, on garde l'ancienne.
+        d.chats[i].team.members[k].session = session
+        d.chats[i].team.members[k].file = file
+        d.chats[i].team.members[k].seen = seen
+        d.chats[i].team.members[k].used = true
+        d.chats[i].team.members[k].lost = .None
+        return false
+    }
+    if !d.chats[i].team.members[k].used { return false }
+    d.chats[i].team.members[k].lost = .Some((d.chats[i].team.members[k].session.clone(), d.chats[i].team.members[k].file.clone(), d.chats[i].team.members[k].seen))
+    d.chats[i].team.members[k].session = ""
+    d.chats[i].team.members[k].file = ""
+    d.chats[i].team.members[k].used = false
+    d.chats[i].team.members[k].seen = 0
+    connect(mut d, i)
+    true
+}
+
+/// L'agent est parti : personne ne prend la suite.
+pub fn dropped(mut d: desk.Desk, i: u64) needs { std.sys.Fs, std.sys.Clock } { d.chats[i].team.pending = false; d.chats[i].team.relay.clear(); record(mut d, i) }
+
+/// Un tour finit. Vrai quand un autre agent prend la suite de la même demande.
+pub fn handed_over(mut d: desk.Desk, i: u64, end: acp.End) -> bool needs { desk.World } {
+    if !d.chats[i].shared() { return false }
+    let k = d.chats[i].team.active
+    d.chats[i].team.members[k].seen = d.chats[i].thread.entries.len()
+    if end != .Success && d.chats[i].team.relay.len() > 0 { d.chats[i].team.relay.clear(); let _ = d.chats[i].thread.take(.Note("Relais interrompu · les agents suivants n’ont pas été sollicités"), d.now) }
+    record(mut d, i)
+    next_voice(mut d, i)
+}
+
+/// Un modèle choisi dans ce fil vaut aussi pour le prochain départ du même agent.
+pub fn remember(mut d: desk.Desk, i: u64) {
+    let k = d.chats[i].team.active
+    if k >= d.chats[i].team.members.len() || d.chats[i].settings.len() == 0 { return }
+    d.chats[i].team.members[k].role.model = d.chats[i].value("model")
+    d.chats[i].team.members[k].role.effort = d.chats[i].value("thought_level")
+}
+
+pub fn waiting(c: chat.Chat) -> Vec<str> { let out: Vec<str> = []; for k in c.team.relay { if k < c.team.members.len() { out.push(c.team.members[k].role.name.clone()) } }; out }
+
+pub fn close(mut d: desk.Desk, i: u64) needs { std.os.Libc, std.sys.ProcSys } { for k in 0..d.chats[i].team.members.len() { unpark(mut d, i, k) } }
+
+/// Toutes les sessions du CLI derrière ce fil.
+pub fn sessions(c: chat.Chat) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.id != "" { out.push(c.id.clone()) }
+    for m in c.team.members { if m.session != "" && !out.contains(m.session) { out.push(m.session.clone()) } }
+    out
+}
+
+// ------------------------------------------------------------------------------------- Le journal
+
+priv fn file_of(dir: str, id: str) -> str {
+    if id == "" { return "" }
+    for k in 0..id.len() { let b = id.byte(k); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return "" } }
+    "$dir/threads/$id.json"
+}
+
+priv fn word(r: fil.Role) -> str { match r { .You => "Vous", .Agent => "Unharnessed", .Thought => "Réflexion", .Cell => "Cellule", .Note => "Activité", .Error => "Erreur", .Relay => "Relais", .Pull => "Dépôt" } }
+
+/// La conversation et ses agents, dans le format de la version Rust.
+pub fn page(c: chat.Chat) -> str {
+    let log: Vec<str> = []
+    let cells: Vec<str> = []
+    let files: Vec<str> = []
+    for k in 0..c.thread.entries.len() {
+        let e: view fil.Entry = c.thread.entries[k]
+        if e.role == .Pull { continue }
+        let text = if e.role == .Cell { "$k:${e.id}" } else { e.text.clone() }
+        log.push("[${acp.quote(word(e.role))},${acp.quote(text)}]")
+        let clip = 49152u64
+        if e.role == .Cell { cells.push("${acp.quote(text)}:{\"title\":${acp.quote(e.text)},\"code\":${acp.quote(e.code[..e.code.floor_char_boundary(std.num.min<u64>(e.code.len(), clip))])},\"output\":${acp.quote(e.output[..e.output.floor_char_boundary(std.num.min<u64>(e.output.len(), clip))])},\"status\":${acp.quote(e.status)},\"ms\":${if e.spent_ns > 0 { "${e.spent_ns / 1_000_000}" } else { "null" }}}") }
+        if e.files.len() > 0 { files.push("\"${log.len() - 1}\":${std.json.encode(e.files)}") }
+    }
+    let members: Vec<str> = []
+    for m in c.team.members { members.push("{\"role\":${std.json.encode(m.role)},\"session\":${acp.quote(m.session)},\"file\":${if m.file == "" { "null" } else { acp.quote(m.file) }},\"used\":${m.used},\"seen\":${m.seen}}") }
+    "{\"version\":1,\"active\":${c.team.active},\"log\":[${std.text.join(log, ",")}],\"cells\":{${std.text.join(cells, ",")}},\"files\":{${std.text.join(files, ",")}},\"members\":[${std.text.join(members, ",")}]}"
+}
+
+pub fn record(mut d: desk.Desk, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if !d.chats[i].shared() { return }
+    if d.chats[i].meta.thread == "" { d.chats[i].meta.thread = hex(std.sys.Clock.wall().ns.to_u64()) }
+    let path = file_of(d.dir, d.chats[i].meta.thread)
+    let _ = try { std.sys.Fs.make_dir_all("${d.dir}/threads")?; std.sys.Fs.write_atomic(path, page(d.chats[i]))? }
+}
+priv fn hex(n: u64) -> str { let digits = "0123456789abcdef"; let out = ""; let v = n; while v > 0 { let k = v % 16; out = "${digits[k..k + 1]}$out"; v /= 16 }; if out == "" { "0" } else { out } }
+
+/// Efface le journal d'un fil supprimé.
+pub fn forget(dir: str, id: str) needs { std.sys.Fs } { let path = file_of(dir, id); if path != "" { let _ = try std.sys.Fs.remove(path) } }
+
+/// Relit la conversation. Celle d'un fil importé est encore dans le dossier de la version Rust.
+pub fn recall(mut d: desk.Desk, i: u64) -> bool needs { std.sys.Fs } {
+    let id = d.chats[i].meta.thread.clone()
+    for dir in [d.dir.clone(), "${d.home}/Library/Application Support/Unharnessed Perso"] {
+        let path = file_of(dir, id)
+        if path == "" { return false }
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 67_108_864)
+        if raw is .Some(b) && reopen(mut d.chats[i], b.to_str() ?? "") { return true }
+    }
+    false
+}
+
+pub fn reopen(mut c: chat.Chat, raw: str) -> bool {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    let .Some(members) = v.get_view("members") else { return false }
+    if acp.number_at(v, ["version"]) != .Some(1) || members.len() == 0 { return false }
+    let t = fil.Thread.new(false)
+    if v.get_view("log") is .Some(log) {
+        for k in 0..log.len() {
+            let .Some(row) = log.at_view(k) else { continue }
+            let (who, text) = (if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }, if row.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" })
+            let e = fil.Entry { role: match who { "Vous" => .You, "Unharnessed" => .Agent, "Réflexion" => .Thought, "Cellule" => .Cell, "Activité" => .Note, "Erreur" => .Error, "Relais" => .Relay, _ => continue }, text: text.clone() }
+            if e.role == .Cell && acp.dig(v, ["cells", text.clone()]) is .Some(x) {
+                e.id = text.clone()
+                e.text = acp.text_at(x, ["title"])
+                e.code = acp.text_at(x, ["code"])
+                e.output = acp.text_at(x, ["output"])
+                e.status = acp.text_at(x, ["status"])
+                e.spent_ns = (acp.number_at(x, ["ms"]) ?? 0) * 1_000_000
+            }
+            if acp.dig(v, ["files", "$k"]) is .Some(f) { for n in 0..f.len() { if f.at_view(n) is .Some(one) { e.files.push(vault.File { path: acp.text_at(one, ["path"]) }) } } }
+            t.add(move e)
+        }
+    }
+    t.settle(0)
+    c.thread = move t
+    c.team = Team { active: std.num.min<u64>(acp.number_at(v, ["active"]) ?? 0, members.len() - 1) }
+    for k in 0..members.len() {
+        let .Some(m) = members.at_view(k) else { continue }
+        let role = if m.get_view("role") is .Some(r) { std.json.decode<equipe.Role>(r.encode()) ?? equipe.plain() } else { equipe.plain() }
+        c.team.members.push(Member { role, session: acp.text_at(m, ["session"]), file: acp.text_at(m, ["file"]), used: acp.true_at(m, ["used"]), seen: acp.number_at(m, ["seen"]) ?? 0 })
+    }
+    true
+}
+
+test "le journal d'un fil partagé se relit, et chacun reçoit ce qu'il n'a pas vu" {
+    let c = chat.open(vault.Entry { path: "/p" })
+    c.thread.post("Bonjour", [])
+    c.thread.relay("Architecte${MARK}claude${MARK}Opus 5.6")
+    let _ = c.thread.take(.Text { id: "m", text: "Voici le plan." }, 1)
+    c.thread.post("Vas-y", [])
+    c.team.members.push(Member { role: equipe.defaults()[0].clone(), session: "s", file: "/f", used: true, seen: 3 })
+    c.team.members.push(Member { role: equipe.defaults()[1].clone() })
+    let said = handover(c.thread, 0, 3)
+    assert said.contains("[Utilisateur]\nBonjour") && said.contains("[Architecte · Opus 5.6]\nVoici le plan.") && !said.contains("Vas-y")
+    assert handover(c.thread, 3, 3) == ""
+    let other = chat.open(vault.Entry { path: "/p" })
+    assert reopen(mut other, page(c)) && other.thread.entries.len() == 4 && other.team.members.len() == 2 && other.team.members[0].seen == 3 && other.thread.entries[1].role == .Relay
+    assert voice(other.thread.entries[1].text).2 == "Opus 5.6"
+}

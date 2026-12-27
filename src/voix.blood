@@ -1,0 +1,93 @@
+/// Parler au lieu d'écrire. Les mots arrivent dans le brouillon pendant que l'on parle ; rien ne part
+/// tout seul.
+namespace voix
+
+const BARS: u64 = 34
+
+pub struct Session {
+    pub chat: u64
+    /// Ce qui était déjà écrit avant de parler.
+    pub before: str
+    pub heard: str = ""
+    pub finishing: bool = false
+    pub levels: Vec<f32>
+}
+
+priv fn joined(before: str, heard: str) -> str {
+    let b = before.clone()
+    while b.ends_with(" ") || b.ends_with("\n") { b = b[..b.len() - 1].clone() }
+    if b == "" { heard.clone() } else if heard == "" { b } else { "$b $heard" }
+}
+
+/// Les deux derniers mots peuvent encore changer : ils sont écrits, mais en plus pâle.
+priv fn settled(text: str, heard: str) -> u64 {
+    let words = heard.trim().split(" ")
+    let loose: u64 = 0
+    let n = words.len()
+    let seen: u64 = 0
+    while n > 0 && seen < 2 { n -= 1; if words[n] != "" { loose += words[n].len() + 1; seen += 1 } }
+    let at = text.len().saturating_sub(loose.saturating_sub(1))
+    while at > 0 && at < text.len() && !ui.utf8_is_lead(text.byte(at)) { at -= 1 }
+    at
+}
+
+pub fn toggle(mut d: desk.Desk) needs { natif.Mac } {
+    if d.voice is .Some(v) {
+        if !v.finishing { d.voice = .Some(Session { finishing: true, ..v.clone() }); natif.Mac.voice_finish() }
+        return
+    }
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].asleep() || d.chats[i].browsing { return }
+    if natif.Mac.voice_ready() == 0 { d.chats[i].error = "La dictée fonctionne dans l’app installée, pas dans la version de dev."; return }
+    d.chats[i].error = ""
+    d.focus = .Draft
+    d.voice = .Some(Session { chat: i, before: d.chats[i].draft.text.clone(), levels: Vec.filled(BARS, 0.0f32) })
+    natif.Mac.voice_start()
+}
+
+/// Garde ce qui a été entendu et s'arrête tout de suite, avant un envoi.
+pub fn end(mut d: desk.Desk) needs { natif.Mac } {
+    if d.voice is .Some(v) { let i = v.chat; d.voice = .None; if i < d.chats.len() { d.chats[i].draft.tentative = .None }; natif.Mac.voice_cancel() }
+}
+
+pub fn poll(mut d: desk.Desk) needs { natif.Mac } {
+    let .Some(old) = d.voice else { return }
+    let v = old.clone()
+    let (state, heard, volume) = natif.heard()
+    let i = v.chat
+    if i >= d.chats.len() { end(mut d); return }
+    if state == 5 { d.chats[i].error = heard; end(mut d); return }
+    let _ = try v.levels.remove(0)
+    // La parole se tient surtout entre 0,005 et 0,2 : on la montre sur une échelle logarithmique.
+    v.levels.push(std.num.clamp<f32>((std.f32.log10(std.num.max<f32>(volume, 0.0001)) + 2.6) * 0.5, 0.0, 1.0))
+    if heard != v.heard {
+        v.heard = heard.clone()
+        let all = joined(v.before, heard)
+        let from = settled(all, heard)
+        d.chats[i].draft.dictate(all)
+        d.chats[i].draft.tentative = .Some(from)
+    }
+    let over = state == 4 || (state == 0 && v.finishing) || d.index != i
+    d.voice = .Some(move v)
+    if over { end(mut d) }
+}
+
+/// Le volume des dernières secondes, le plus récent à droite.
+pub fn meter(v: Session, mut t: toile.Tree) {
+    t.row(toile.Box { w: 118.0, h: 18.0 }) { mut t =>
+        let step = 118.0 / BARS.to_f32()
+        for k in 0..v.levels.len() {
+            let level = v.levels[k]
+            let edge = std.f32.sin(k.to_f32() / BARS.to_f32() * 3.1415927)
+            let h = 2.0 + 15.0 * level * (0.35 + 0.65 * edge)
+            t.rect(toile.Box { abs: true, left: k.to_f32() * step + step * 0.5 - 0.75, top: 9.0 - h * 0.5, w: 1.5, h, radius: 0.75, bg: 0xffffff00 | (102.0 + 136.0 * level).to_u32() })
+        }
+    }
+}
+
+test "les mots entendus suivent ce qui était écrit, et les deux derniers restent incertains" {
+    assert joined("Corrige ", "le tri") == "Corrige le tri" && joined("", "bonjour") == "bonjour" && joined("Fini\n", "") == "Fini"
+    let all = joined("Corrige", "le tri été")
+    assert all[settled(all, "le tri été")..] == "tri été"
+    assert settled("été", "été") == 0 && settled("", "") == 0
+}

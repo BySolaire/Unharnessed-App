@@ -1,0 +1,188 @@
+/// Un processus relié par deux tubes, sans jamais bloquer l'interface : la fenêtre surveille
+/// `read`, puis `pump` lit tout ce qui est arrivé et `each` donne les lignes complètes.
+namespace pipe
+
+pub struct Link {
+    pub pid: i32 = 0
+    /// Sortie du processus, à surveiller. -1 une fois fermée.
+    pub read: i32 = -1
+    priv write: i32 = -1
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    priv left: u64 = 0
+    /// Fermer l'entrée dès que tout est parti.
+    priv last: bool = false
+}
+
+/// Au plus par réveil, pour qu'une longue reprise laisse passer le clavier et le dessin.
+const GULP: u64 = 1_048_576
+const CHUNK: u64 = 65_536
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT` : l'enfant n'hérite que des trois flux nommés ici.
+const ONLY_NAMED: i16 = 0x4000
+
+pub fn Link.none() -> Link {
+    Link { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+}
+
+/// Un pseudo-terminal : la même prise pour lire et pour écrire.
+pub fn Link.both(pid: i32, fd: i32) -> Link needs { std.os.Libc } {
+    let twin = std.os.Libc.fcntl(fd, DUP_FROM, 40) catch { std.os.Errno { .. } => -1 }
+    if twin >= 0 { let _ = try private(twin) }
+    Link { pid, read: fd, write: twin, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+}
+
+pub fn Link.is_open(l: Link) -> bool { l.read >= 0 }
+/// Des octets attendent encore de partir.
+pub fn Link.behind(l: Link) -> bool { l.write >= 0 && l.outbox.len() > l.left }
+
+priv fn shut(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 { std.os.close_quiet(std.os.from_raw(raw)) }
+}
+
+priv fn private(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    std.os.fcntl_nonblocking(raw, true)?
+}
+
+priv fn need(code: i32) fails { std.os.Errno } {
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// `F_DUPFD` : le plus petit numéro libre à partir de celui demandé.
+const DUP_FROM: i32 = 0
+
+/// Lance `program` dans `cwd`. Son erreur standard est ignorée, comme dans la version Rust.
+/// `floor` est le plus petit numéro que peut prendre `read` : la fenêtre reconnaît un tube à son
+/// numéro, il ne faut donc pas redonner aussitôt celui d'un agent qui vient de s'arrêter.
+pub fn Link.open(program: str, args: Vec<str>, cwd: str, env: Vec<str>, floor: i32 = 0) -> Link
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let input = std.sys.PipePair { read: -1, write: -1 }
+    let output = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut input)?
+    errdefer shut(input.read)
+    errdefer shut(input.write)
+    let _ = std.sys.ProcSys.pipe(mut output)?
+    errdefer shut(output.read)
+    errdefer shut(output.write)
+    if floor > 0 {
+        let high = std.os.Libc.fcntl(output.read, DUP_FROM, floor)?
+        shut(output.read)
+        output.read = high
+    }
+    private(input.write)?
+    private(output.read)?
+
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    need(std.sys.ProcSys.actions_init(mut actions))?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    need(std.sys.ProcSys.attrs_init(mut attrs))?
+    let quiet = std.sys.SigSet { words: [0; 16] }
+    quiet.words[0] = 1u64 << (std.sys.SIGPIPE - 1).to_u64()
+    let pid = std.sys.SpawnPid { value: 0 }
+    let argv: Vec<str> = [program.clone()]
+    for a in args { argv.push(a.clone()) }
+    let code = try {
+        need(std.sys.ProcSys.actions_dup(mut actions, input.read, 0))?
+        need(std.sys.ProcSys.actions_dup(mut actions, output.write, 1))?
+        need(std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0))?
+        let _ = std.sys.ProcSys.actions_dir(mut actions, cwd)?
+        need(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETPGROUP | ONLY_NAMED))?
+        need(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+        need(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut quiet))?
+        std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, env)?
+    } catch { std.os.Errno { code } => code }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    need(code)?
+    shut(input.read)
+    shut(output.write)
+    Link {
+        pid: pid.value, read: output.read, write: input.write
+        inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new()
+    }
+}
+
+/// Lit ce qui est arrivé. Faux quand le processus a fermé sa sortie.
+pub fn Link.pump(mut l: Link) -> bool needs { std.os.FdAtSys } {
+    if l.read < 0 { return false }
+    let got: u64 = 0
+    while got < GULP {
+        let from = l.inbox.len()
+        l.inbox.resize(from + CHUNK, 0)
+        let n: i64 = try {
+            std.os.FdAtSys.read(l.read, mut l.inbox.slice_mut(from, from + CHUNK))?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+        }
+        l.inbox.truncate(from + (if n > 0 { n.to_u64() } else { 0 }))
+        if n == 0 { return false }
+        if n < 0 { return true }
+        got += n.to_u64()
+    }
+    true
+}
+
+/// Donne chaque ligne complète, sans sa fin de ligne, puis oublie ce qui a été lu.
+pub fn Link.each(mut l: Link, visit: [u8] -> ()) {
+    let n = l.inbox.len()
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(l.inbox.view_of(), from, n, '\n')
+        if at >= n { break }
+        if at > from { visit(l.inbox.view_range(from, at)) }
+        from = at + 1
+    }
+    l.inbox.consume(from)
+}
+
+/// Ferme un lien dont le processus a fini : tout ce qu'il a écrit, et son code de sortie.
+pub fn Link.finish(mut l: Link) -> (Vec<u8>, i32) needs { std.os.Libc, std.sys.ProcSys } {
+    let out = l.inbox.view_of().to_vec()
+    shut(l.write)
+    shut(l.read)
+    let status = std.sys.SpawnStatus { value: 0 }
+    if l.pid > 0 { let _ = try std.sys.ProcSys.wait(l.pid, mut status, 0) }
+    l = Link.none()
+    (move out, if (status.value & 127) == 0 { (status.value >> 8) & 255 } else { 128 + (status.value & 127) })
+}
+
+/// Prend tout ce qui a été lu.
+pub fn Link.take(mut l: Link) -> Vec<u8> { let out = l.inbox.view_of().to_vec(); l.inbox.clear(); out }
+
+/// Tout ce qui a été lu et pas encore donné.
+pub fn Link.rest(l: Link) -> str { std.text.from_utf8_lossy(l.inbox.view_of()) }
+
+/// Ajoute `bytes` à ce qui doit partir, puis écrit ce que le tube accepte.
+pub fn Link.send(mut l: Link, bytes: [u8]) needs { std.os.FdAtSys, std.os.Libc } {
+    if l.write < 0 { return }
+    l.outbox.push_bytes(bytes)
+    l.flush()
+}
+
+pub fn Link.flush(mut l: Link) needs { std.os.FdAtSys, std.os.Libc } {
+    while l.behind() {
+        let n: i64 = try {
+            std.os.FdAtSys.write(l.write, l.outbox.view_range(l.left, l.outbox.len()))?
+        } catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 } }
+        if n < 0 { return }
+        l.left += n.to_u64()
+    }
+    l.outbox.clear()
+    l.left = 0
+    if l.last { shut(l.write); l.write = -1; l.last = false }
+}
+
+/// Ferme l'entrée du processus une fois tout écrit : il sait que rien d'autre ne viendra.
+pub fn Link.end(mut l: Link) needs { std.os.Libc } { if l.behind() { l.last = true } else { shut(l.write); l.write = -1 } }
+
+/// Arrête le processus et ferme les tubes. Sans effet sur un lien déjà fermé.
+pub fn Link.close(mut l: Link) needs { std.os.Libc, std.sys.ProcSys } {
+    shut(l.write)
+    shut(l.read)
+    if l.pid > 0 {
+        let _ = std.sys.ProcSys.kill(l.pid, std.sys.SIGKILL)
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(l.pid, mut status, 0)
+    }
+    l = Link.none()
+}

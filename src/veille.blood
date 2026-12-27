@@ -1,0 +1,74 @@
+/// Ce que la fenêtre surveille entre deux messages : les processus, les minuteries, la fermeture. La liste
+/// est refaite après chaque message, aussi pendant les essais sans fenêtre.
+namespace veille
+
+pub fn watch(d: desk.Desk, mut sh: ui.app.Shell<u64, desk.Post>) {
+    for f in d.frames() {
+        let size = if f.solo { ui.app.Size { w: 900.0, h: 760.0 } } else { ui.app.Size { w: 1200.0, h: 790.0 } }
+        let least = if f.solo { ui.app.Size { w: 620.0, h: 480.0 } } else { ui.app.Size { w: 860.0, h: 590.0 } }
+        // `tabbed` : ⌘W ferme un onglet, pas la fenêtre.
+        sh.window_with(f.win, f.title, ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(least), toolbar: .Unified {}, tabbed: true }, capacity: 2048 })
+        let win = f.win
+        sh.on_change { info => desk.Post { win, m: .Resized(info) } }
+        // Une fenêtre détachée rend ses fils ; la principale demande avant de tout arrêter.
+        sh.on_close(desk.Post { win, m: if f.solo { .Shut(win) } else { .Quit } })
+    }
+    sh.on_quit(desk.Post { m: .Quit })
+    if d.script.len() > 0 { sh.every("essai", std.time.millis(600), desk.Post { m: .Rehearse }) }
+    let pace = d.stirring()
+    if pace > 0 { sh.every("image", std.time.millis(pace.to_i64()), desk.Post { m: .Frame }) }
+    let behind = false
+    let busy = false
+    let due: Option<u64> = .None
+    for i in 0..d.chats.len() {
+        let c: view chat.Chat = d.chats[i]
+        if c.link.is_open() { sh.fd(c.link.read, desk.Post { m: .Arrived(i) }) }
+        let work: view pipe.Link = c.thread.pull.link
+        if work.is_open() { sh.fd(work.read, desk.Post { m: .PullNews(i) }); if work.behind() { sh.every("demande", std.time.millis(4), desk.Post { m: .PullNews(i) }) } }
+        behind = behind || c.link.behind()
+        busy = busy || c.busy() || (c.thread.copied is .Some(_))
+        if c.panel.shell is .Some(s) && s.link.is_open() { sh.fd(s.link.read, desk.Post { m: .Console(i) }); if s.link.behind() { sh.every("saisie", std.time.millis(4), desk.Post { m: .Console(i) }) } }
+        if c.queue.next is .Some(at) { due = .Some(std.num.min<u64>(due ?? at, at)) }
+    }
+    if behind { sh.every("ecriture", std.time.millis(4), desk.Post { m: .Flush }) }
+    if busy { sh.every("seconde", std.time.seconds(1), desk.Post { m: .Tick }) } else { sh.every("minute", std.time.seconds(30), desk.Post { m: .Tick }) }
+    if demande.due(d) is .Some(at) { sh.at("pr", at + 1_000_000, desk.Post { m: .Frame }) }
+    if suite.due(d) is .Some(at) { sh.at("suite", at + 1_000_000, desk.Post { m: .Frame }) }
+    if due is .Some(at) { sh.at("file", at + 1_000_000, desk.Post { m: .Frame }) }
+    for j in d.jobs {
+        sh.fd(j.link.read, desk.Post { m: .Work(j.id) })
+        if j.link.behind() { sh.every("travail", std.time.millis(4), desk.Post { m: .Work(j.id) }) }
+    }
+    for e in d.errands { sh.fd(e.client.link.read, desk.Post { m: .Errands(e.id) }) }
+    if d.jobs.len() + d.errands.len() > 0 { sh.every("menage", std.time.millis(250), desk.Post { m: .Sweep }) }
+    let soon: Option<u64> = .None
+    for s in d.servers {
+        if s.shell.link.is_open() { sh.fd(s.shell.link.read, desk.Post { m: .Served(s.id) }) }
+        if s.due(d.now) is .Some(at) { soon = .Some(std.num.min<u64>(soon ?? at, at)) }
+    }
+    if soon is .Some(at) { sh.at("serveur", at + 1_000_000, desk.Post { m: .Frame }) }
+    if d.prefs is .Some(p) {
+        if p.client.is_open() { sh.fd(p.client.link.read, desk.Post { m: .PrefsHeard }); if p.client.link.behind() { sh.every("reglages", std.time.millis(4), desk.Post { m: .PrefsHeard }) } }
+        if p.asked != "" { sh.every("delai", std.time.seconds(1), desk.Post { m: .Frame }) }
+    }
+    if d.voice is .Some(_) { sh.every("voix", std.time.millis(50), desk.Post { m: .Listen }) }
+    if d.board.due > 0 { sh.at("quota", d.board.due + 1_000_000, desk.Post { m: .Frame }) }
+    if d.menu is .Some(_) { sh.every("menu", std.time.millis(32), desk.Post { m: .MenuTick }) }
+    if d.over is .Some(o) && (o.busy || o.job.busy) { sh.every("cherche", std.time.millis(12), desk.Post { m: .Frame }) }
+    if d.tip is .Some(p) { if !p.shown && !p.muted { sh.at("bulle", p.at + 1_000_000, desk.Post { m: .Frame }) } }
+    if d.shell.is_open() {
+        sh.fd(d.shell.read, desk.Post { m: .Shell })
+        sh.at("terminal", d.started + 4_000_000_000, desk.Post { m: .ShellLate })
+    }
+    if d.dirty is .Some(t) { sh.at("espace", t + 700_000_000, desk.Post { m: .Save }) }
+}
+
+test "un bouton maintenu sur une bulle d'aide n'arrête pas l'application" {
+    let d = desk.Desk.new()
+    for t in [desk.Tip { id: 1, at: 5 }, desk.Tip { id: 1, at: 5, muted: true }, desk.Tip { id: 1, at: 5, shown: true }] {
+        d.tip = .Some(t.clone())
+        let sh = ui.app.Shell.new<u64, desk.Post>()
+        watch(d, mut sh)
+        assert sh.len() == 1
+    }
+}

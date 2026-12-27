@@ -1,0 +1,283 @@
+/// Un fil : sa conversation, son brouillon, sa file d'attente et l'état de son agent.
+namespace chat
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Aucun agent : le fil se retrouve, et rien ne part sans l'utilisateur.
+    Asleep
+    /// Attend le PATH du terminal avant de lancer l'agent.
+    Waiting
+    Opening
+    Ready
+    Lost
+}
+
+pub struct Gate { pub token: u64, pub title: str, pub details: str, pub offer: Option<acp.Offer> = .None }
+
+/// Un message en attente. Il garde ses pièces jointes.
+pub struct Item { pub id: u64, pub text: str, pub files: Vec<vault.File> = [] }
+
+/// La file d'un fil : seul un tour réussi peut la faire avancer.
+pub struct Queue {
+    pub items: Vec<Item> = []
+    pub paused: bool = false
+    /// Place d'où un message a été retiré pour être modifié.
+    pub edit: Option<u64> = .None
+    /// Moment du prochain envoi.
+    pub next: Option<u64> = .None
+    seq: u64 = 0
+}
+pub const MOST: u64 = 12
+
+pub fn Queue.waiting(q: Queue) -> bool { q.items.len() > 0 }
+pub fn Queue.idle(q: Queue) -> bool { q.items.len() == 0 && !q.paused && q.edit is .None }
+
+pub fn Queue.push(mut q: Queue, text: str, files: Vec<vault.File>) -> bool {
+    if q.items.len() >= MOST { return false }
+    q.seq += 1
+    let one = Item { id: q.seq, text: text.clone(), files: files.clone() }
+    if q.edit is .Some(k) {
+        q.edit = .None
+        q.items.insert(std.num.min<u64>(k, q.items.len()), move one) ?? ()
+        q.pause()
+    } else { q.items.push(move one) }
+    true
+}
+/// Un message à envoyer avant les autres.
+pub fn Queue.first(mut q: Queue, text: str, files: Vec<vault.File>) {
+    q.seq += 1
+    q.items.insert(0, Item { id: q.seq, text: text.clone(), files: files.clone() }) ?? ()
+}
+pub fn Queue.pause(mut q: Queue) { q.paused = q.waiting(); q.next = .None }
+pub fn Queue.take(mut q: Queue, id: u64) -> Option<Item> {
+    for k in 0..q.items.len() {
+        if q.items[k].id != id { continue }
+        let one = (try q.items.remove(k)).ok()
+        if q.items.len() == 0 { q.paused = false; q.next = .None }
+        return move one
+    }
+    .None
+}
+
+/// Un message donné au tour en cours, tant que le modèle ne l'a pas lu.
+pub struct Steer { pub token: u64, pub accepted: bool = false, pub text: str, pub files: Vec<vault.File> = [] }
+
+/// Une limite d'usage du fournisseur, et l'heure de son retour quand il l'a donnée.
+@derive(Copy) pub struct Limit { pub resets: Option<u64> = .None, pub resume: bool = false }
+
+pub struct Chat {
+    pub path: str
+    /// Session à reprendre chez le CLI.
+    pub id: str = ""
+    pub meta: vault.Meta = vault.Meta {}
+    pub draft: draft.Draft
+    pub files: Vec<vault.File> = []
+    pub error: str = ""
+    pub thread: fil.Thread = fil.Thread {}
+    pub phase: Phase = .Asleep
+    pub stopping: bool = false
+    /// Pourquoi le fil ne peut pas reprendre.
+    pub trouble: str = ""
+    pub gate: Option<Gate> = .None
+    pub queue: Queue = Queue {}
+    pub steering: Vec<Steer> = []
+    pub limit: Option<Limit> = .None
+    /// La pastille dont l'utilisateur a changé la forme, et la question déjà réglée.
+    pub turned: Option<pastille.Kind> = .None
+    pub answered: Option<u64> = .None
+    pub quiet: str = ""
+    pub settings: Vec<acp.Setting> = []
+    pub commands: Vec<(str, str)> = []
+    pub wishes: Vec<(str, str)> = []
+    pub setting: bool = false
+    pub tokens: u64 = 0
+    pub window: u64 = 0
+    pub usage: acp.Usage = acp.Usage {}
+    pub next: suite.Next = suite.Next {}
+    pub unread: bool = false
+    /// Marqué comme non lu à la main : l'afficher ne suffit pas à le changer.
+    pub held: bool = false
+    pub browsing: bool = false
+    pub history: Option<Result<Vec<acp.Past>, str>> = .None
+    pub dock: bool = false
+    pub panel: volet.Panel = volet.Panel {}
+    pub review: revue.State = revue.State {}
+    pub team: relais.Team = relais.Team {}
+    /// Rôle choisi dans le menu : il répondra dès que l'agent sera libre.
+    pub heir: Option<equipe.Role> = .None
+    pub peek: loupe.Peek = loupe.Peek {}
+    /// Le projet avant le tour en cours, et l'envoi qui attend cette capture.
+    pub before: Option<tour.Shot> = .None
+    pub pending: str = ""
+    /// Extrait trouvé par la recherche, à montrer dès que la conversation est relue.
+    pub found: Option<cherche.Passage> = .None
+    pub facts: git.Facts = git.Facts {}
+    /// Suggestions du brouillon : écartées pour ce mot, et choix en cours.
+    pub dismissed: str = ""
+    pub choice: u64 = 0
+    pub paths: Vec<str> = []
+    pub link: pipe.Link
+    pub session: acp.Session
+    pub saved: vault.Entry
+    /// Place du fil disparu, pour l'animation du fond.
+    pub access_due: bool = false
+    /// Un compte a changé : l'agent doit relire ses accès.
+    pub reload_auth: bool = false
+}
+
+pub fn open(e: vault.Entry) -> Chat {
+    let c = Chat {
+        path: e.path.clone(), id: e.id.clone(), meta: e.meta.clone(), draft: draft.Draft.linked(e.draft), unread: e.meta.unread, dock: e.dock, saved: e.clone()
+        link: pipe.Link.none(), session: acp.Session.open("", "")
+    }
+    for k in 0..e.queue.len() { if e.queue[k].trim() != "" { let _ = c.queue.push(e.queue[k], e.queue_files.get_cloned(k) ?? []) } }
+    c.queue.pause()
+    c
+}
+
+pub fn Chat.title(c: Chat) -> str {
+    if c.meta.name != "" { return c.meta.name.clone() }
+    let said = c.thread.title()
+    if said != "" { return said }
+    if c.meta.preview != "" { return c.meta.preview.clone() }
+    "Nouveau fil"
+}
+
+/// Qui a dit quoi, d'après ce qui est à l'écran.
+pub fn Chat.talk(c: Chat) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for e in c.thread.entries { if (e.role == .You || e.role == .Agent) && e.text.trim() != "" { out.push((e.role == .You, e.text.clone())) } }
+    out
+}
+
+/// Plusieurs agents partagent-ils ce fil ?
+pub fn Chat.shared(c: Chat) -> bool { c.team.members.len() > 0 }
+
+pub fn Chat.asleep(c: Chat) -> bool { c.phase == .Asleep }
+pub fn Chat.busy(c: Chat) -> bool { c.thread.run is .Some(_) }
+pub fn Chat.ready(c: Chat) -> bool { c.phase == .Ready && !c.busy() }
+pub fn Chat.is_empty(c: Chat) -> bool { c.thread.entries.len() == 0 }
+pub fn Chat.inspecting(c: Chat) -> bool { c.peek.open && !c.asleep() && !c.browsing }
+pub fn Chat.inspectable(c: Chat) -> bool { loupe.source(c) is .Some(_) }
+
+/// La question ouverte du dernier message.
+pub fn Chat.asks(c: Chat) -> Option<(str, Vec<str>)> {
+    if !c.ready() || c.answered == .Some(c.thread.entries.len()) { return .None }
+    c.thread.question()
+}
+pub fn Chat.question(c: Chat) -> Option<str> { if c.asks() is .Some(q) { .Some(q.0) } else { .None } }
+pub fn Chat.last_error(c: Chat) -> Option<str> {
+    let n = c.thread.entries.len()
+    if n > 0 && c.thread.entries[n - 1].role == .Error { .Some(c.thread.entries[n - 1].text.clone()) } else { .None }
+}
+pub fn Chat.lasted(c: Chat, now: u64) -> u64 { if c.thread.run is .Some(r) { now.saturating_sub(r.from_ns) } else { 0 } }
+
+/// La forme de l'orbe et la phrase de l'étape en cours.
+pub fn Chat.live(c: Chat) -> (orbe.Orb, str) {
+    if c.gate is .Some(_) { return (.Hold, "En attente de ton accord") }
+    if c.stopping { return (.Fold, "Arrêt en cours") }
+    c.thread.phase()
+}
+pub fn Chat.shape(c: Chat) -> orbe.Orb { c.live().0 }
+
+pub fn Chat.setting_of(c: Chat, id: str) -> Option<view acp.Setting> {
+    for i in 0..c.settings.len() { if c.settings[i].id == id { return c.settings.get_view(i) } }
+    .None
+}
+/// La valeur active d'un réglage.
+pub fn Chat.value(c: Chat, id: str) -> str { if c.setting_of(id) is .Some(s) { s.now.clone() } else { "" } }
+/// Le nom de cette valeur.
+pub fn Chat.chosen(c: Chat, id: str) -> str {
+    let .Some(s) = c.setting_of(id) else { return "" }
+    for o in s.choices { if o.value == s.now { return o.name.clone() } }
+    s.now.clone()
+}
+/// Le logo du modèle actif.
+pub fn Chat.brand(c: Chat) -> marques.Mark { marques.model(c.chosen("model"), c.value("model")) }
+pub fn Chat.tint(c: Chat) -> u32 { if c.settings.len() > 0 { marques.tint(c.brand().icon) } else { let m = c.marks(); marques.tint(m[m.len() - 1].icon) } }
+
+/// Les deux dernières familles qui ont travaillé ici, l'actuelle à la fin.
+pub fn Chat.marks(c: Chat) -> Vec<marques.Mark> {
+    let n = c.meta.brands.len()
+    if n == 0 {
+        let k = if c.settings.len() > 0 { marques.key(c.brand().icon) } else { "" }
+        return [if k != "" { marques.known(k) } else { marques.Mark { icon: icones.THREAD, ink: look.DIM } }]
+    }
+    let out: Vec<marques.Mark> = []
+    for k in (if n > 2 { n - 2 } else { 0 })..n { out.push(marques.known(c.meta.brands[k])) }
+    out
+}
+
+/// Retient la famille du modèle qui vient de travailler, la dernière à la fin.
+pub fn Chat.credit(mut c: Chat) {
+    let k = marques.key(c.brand().icon)
+    if k == "" || (c.meta.brands.len() > 0 && c.meta.brands[c.meta.brands.len() - 1] == k) { return }
+    c.meta.brands.retain { b => b != k }
+    c.meta.brands.push(k)
+}
+
+// ---------------------------------------------------------------------------------------- Mots
+
+/// Un fil sans projet travaille dans un dossier privé de l'application.
+pub fn loose(path: str) -> bool { path.ends_with("/discussions") || path.ends_with("/Discussions Unharnessed") }
+
+pub fn project(path: str) -> str {
+    if path == "" || loose(path) { return "Sans projet" }
+    std.path.file_name(path) ?? path
+}
+
+/// Le parent et le projet, sans un long chemin à chaque ligne.
+pub fn short_path(path: str, home: str) -> str {
+    if home.len() > 1 && path.starts_with("$home/") { return "~${path[home.len()..]}" }
+    let parts = path.split("/")
+    if parts.len() > 4 { return "…/${parts[parts.len() - 2]}/${parts[parts.len() - 1]}" }
+    path.clone()
+}
+
+/// « maint. », « 4 min », « 3 h », « 2 j ». Rien quand la date est inconnue.
+pub fn ago(then: u64, now: u64) -> str {
+    if then == 0 { return "" }
+    let m = now.saturating_sub(then) / 60
+    if m == 0 { "maint." } else if m < 60 { "$m min" } else if m < 1440 { "${m / 60} h" } else { "${m / 1440} j" }
+}
+
+/// La plus grande unité d'une durée : « 12 s », « 4 min », « 2 h ».
+pub fn brief(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min" } else { "${s / 3600} h" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Jour, mois et heure d'une date Unix, dans un fuseau donné en secondes.
+pub fn civil(at: u64, zone: i64) -> (u64, u64, u64, u64, u64) {
+    let t = (at.to_i64() + zone).to_u64()
+    let days = t / 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, day, t % 86400 / 3600, t % 3600 / 60)
+}
+
+/// « 11:09 », avec le jour quand ce n'est pas aujourd'hui.
+pub fn clock(at: u64, now: u64, zone: i64) -> str {
+    let (y, m, d, h, min) = civil(at, zone)
+    let (y2, m2, d2, _, _) = civil(now, zone)
+    let hour = "${two(h)}:${two(min)}"
+    if y == y2 && m == m2 && d == d2 { hour } else { "${two(d)}/${two(m)} à $hour" }
+}
+
+test "les dates et les durées se lisent comme dans la version Rust" {
+    let (y, m, d, h, min) = civil(1798110540, 0)
+    assert y == 2026 && m == 12 && d == 24 && h == 11 && min == 9
+    assert clock(1798110540, 1798110000, 3600) == "12:09" && clock(1798110540, 1798300000, 0) == "24/12 à 11:09"
+    assert ago(100, 100) == "maint." && ago(100, 400) == "5 min" && ago(0, 9) == "" && ago(1, 200000) == "2 j"
+    assert short_path("/Users/moi/a/b", "/Users/moi") == "~/a/b" && short_path("/a/b/c/d/e", "/x") == "…/d/e"
+    assert project("/a/été") == "été" && project("/x/discussions") == "Sans projet"
+}

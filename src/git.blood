@@ -1,0 +1,116 @@
+/// Le dépôt Git d'un projet : lecture seule, sauf demande explicite de l'utilisateur.
+namespace git
+
+/// Ce que l'on sait du projet d'un fil, relu à l'ouverture et après chaque tour.
+@derive(Eq)
+pub struct Facts { pub repository: bool = false, pub branch: str = "", pub worktree: bool = false, pub plus: u64 = 0, pub minus: u64 = 0, pub files: u64 = 0 }
+
+/// Sans les outils d'Apple, `/usr/bin/git` ouvre une fenêtre qui propose de les installer. On
+/// regarde donc d'abord, et on ne l'appelle jamais dans ce cas.
+pub const FIND: str = "if /usr/bin/xcode-select -p >/dev/null 2>&1; then echo /usr/bin/git; elif [ -x /opt/homebrew/bin/git ]; then echo /opt/homebrew/bin/git; elif [ -x /usr/local/bin/git ]; then echo /usr/local/bin/git; else echo; fi; command -v gh | /usr/bin/grep '^/'"
+pub const NONE: str = "/var/empty/git"
+
+pub fn has(d: desk.Desk) -> bool { d.git != NONE }
+
+const FACTS: str = r#"
+git rev-parse --git-dir --git-common-dir || exit 1
+git symbolic-ref --short -q HEAD || git rev-parse --short HEAD || echo
+echo ---
+git diff --numstat HEAD 2>/dev/null
+echo ---
+git ls-files --others --exclude-standard | wc -l
+"#
+
+pub fn ask_facts(mut d: desk.Desk, i: u64) needs { desk.World } {
+    demande.stir(mut d, i)
+    if d.chats[i].asleep() || taches.running(d, .Facts(i)) { return }
+    let dir = d.chats[i].path.clone()
+    taches.script(mut d, .Facts(i), dir, FACTS)
+    blason.seek(mut d, dir)
+}
+
+pub fn read_facts(out: str) -> Facts {
+    let parts = out.split("---\n")
+    if parts.len() < 3 { return Facts {} }
+    let head = parts[0].split("\n")
+    if head.len() < 3 { return Facts {} }
+    let f = Facts { repository: true, branch: head[2].clone(), worktree: head[0] != head[1] }
+    for l in parts[1].split("\n") {
+        let c = l.split("\t")
+        if c.len() < 3 { continue }
+        f.plus += std.num.parse_u64(c[0]) ?? 0
+        f.minus += std.num.parse_u64(c[1]) ?? 0
+        f.files += 1
+    }
+    f.files += std.num.parse_u64(parts[2].trim()) ?? 0
+    f
+}
+
+/// Les fichiers du projet, sans ceux que Git ignore. Hors dépôt : le dossier, sans ses caches.
+const FILES: str = r#"
+if git rev-parse --git-dir >/dev/null 2>&1; then git ls-files -z --cached --others --exclude-standard -- . | head -c 2000000
+else find . \( -name '.?*' -o -name node_modules -o -name target -o -name dist -o -name build \) -prune -o -type f -print0 2>/dev/null | head -c 1000000; fi
+"#
+
+pub fn ask_files(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if taches.running(d, .Files(i)) { return }
+    let dir = d.chats[i].path.clone()
+    taches.script(mut d, .Files(i), dir, FILES)
+}
+
+pub fn read_files(out: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..out.len() {
+        if out[i] != 0 { continue }
+        let p = std.text.from_utf8_lossy(out[from..i])
+        from = i + 1
+        if p.starts_with("./") { p = p[2..].clone() }
+        if p != "" && !p.contains("\n") && all.len() < 10000 { all.push(p) }
+    }
+    all
+}
+
+/// Un arbre de travail voisin du projet, sur une branche qui porte le nom du fil. Le dossier est
+/// réservé d'abord et n'est jamais effacé s'il contient quelque chose.
+const TREE: str = r#"
+base=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Ce projet n’est pas un dépôt Git."; exit 1; }
+head=$(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || { echo "Crée un premier commit avant de créer une branche."; exit 1; }
+stem="$1"; name="$stem"; n=1
+while git for-each-ref --format='%(refname:lstrip=2)' refs/heads | grep -qixF -- "$name"; do n=$((n+1)); name="$stem-$n"; done
+git check-ref-format --branch "$name" >/dev/null 2>&1 || { echo "Nom de branche refusé par Git"; exit 1; }
+slug=$(printf %s "$name" | tr / -)
+tree=$(mktemp -d "$(dirname "$base")/$(basename "$base")-$slug-XXXXXX") || { echo "Impossible de réserver un dossier voisin."; exit 1; }
+git worktree add --quiet -b "$name" -- "$tree" "$head" >/dev/null 2>&1 || { rmdir "$tree" 2>/dev/null; echo "Création incomplète · vérifie la branche et $tree"; exit 1; }
+inside=$(git rev-parse --show-prefix)
+if [ -n "$inside" ] && [ -d "$tree/$inside" ]; then tree="$tree/${inside%/}"; fi
+printf %s "$tree"
+"#
+
+/// « Réparer l'accueil » devient « reparer-l-accueil ».
+pub fn slug(title: str) -> str {
+    let out = ""
+    let gap = false
+    for c in cherche.fold(title).chars() {
+        let fine = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !fine { gap = out != ""; continue }
+        if out.len() >= 32 { break }
+        if gap { out.push("-"); gap = false }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+pub fn make_tree(mut d: desk.Desk, i: u64, copy: bool) needs { desk.World } {
+    let s = slug(d.chats[i].title())
+    let dir = d.chats[i].path.clone()
+    taches.script(mut d, .Tree { chat: i, copy }, dir, TREE, ["${if copy { "fil" } else { "agent" }}/${if s == "" { "copie" } else { s }}"])
+}
+
+test "l'état du dépôt et la liste des fichiers se lisent" {
+    let f = read_facts(".git\n.git\nmain\n---\n3\t1\ta.rs\n-\t-\tb.png\n---\n       2\n")
+    assert f.repository && f.branch == "main" && !f.worktree && f.plus == 3 && f.minus == 1 && f.files == 4
+    assert read_facts("") == Facts {}
+    assert read_files(std.bytes.of_str("./a b\0src/é.rs\0")).len() == 2 && read_files(std.bytes.of_str("./a b\0"))[0] == "a b"
+    assert slug("Réparer l’accueil !") == "reparer-l-accueil" && slug("…") == ""
+}

@@ -1,0 +1,27 @@
+/// Ce que propose le menu d'un projet.
+namespace menus
+
+/// Les lignes d'un menu ; un tiret devant celles qui sont grisées.
+priv fn said(all: Vec<natif.Line>) -> Vec<str> { let out: Vec<str> = []; for l in all { out.push("${if l.off { "-" } else { "" }}${l.label}") }; out }
+
+test "le menu d'un projet suit ses fils, et ne propose rien d'impossible" {
+    let d = desk.Desk.new()
+    for (path, archived, unread, until) in [("/a", false, false, 0u64), ("/a", false, true, 0), ("/a", true, false, 0), ("/a", false, false, 9), ("/b", false, false, 0)] {
+        d.chats.push(chat.open(vault.Entry { path: path.clone(), meta: vault.Meta { archived, unread, until } }))
+    }
+    let (lines, acts) = project(d, "/a", true, false)
+    assert under(d, "/a") == [0, 1] && lines.len() == acts.len() && lines[0].key == ""
+    assert said(lines) == ["Nouveau fil", "Tout marquer comme lu", "Ouvrir dans le Finder", "Copier le chemin", "Épingler", "Renommer…", "Changer de dossier…", "Retirer de la liste"]
+    // ⌘N ouvre un fil dans le projet du fil affiché : la touche ne se montre que là.
+    d.index = 4
+    assert project(d, "/b", true, false).0[0].key == "n"
+    // Son agent travaille, et son dossier n'est plus là : un serveur déclaré ne se lance plus.
+    d.chats[4].thread.run = .Some(fil.Run { from_ns: 0, prompt: 0 })
+    assert said(project(d, "/b", false, true).0) == ["-Nouveau fil", "-Tout marquer comme lu", "-Ouvrir dans le Finder", "Copier le chemin", "Épingler", "Renommer…", "-Changer de dossier…", "-Retirer de la liste"]
+    // Un projet épinglé, sans fil, qui déclare un serveur.
+    d.projects = [vault.Project { path: "/c", pinned: true }]
+    let (rest, last) = project(d, "/c", true, true)
+    assert said(rest) == ["Nouveau fil", "Démarrer le serveur", "Ouvrir dans le Finder", "Copier le chemin", "Désépingler", "Renommer…", "Changer de dossier…", "Retirer de la liste"] && last[7] is .Forget
+    d.archived = true
+    assert said(project(d, "/a", true, true).0) == ["Ouvrir dans le Finder", "Copier le chemin", "Renommer…", "Changer de dossier…", "Restaurer le fil"]
+}

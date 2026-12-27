@@ -1,0 +1,553 @@
+/// Le dialogue avec le CLI Unharnessed (`unharnessed --mode acp`) : du JSON, une ligne par message.
+/// Module pur : il lit des lignes, produit des évènements et prépare les réponses dans `wire`.
+namespace acp
+
+pub struct Choice {
+    pub value: str
+    pub name: str
+    /// Ce que le CLI sait du modèle, quand il le dit.
+    pub model: str = ""
+    pub id: str = ""
+    pub provider: str = ""
+    pub window: u64 = 0
+    pub vision: bool = false
+    pub price: str = ""
+}
+
+/// Un réglage du fil : modèle, effort...
+pub struct Setting {
+    pub id: str
+    pub name: str
+    pub now: str
+    pub choices: Vec<Choice>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Pending, Live, Done }
+
+pub struct Step {
+    pub text: str
+    pub stage: Stage
+}
+
+@derive(Copy, Eq, Show)
+pub enum End { Success, Cancelled, Limit, Refused, Failed, Unknown }
+
+pub fn End.of(reason: str) -> End {
+    if reason == "end_turn" { return .Success }
+    if reason == "cancelled" { return .Cancelled }
+    if reason == "refusal" { return .Refused }
+    if reason == "max_tokens" || reason == "max_turn_requests" { return .Limit }
+    .Unknown
+}
+
+pub fn End.caption(e: End) -> str {
+    match e {
+        .Success => "Terminé"
+        .Cancelled => "Interrompu"
+        .Limit => "Limite atteinte"
+        .Refused => "Refusé"
+        .Failed => "Échec"
+        .Unknown => "Fin non confirmée"
+    }
+}
+
+/// Le coût d'un fil et ce que le cache a épargné.
+@derive(Copy)
+pub struct Usage { pub cost: Option<f64> = .None, pub billed: bool = false, pub cached: u64 = 0, pub reusable: u64 = 0, pub saved: f64 = 0.0 }
+
+/// Une modification que l'outil propose avant de la faire.
+pub struct Offer { pub path: str, pub old: str, pub new: str }
+
+pub struct Past { pub id: str, pub file: str, pub title: str, pub date: str }
+
+pub enum Event {
+    /// La session est ouverte : `id` et `file` permettent de la reprendre plus tard.
+    Ready { id: str, file: str, settings: Vec<Setting> }
+    Settings(Vec<Setting>)
+    /// Un réglage demandé par l'utilisateur vient d'être appliqué ou refusé.
+    Applied
+    User(str)
+    Text { id: str, text: str }
+    Thought { id: str, text: str }
+    Thinking(bool)
+    Call { id: str, title: str, code: str }
+    Progress { id: str, status: str, output: str }
+    Plan(Vec<Step>)
+    Note(str)
+    Usage { tokens: u64, window: u64, compacting: bool, cost: Usage }
+    /// Les commandes `/` que comprend cette session.
+    Commands(Vec<(str, str)>)
+    /// Le plus ancien message donné au tour en cours vient d'être lu par le modèle.
+    SteerRead
+    /// Les conversations enregistrées de ce projet.
+    History(Vec<Past>)
+    NoHistory(str)
+    /// Réponse à une demande des réglages, et ce que dit le CLI pendant une connexion.
+    Prefs { tag: str, ok: bool, body: str }
+    LoginUpdate(str)
+    /// L'état du Python de l'agent, puis la fin de la sortie d'une de ses tâches.
+    Kernel(str)
+    Tail { handle: str, text: str }
+    /// Une image d'un ancien message : ses octets en base 64.
+    Picture { data: str, mime: str }
+    /// Une autorisation, à usage unique, liée à `token`.
+    Permission { token: u64, title: str, details: str, offer: Option<Offer> }
+    /// Réponse à une redirection : acceptée, ou le tour était déjà fini.
+    Steered { token: u64, ok: bool }
+    /// Fin d'un tour rejoué.
+    Past { state: str, error: str }
+    Fault(str)
+    Done(End)
+    /// Le CLI a refusé d'ouvrir la session.
+    Lost(str)
+}
+
+pub struct Session {
+    pub cwd: str
+    /// Conversation à reprendre, ou "" pour une nouvelle.
+    pub resume: str
+    /// Trames prêtes à partir vers le CLI.
+    pub wire: std.bytes.Bytes
+    /// La conversation est déjà à l'écran : ce que le CLI rejoue est ignoré.
+    pub guest: bool = false
+    priv open: bool = false
+    priv id: str = ""
+    priv serial: u64 = 2
+    priv prompt: u64 = 0
+    priv setting: u64 = 0
+    priv turn: Option<u64> = .None
+    priv early: Vec<(u64, str)> = []
+    priv gate_id: str = ""
+    priv gate_choice: str = ""
+    priv gate: u64 = 0
+    priv tokens: u64 = 0
+    priv cancelling: bool = false
+    priv blocked: bool = false
+}
+
+pub fn dig(v: std.json.Value, path: [str]) -> Option<view std.json.Value> {
+    if path.len() == 0 { return .Some(v) }
+    let next = v.get_view(path[0])?
+    dig(next, path[1..])
+}
+
+pub fn text_at(v: std.json.Value, path: [str]) -> str {
+    if dig(v, path) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+pub fn number_at(v: std.json.Value, path: [str]) -> Option<u64> {
+    if dig(v, path) is .Some(x) { x.as_u64() } else { .None }
+}
+
+pub fn true_at(v: std.json.Value, path: [str]) -> bool {
+    if dig(v, path) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+/// « Internal error » seul cache la raison donnée par le fournisseur.
+pub fn reason(error: std.json.Value) -> str {
+    let details = text_at(error, ["data", "details"])
+    if details == "" {
+        let short = text_at(error, ["message"])
+        return if short == "" { "Erreur du CLI" } else { short }
+    }
+    let lead = "unharnessed turn failed: "
+    if details.starts_with(lead) { return details[lead.len()..].clone() }
+    details
+}
+
+priv fn send(mut s: Session, frame: str) {
+    s.wire.push_str(frame)
+    s.wire.push_byte('\n')
+}
+
+pub fn Session.open(cwd: str, resume: str) -> Session {
+    let s = Session { cwd: cwd.clone(), resume: resume.clone(), wire: std.bytes.Bytes.new() }
+    send(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#)
+    s
+}
+
+/// Un message sans pièce jointe.
+pub fn blocks(text: str) -> str { "[{\"type\":\"text\",\"text\":${quote(text)}}]" }
+
+/// Envoie un message, déjà mis en blocs, et ouvre un tour.
+pub fn Session.ask(mut s: Session, prompt: str) {
+    s.serial += 1
+    s.prompt = s.serial
+    s.turn = .None
+    s.blocked = false
+    s.cancelling = false
+    send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"session/prompt\",\"params\":{\"sessionId\":${quote(s.id)},\"prompt\":$prompt}}")
+}
+
+/// Une demande des réglages. `params` est déjà du JSON.
+pub fn Session.prefs(mut s: Session, tag: str, method: str, params: str) { send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${quote("prefs:$tag")},\"method\":\"_unharnessed/$method\",\"params\":$params}") }
+pub fn Session.unlogin(mut s: Session) { send(mut s, r#"{"jsonrpc":"2.0","method":"_unharnessed/providers/login_cancel","params":{}}"#) }
+
+/// Demande les conversations enregistrées du projet.
+pub fn Session.history(mut s: Session) { let cwd = quote(s.cwd); send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":\"history\",\"method\":\"session/list\",\"params\":{\"cwd\":$cwd}}") }
+
+/// Demande la fin de la sortie d'une tâche du Python de l'agent.
+pub fn Session.tail(mut s: Session, handle: str) {
+    let id = quote(s.id)
+    send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${quote("tail:$handle")},\"method\":\"_unharnessed/kernel/tail\",\"params\":{\"sessionId\":$id,\"id\":${quote(handle)},\"lines\":60}}")
+}
+
+priv fn steer_frame(s: Session, turn: u64, token: u64, prompt: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"steer:${token}\",\"method\":\"_unharnessed/session/steer\",\"params\":{\"sessionId\":${quote(s.id)},\"turn\":${turn},\"prompt\":$prompt}}"
+}
+
+/// Donne un message au tour en cours, sans l'arrêter. Renvoie son numéro, ou rien si aucun
+/// tour ne peut le recevoir.
+pub fn Session.steer(mut s: Session, prompt: str) -> Option<u64> {
+    if s.prompt == 0 || s.cancelling { return .None }
+    s.tokens += 1
+    let token = s.tokens
+    if s.turn is .Some(n) {
+        let frame = steer_frame(s, n, token, prompt)
+        send(mut s, frame)
+    } else {
+        // Le CLI n'a pas encore nommé ce tour.
+        s.early.push((token, prompt.clone()))
+    }
+    .Some(token)
+}
+
+pub fn Session.cancel(mut s: Session) {
+    if s.prompt == 0 { return }
+    s.cancelling = true
+    if s.gate != 0 { answer(mut s, false) }
+    send(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${quote(s.id)}}}")
+}
+
+pub fn Session.set(mut s: Session, key: str, value: str) {
+    s.serial += 1
+    s.setting = s.serial
+    send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${quote(s.id)},\"configId\":${quote(key)},\"value\":${quote(value)}}}")
+}
+
+priv fn answer(mut s: Session, yes: bool) {
+    let outcome = if yes {
+        "{\"outcome\":\"selected\",\"optionId\":${quote(s.gate_choice)}}"
+    } else {
+        r#"{"outcome":"cancelled"}"#
+    }
+    send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.gate_id},\"result\":{\"outcome\":$outcome}}")
+    s.gate = 0
+    if !yes { s.blocked = true }
+}
+
+/// Répond à l'autorisation `token`. Une réponse en retard ne vaut rien.
+pub fn Session.decide(mut s: Session, token: u64, yes: bool) -> bool {
+    if s.gate == 0 || s.gate != token { return false }
+    answer(mut s, yes)
+    true
+}
+
+pub fn settings_of(v: std.json.Value) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for i in 0..v.len() {
+        let .Some(o) = v.at_view(i) else { continue }
+        let choices: Vec<Choice> = []
+        if o.get_view("options") is .Some(list) {
+            for k in 0..list.len() {
+                let .Some(c) = list.at_view(k) else { continue }
+                let value = text_at(c, ["value"])
+                let name = text_at(c, ["name"])
+                if name == "" { name = value.clone() }
+                if value == "" { continue }
+                let one = Choice { value, name }
+                if dig(c, ["_meta", "unharnessed", "model"]) is .Some(m) {
+                    one.model = text_at(m, ["name"])
+                    one.id = text_at(m, ["id"])
+                    one.provider = text_at(m, ["provider"])
+                    one.window = number_at(m, ["contextWindow"]) ?? 0
+                    if m.get_view("input") is .Some(kinds) { for n in 0..kinds.len() { if kinds.at_view(n) is .Some(x) && (x.as_str() ?? "") == "image" { one.vision = true } } }
+                    if dig(m, ["cost", "input"]) is .Some(a) && dig(m, ["cost", "output"]) is .Some(b) { one.price = "${a.encode()} / ${b.encode()} $$ par M · entrée / sortie" }
+                }
+                choices.push(move one)
+            }
+        }
+        out.push(Setting { id: text_at(o, ["id"]), name: text_at(o, ["name"]), now: text_at(o, ["currentValue"]), choices })
+    }
+    out
+}
+
+/// Seule une demande complète et sans ambiguïté est montrée ; le reste est refusé d'office.
+priv fn gate_of(mut s: Session, v: std.json.Value, mut out: Vec<Event>) -> bool {
+    let id = v.get_view("id")
+    if s.gate != 0 || s.prompt == 0 || s.cancelling || id is .None { return false }
+    if text_at(v, ["params", "sessionId"]) != s.id { return false }
+    let .Some(options) = dig(v, ["params", "options"]) else { return false }
+    let choice = ""
+    for i in 0..options.len() {
+        let .Some(o) = options.at_view(i) else { continue }
+        if text_at(o, ["kind"]) != "allow_once" { continue }
+        if choice != "" { return false }
+        choice = text_at(o, ["optionId"])
+    }
+    let title = text_at(v, ["params", "toolCall", "title"]).trim()
+    let .Some(input) = dig(v, ["params", "toolCall", "rawInput"]) else { return false }
+    if choice == "" || title == "" || title.len() > 200 || input.is_null() { return false }
+    let details = pretty(input)
+    if details.len() > 16_000 { return false }
+    s.tokens += 1
+    s.gate = s.tokens
+    s.gate_id = if id is .Some(raw) { raw.encode() } else { "null" }
+    s.gate_choice = choice
+    out.push(.Permission { token: s.gate, title, details, offer: offer_of(v) })
+    true
+}
+
+fn offer_of(v: std.json.Value) -> Option<Offer> {
+    let list = dig(v, ["params", "toolCall", "content"])?
+    for i in 0..std.num.min<u64>(list.len(), 64) {
+        let .Some(b) = list.at_view(i) else { continue }
+        if text_at(b, ["type"]) != "diff" { continue }
+        let o = Offer { path: text_at(b, ["path"]), old: text_at(b, ["oldText"]), new: text_at(b, ["newText"]) }
+        if o.path == "" || o.path.len() > 1024 || o.path.contains("\n") || o.old.len() > 163_840 || o.new.len() > 163_840 || o.old == o.new { return .None }
+        return .Some(o)
+    }
+    .None
+}
+
+fn pretty(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    let raw = v.encode()
+    std.json.format_pretty(raw) ?? raw
+}
+
+fn tool_output(u: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if u.get_view("content") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(b) = list.at_view(i) else { continue }
+            let t = text_at(b, ["content", "text"])
+            if t != "" { parts.push(t) }
+        }
+    }
+    if dig(u, ["_meta", "unharnessed", "ipython"]) is .Some(meta) {
+        let name = text_at(meta, ["errorEname"])
+        if name != "" && !parts.any({ p => p.contains(name) }) { let _ = try parts.insert(0, name) }
+        if meta.get_view("attachments") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(a) = list.at_view(i) else { continue }
+                parts.push("${text_at(a, ["path"])} · ${text_at(a, ["mimeType"])}")
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn plan_of(u: std.json.Value) -> Option<Vec<Step>> {
+    let list = u.get_view("entries")?
+    let out: Vec<Step> = []
+    for i in 0..list.len() {
+        let e = list.at_view(i)?
+        let status = text_at(e, ["status"])
+        let stage: Stage = if status == "completed" {
+            .Done
+        } else if status == "in_progress" {
+            .Live
+        } else if status == "pending" {
+            .Pending
+        } else {
+            return .None
+        }
+        out.push(Step { text: text_at(e, ["content"]), stage })
+    }
+    .Some(out)
+}
+
+/// Traduit une mise à jour de session. Rien quand elle ne concerne pas l'affichage.
+fn decode(u: std.json.Value) -> Option<Event> {
+    let kind = text_at(u, ["sessionUpdate"])
+    let id = text_at(u, ["messageId"])
+    let text = text_at(u, ["content", "text"])
+    if kind == "agent_message_chunk" { return if text == "" { .None } else { .Some(.Text { id, text }) } }
+    if kind == "agent_thought_chunk" { return if text == "" { .None } else { .Some(.Thought { id, text }) } }
+    if kind == "user_message_chunk" {
+        let data = text_at(u, ["content", "data"])
+        if data != "" { return .Some(.Picture { data, mime: text_at(u, ["content", "mimeType"]) }) }
+        return if text == "" { .None } else { .Some(.User(text)) }
+    }
+    if kind == "available_commands_update" {
+        let list = u.get_view("availableCommands")?
+        let out: Vec<(str, str)> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(c) { out.push(("/${text_at(c, ["name"])}", text_at(c, ["description"]))) } }
+        return .Some(.Commands(out))
+    }
+    if kind == "plan" { return .Some(.Plan(plan_of(u)?)) }
+    if kind == "config_option_update" { return .Some(.Settings(settings_of(u.get_view("configOptions")?))) }
+    let call = text_at(u, ["toolCallId"])
+    if kind == "tool_call" && call != "" {
+        let title = text_at(u, ["title"])
+        let code = match u.get_view("rawInput") {
+            .Some(raw) => if title == "Python cell" { text_at(raw, ["code"]) } else if raw.is_null() { "" } else { pretty(raw) }
+            .None => ""
+        }
+        return .Some(.Call { id: call, title: if title == "" { "Outil" } else { title }, code })
+    }
+    if kind == "tool_call_update" && call != "" {
+        return .Some(.Progress { id: call, status: text_at(u, ["status"]), output: tool_output(u) })
+    }
+    if kind != "session_info_update" { return .None }
+    let meta = dig(u, ["_meta", "unharnessed"])?
+    let state = text_at(meta, ["thinking", "state"])
+    if state == "start" { return .Some(.Thinking(true)) }
+    if state == "end" { return .Some(.Thinking(false)) }
+    if meta.get_view("turnEnd") is .Some(end) {
+        return .Some(.Past { state: text_at(end, ["state"]), error: text_at(end, ["error"]) })
+    }
+    let said = text_at(meta, ["command", "text"])
+    if said != "" { return .Some(.Note(said)) }
+    if true_at(meta, ["outputLimit"]) { return .Some(.Note("Limite de sortie atteinte · poursuite de la réponse")) }
+    if number_at(meta, ["compaction", "tokensBefore"]) is .Some(n) {
+        return .Some(.Note("Contexte condensé · $n tokens avant résumé"))
+    }
+    let usage = meta.get_view("usage")?
+    .Some(.Usage {
+        tokens: number_at(usage, ["tokens"]) ?? 0
+        window: number_at(usage, ["window"]) ?? 0
+        compacting: true_at(usage, ["compacting"])
+        cost: Usage {
+            cost: if usage.get_view("cost") is .Some(c) { c.as_f64() } else { .None }
+            billed: true_at(usage, ["billed"]), cached: number_at(usage, ["cacheReused"]) ?? 0, reusable: number_at(usage, ["cacheReusable"]) ?? 0
+            saved: if usage.get_view("cacheSaved") is .Some(c) { c.as_f64() ?? 0.0 } else { 0.0 }
+        }
+    })
+}
+
+priv fn drop_early(mut s: Session, mut out: Vec<Event>) {
+    for (token, _) in s.early { out.push(.Steered { token, ok: false }) }
+    s.early.clear()
+}
+
+/// Lit un message du CLI. Une ligne illisible est ignorée, comme dans la version Rust.
+pub fn Session.take(mut s: Session, line: [u8], mut out: Vec<Event>) {
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return }
+    let method = text_at(v, ["method"])
+    if method != "" {
+        take_call(mut s, v, method, mut out)
+    } else {
+        take_reply(mut s, v, mut out)
+    }
+}
+
+priv fn take_call(mut s: Session, v: std.json.Value, method: str, mut out: Vec<Event>) {
+    let id = if v.get_view("id") is .Some(raw) { raw.encode() } else { "null" }
+    if id != "null" {
+        if method == "session/request_permission" {
+            if gate_of(mut s, v, mut out) { return }
+            s.blocked = true
+            out.push(.Note("Autorisation requise · action refusée"))
+            send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+        } else {
+            send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Unsupported\"}}")
+        }
+        return
+    }
+    if method == "_unharnessed/kernel/changed" { if v.get_view("params") is .Some(p) { out.push(.Kernel(p.encode())) }; return }
+    if method == "_unharnessed/providers/login_update" { if v.get_view("params") is .Some(p) { out.push(.LoginUpdate(p.encode())) }; return }
+    if method != "session/update" { return }
+    let .Some(u) = dig(v, ["params", "update"]) else { return }
+    if s.guest && !s.open && text_at(u, ["sessionUpdate"]) != "available_commands_update" { return }
+    if s.prompt != 0 && text_at(u, ["_meta", "unharnessed", "turnStart", "origin"]) == "prompt" {
+        s.turn = number_at(u, ["_meta", "unharnessed", "promptTurnId"])
+        let waiting = std.mem.take(mut s.early)
+        for (token, text) in waiting {
+            let frame = steer_frame(s, s.turn ?? 0, token, text)
+            send(mut s, frame)
+        }
+    }
+    if text_at(u, ["_meta", "unharnessed", "turnStart", "origin"]) == "steer" { out.push(.SteerRead) }
+    if text_at(u, ["_meta", "unharnessed", "outcome"]) == "error" || text_at(u, ["_meta", "unharnessed", "command", "severity"]) == "error" { s.blocked = true }
+    if decode(u) is .Some(e) { out.push(e) }
+}
+
+priv fn take_reply(mut s: Session, v: std.json.Value, mut out: Vec<Event>) {
+    let failed = v.get_view("error")
+    let name = text_at(v, ["id"])
+    if name.starts_with("steer:") {
+        let token = std.num.parse_u64(name[6..]) ?? 0
+        out.push(.Steered { token, ok: failed is .None })
+        return
+    }
+    if name.starts_with("tail:") {
+        let text = text_at(v, ["result", "tail"])
+        if dig(v, ["result", "tail"]) is .Some(list) && list.len() > 0 && text == "" {
+            let lines: Vec<str> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(l) { lines.push(l.as_str() ?? "") } }
+            text = std.text.join(lines, "\n")
+        }
+        out.push(.Tail { handle: name[5..].clone(), text: if failed is .Some(e) { reason(e) } else { text } })
+        return
+    }
+    if name.starts_with("prefs:") {
+        out.push(.Prefs { tag: name[6..].clone(), ok: failed is .None, body: if v.get_view("result") is .Some(r) { r.encode() } else { "null" } })
+        return
+    }
+    if name == "history" {
+        if failed is .Some(e) { out.push(.NoHistory(reason(e))); return }
+        let all: Vec<Past> = []
+        if dig(v, ["result", "sessions"]) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(r) = list.at_view(i) else { continue }
+                let file = text_at(r, ["_meta", "unharnessed", "path"])
+                if text_at(r, ["cwd"]) != s.cwd || !file.starts_with("/") { continue }
+                let title = text_at(r, ["title"])
+                all.push(Past { id: text_at(r, ["sessionId"]), file, title: if title == "" { "Sans titre" } else { title.replace("\n", " ") }, date: prose.take(text_at(r, ["updatedAt"]), 10) })
+            }
+        }
+        out.push(.History(all))
+        return
+    }
+    let .Some(id) = number_at(v, ["id"]) else { return }
+    if id == 1 {
+        if failed is .Some(e) { out.push(.Lost(reason(e))); return }
+        let place = "\"cwd\":${quote(s.cwd)},\"mcpServers\":[]"
+        if s.resume == "" {
+            send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{$place}}")
+        } else {
+            send(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":${quote(s.resume)},$place}}")
+        }
+        return
+    }
+    if id == 2 {
+        if failed is .Some(e) { out.push(.Lost(reason(e))); return }
+        s.id = text_at(v, ["result", "sessionId"])
+        if s.id == "" { s.id = s.resume.clone() }
+        s.open = true
+        let saved = text_at(v, ["result", "_meta", "unharnessed", "saved", "sessionId"])
+        let settings: Vec<Setting> = if dig(v, ["result", "configOptions"]) is .Some(o) { settings_of(o) } else { [] }
+        out.push(.Ready {
+            id: if saved == "" { s.id.clone() } else { saved }
+            file: text_at(v, ["result", "_meta", "unharnessed", "saved", "path"])
+            settings
+        })
+        return
+    }
+    if id == s.setting {
+        s.setting = 0
+        if failed is .Some(e) { out.push(.Note(reason(e))) }
+        if dig(v, ["result", "configOptions"]) is .Some(o) { out.push(.Settings(settings_of(o))) }
+        out.push(.Applied)
+        return
+    }
+    if id != s.prompt { return }
+    s.prompt = 0
+    s.turn = .None
+    drop_early(mut s, mut out)
+    if s.gate != 0 { answer(mut s, false) }
+    if failed is .Some(e) {
+        out.push(.Fault(reason(e)))
+        out.push(.Done(if s.cancelling { End.Cancelled } else { End.Failed }))
+        return
+    }
+    let end = End.of(text_at(v, ["result", "stopReason"]))
+    if end == .Success && s.blocked { end = .Failed }
+    if s.cancelling { end = .Cancelled }
+    out.push(.Done(end))
+}

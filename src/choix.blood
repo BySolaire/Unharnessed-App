@@ -1,0 +1,97 @@
+/// Les suggestions du brouillon : `@` pour les rôles et les fichiers, `/` pour les commandes.
+namespace choix
+
+const ROW: f32 = 36.0
+pub const LIST: u64 = 0x63686f6978
+
+pub struct Option_ { pub mark: marques.Mark, pub key: str, pub title: str, pub detail: str }
+
+/// Le mot en cours de frappe, s'il commence par `@` ou `/`, et sa place dans le texte.
+pub fn token(e: draft.Draft) -> Option<(u64, str)> {
+    if e.anchor != e.caret || e.mark != "" { return .None }
+    let from = e.caret
+    while from > 0 && e.text.byte(from - 1) > ' ' { from -= 1 }
+    if from == e.caret { return .None }
+    let c = e.text.byte(from)
+    // Une commande ne se tape qu'au début du message.
+    if c == '@' || (c == '/' && from == 0) { return .Some((from, e.text[from..e.caret].clone())) }
+    .None
+}
+
+pub fn rows(d: desk.Desk, c: chat.Chat) -> Vec<Option_> {
+    let out: Vec<Option_> = []
+    if c.browsing { return out }
+    let .Some(t) = token(c.draft) else { return out }
+    if c.dismissed == t.1 { return out }
+    let q = t.1[1..].lower()
+    if t.1.starts_with("@") {
+        // Les rôles d'abord, puis les fichiers.
+        let plain = cherche.fold(q)
+        for r in equipe.everyone(d.roles) { if out.len() < (if q == "" { 4u64 } else { 6 }) && r.id.starts_with(plain) { out.push(Option_ { mark: equipe.mark(d.library, r.model), key: "@${r.id}", title: "@${r.id}", detail: equipe.caption(d.library, r.model) }) } }
+        let most = out.len() + 8
+        for p in c.paths {
+            if out.len() >= most { break }
+            if p != "" && p.lower().contains(q) { out.push(Option_ { mark: marques.file(p), key: "@$p", title: "@$p", detail: "" }) }
+        }
+        return out
+    }
+    for (name, detail) in c.commands { if out.len() < 8 && name.lower().starts_with(t.1.lower()) { out.push(Option_ { mark: marques.skill(name), key: name.clone(), title: name.clone(), detail: detail.clone() }) } }
+    out
+}
+
+/// Qui répond ensuite, dans un fil partagé.
+pub fn voices(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
+    let now = relais.speaker(c).id
+    t.col(toile.Box { abs: true, left: 0.0, bottom: 36.0, w: 352.0, px: 6.0, py: 6.0, gap: 4.0, rise: 4.0, rise_ms: 150.0, ..bouts.popover() }) { mut t =>
+        t.row(toile.Box { px: 8.0, h: 26.0 }) { mut t => bouts.label(mut t, "Interlocuteur") }
+        for r in equipe.everyone(d.roles) {
+            t.row(toile.Box { h: ROW, px: 8.0, gap: 8.0, radius: 6.0, group: true, hover: look.RAISED_2 }) { mut t =>
+                t.on(.Voice_(r.id.clone()))
+                bouts.small(mut t, equipe.mark(d.library, r.model), 16.0)
+                t.text(r.name, toile.Type { size: 13.5, cut: true }, toile.Box { soft: true })
+                t.space()
+                t.text(equipe.caption(d.library, r.model), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { max_w: 190.0 })
+                if r.id == now { t.icon(icones.CHECK, 15.0, look.ICE) }
+            }
+        }
+    }
+}
+
+pub fn view(d: desk.Desk, c: chat.Chat, m: cadre.Page, mut t: toile.Tree) {
+    let all = rows(d, c)
+    let n = all.len()
+    if n == 0 { return }
+    let most: u64 = if m.short { 4 } else { 6 }
+    let at = std.num.min<u64>(c.choice, n - 1)
+    let files = all[0].key.starts_with("@")
+    let named = files && equipe.find(d.roles, all[0].key[1..]) is .Some(_)
+    t.col(toile.Box { abs: true, left: 0.0, bottom: m.tray + 8.0, w: std.num.min<f32>(408.0, m.column), px: 6.0, py: 6.0, gap: 4.0, rise: 4.0, rise_ms: 150.0, ..bouts.popover() }) { mut t =>
+        t.row(toile.Box { px: 8.0, h: 26.0, gap: 4.0 }) { mut t =>
+            bouts.label(mut t, if named { "Rôles et fichiers" } else if files { "Fichiers" } else { "Commandes" })
+            if n > most { bouts.label(mut t, "${at + 1} / $n", 11.0, look.DIM, toile.Box { ml: 4.0 }) }
+            t.space()
+            for k in ["↑", "↓", "↵"] { bouts.keycap(mut t, k) }
+        }
+        t.col(toile.Box { id: LIST, max_h: ROW * most.to_f32(), scroll: true }) { mut t =>
+            for k in 0..n {
+                let o = all[k]
+                t.row(toile.Box { h: ROW, px: 8.0, gap: 8.0, radius: 6.0, group: true }) { mut t =>
+                    t.on(.Complete(k))
+                    t.on_over(.AimWord(k))
+                    t.tip(if o.detail == "" { o.title } else { "${o.title} · ${o.detail}" })
+                    bouts.menu_cursor(mut t, k == at)
+                    bouts.small(mut t, o.mark, 16.0)
+                    t.text(o.title, toile.Type { size: 13.5, cut: true }, toile.Box { soft: true })
+                    t.space()
+                    if o.detail != "" { t.text(o.detail, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { max_w: 150.0 }) }
+                }
+            }
+        }
+    }
+}
+
+test "un mot commence par @ partout, une commande seulement au début" {
+    assert token(draft.Draft.from("salut @src/ma")) == .Some((6, "@src/ma"))
+    assert token(draft.Draft.from("/com")) == .Some((0, "/com")) && token(draft.Draft.from("a /com")) is .None
+    assert token(draft.Draft.from("mail a@b")) is .None && token(draft.Draft.from("@x ")) is .None
+}

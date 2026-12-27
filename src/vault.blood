@@ -1,0 +1,220 @@
+/// L'espace de travail local, dans le même format que la version Rust : les deux applications se
+/// comparent donc à données égales, et la première ouverture reprend l'espace de l'autre. Les
+/// messages restent dans les sessions du CLI.
+namespace vault
+
+@derive(std.Json)
+pub struct Meta {
+    pub name: str = ""
+    pub preview: str = ""
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub file: Option<str> = .None
+    pub has_messages: bool = false
+    pub interrupted: bool = false
+    /// Conversation partagée entre plusieurs agents.
+    pub thread: str = ""
+    /// Dernier échange, en secondes Unix ; 0 quand il est inconnu.
+    pub touched: u64 = 0
+    /// Familles de modèles qui ont travaillé ici, la dernière à la fin.
+    pub brands: Vec<str> = []
+    pub access: str = "full"
+    pub unread: bool = false
+    /// Mis de côté jusque-là, en secondes Unix.
+    pub until: u64 = 0
+    pub deleted: bool = false
+}
+
+@derive(std.Json)
+pub struct File { pub path: str, pub size: Option<Vec<u64>> = .None }
+
+@derive(std.Json)
+pub struct Layout {
+    pub paths: Vec<str> = []
+    pub active: Option<str> = .None
+    pub other: Option<str> = .None
+    pub vertical: bool = false
+    pub map: bool = false
+    pub wide: bool = false
+    pub width: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub path: str
+    pub id: str = ""
+    pub meta: Meta = Meta {}
+    pub draft: str = ""
+    pub queue: Vec<str> = []
+    pub queue_files: Vec<Vec<File>> = []
+    pub dock: bool = false
+    pub tab: str = "Files"
+    pub layout: Layout = Layout {}
+}
+
+@derive(std.Json)
+pub struct Closed { pub index: u64, pub slot: u64 }
+
+/// Ce que l'utilisateur a choisi pour un projet. Sans nom, il porte celui de son dossier.
+@derive(std.Json)
+pub struct Project { pub path: str, pub name: str = "", pub pinned: bool = false }
+
+@derive(std.Json)
+pub struct Space {
+    pub version: u64 = 1
+    pub left: f64 = 204.0
+    pub right: f64 = 360.0
+    pub sidebar: bool = true
+    pub collapsed: Vec<str> = []
+    pub selected: Option<u64> = .None
+    pub entries: Vec<Entry> = []
+    pub welcome: str = ""
+    pub tabs: Vec<u64> = []
+    pub closed_tabs: Vec<Closed> = []
+    pub by_status: bool = false
+    pub inbox: bool = true
+    pub threads: bool = true
+    pub access: str = "full"
+    pub field_paused: bool = false
+    pub mat: bool = false
+    pub no_updates: bool = false
+    pub no_quota_alerts: bool = false
+    pub no_suggestions: bool = false
+    pub quota_sent: Vec<str> = []
+    pub essential: bool = true
+    /// Dans l'ordre où ils ont été épinglés.
+    pub projects: Vec<Project> = []
+}
+
+const CAP: u64 = 33_554_432
+
+pub fn folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("UH_BLOOD_STATE_DIR") is .Some(dir) && dir.starts_with("/") { return dir }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/Unharnessed Blood"
+}
+
+/// Une ancienne valeur décimale peut dépasser les bornes d'aujourd'hui.
+priv fn checked(raw: str) -> Result<Space, str> {
+    let got = try std.json.decode<Space>(raw)
+    match move got {
+        .Ok(s) => {
+            if s.version != 1 { return .Err("Version d'espace inconnue : ${s.version}") }
+            for e in s.entries { if !e.path.starts_with("/") { return .Err("Format d'espace incompatible") } }
+            s.left = std.num.clamp<f64>(s.left, 179.0, 410.0)
+            s.right = std.num.clamp<f64>(s.right, 300.0, 620.0)
+            .Ok(s.clone())
+        }
+        .Err(e) => .Err("$e")
+    }
+}
+
+/// Relit l'espace, ou sa copie précédente quand il est coupé. `Err` quand le fichier existe mais
+/// n'est pas lisible : il ne faut alors surtout pas l'écraser. Le second résultat dit si la copie a servi.
+pub fn read(dir: str) -> Result<(Space, bool), str> needs { std.sys.Fs } {
+    let raw = try std.sys.Fs.read_regular_bounded("$dir/workspace.json", CAP)
+    let old = try std.sys.Fs.read_regular_bounded("$dir/workspace.previous.json", CAP)
+    let backup = if old is .Ok(b) { b.to_str() ?? "" } else { "" }
+    match raw {
+        .Ok(b) => {
+            let text = b.to_str() ?? ""
+            let got = checked(text)
+            if got is .Ok(s) { return .Ok((s.clone(), false)) }
+            // Un JSON complet mais d'un autre format doit rester tel quel.
+            if (try std.json.Value.parse(text)) is .Ok(_) || backup == "" { return if got is .Err(e) { .Err(e.clone()) } else { .Err("") } }
+        }
+        .Err(e) => if e.kind is .NotFound { if backup == "" { return .Ok((Space {}, false)) } } else { return .Err("$e") }
+    }
+    match checked(backup) { .Ok(s) => .Ok((s.clone(), true)), .Err(e) => .Err(e.clone()) }
+}
+
+pub fn write(dir: str, s: Space) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(s)
+    let done = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/workspace.json"
+        let old = std.sys.Fs.read_text(path) ?? ""
+        if old == text { return true }
+        // Une génération d'avance, toujours relisible.
+        if checked(old) is .Ok(_) { std.sys.Fs.write_atomic("$dir/workspace.previous.json", old)? }
+        std.sys.Fs.write_atomic(path, text)?
+    }
+    done is .Ok(_)
+}
+
+/// Les fils de la version Rust, à la première ouverture. Rien n'est écrit chez elle.
+pub fn import(text: str) -> Option<Space> {
+    let .Ok(s) = checked(text) else { return .None }
+    // L'agent de chaque fil repart en veille, et ses réglages d'interface restent les siens.
+    .Some(s.clone())
+}
+
+/// Au premier lancement, reprend aussi les choix faits dans la version Rust : favoris, rôles, apparence,
+/// raccourcis, projets récents, et le journal des fils partagés. Rien n'y est modifié.
+pub fn adopt(from: str, to: str, s: Space) needs { std.sys.Fs } {
+    let names: Vec<str> = ["models.json", "roles.json", "interface.json", "projects.json"]
+    for e in s.entries { let id = e.meta.thread.clone(); if id != "" && !id.contains("/") && !id.starts_with(".") { names.push("threads/$id.json") } }
+    let _ = try std.sys.Fs.make_dir_all("$to/threads")
+    for n in names {
+        if std.sys.Fs.exists("$to/$n") ?? true { continue }
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$from/$n", CAP)
+        if raw is .Some(b) { let _ = try std.sys.Fs.write_atomic("$to/$n", b.view_of()) }
+    }
+}
+
+pub fn recents(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/projects.json") ?? "[]"
+    let all = std.json.decode<Vec<str>>(raw) ?? []
+    let out: Vec<str> = []
+    for p in all { if p.starts_with("/") && out.len() < 6 { out.push(p.clone()) } }
+    out
+}
+
+pub fn keep_recents(dir: str, list: Vec<str>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/projects.json", std.json.encode(list))? }
+}
+
+test "un espace écrit se relit à l'identique" {
+    provide { std.sys.MemFs } {
+        let e = Entry { path: "/p/été", id: "a", meta: Meta { name: "Un \"titre\"", file: .Some("/f"), touched: 5, brands: ["claude"] }, draft: "l1\nl2" }
+        assert write("/espace", Space { entries: [e], selected: .Some(0), tabs: [0] })
+        let .Ok(back) = read("/espace") else { assert false; return }
+        assert back.0.entries[0].meta.name == "Un \"titre\"" && back.0.entries[0].draft == "l1\nl2" && !back.1
+        assert back.0.selected == .Some(0) && back.0.entries[0].meta.file == .Some("/f")
+    }
+}
+
+test "un espace absent est vide, un espace coupé revient à sa copie, un autre format reste intact" {
+    provide { std.sys.MemFs } {
+        assert read("/espace") is .Ok(s) && s.0.entries.len() == 0
+        assert write("/espace", Space { welcome: "un" }) && write("/espace", Space { welcome: "deux" })
+        std.sys.write_text("/espace/workspace.json", "{\"version\":")?
+        assert read("/espace") is .Ok(s) && s.0.welcome == "un" && s.1
+        std.sys.write_text("/espace/workspace.json", "{\"version\":2}")?
+        assert read("/espace") is .Err(_)
+        assert std.sys.Fs.read_text("/espace/workspace.json")? == "{\"version\":2}"
+    }
+}
+
+test "l'espace de la version Rust se lit tel quel" {
+    let text = r#"{"version":1,"left":204.0,"right":360.0,"sidebar":true,"collapsed":[],"selected":1,"entries":[
+        {"path":"/p","id":"a","meta":{"name":"","preview":"Aperçu","file":"/s/a.jsonl","touched":7,"access":"read"},"draft":"","queue":["x"],"queue_files":[[{"path":"/i.png","size":[4,5]}]],"dock":false,"tab":"Git","layout":{"width":null}},
+        {"path":"/q","id":"b","meta":{"name":"B","file":null,"deleted":false},"draft":"d","dock":true,"tab":"Files"}],"tabs":[1],"closed_tabs":[{"index":0,"slot":2}]}"#
+    let .Some(s) = import(text) else { assert false; return }
+    assert s.entries.len() == 2 && s.entries[0].meta.access == "read" && s.entries[0].tab == "Git"
+    assert s.entries[0].queue_files[0][0].size == .Some([4, 5]) && s.closed_tabs[0].slot == 2
+    assert import("rien") is .None
+}
+
+test "le premier lancement reprend les choix de la version Rust, sans rien y écrire ni rien remplacer ici" {
+    provide { std.sys.MemFs } {
+        let _ = std.sys.Fs.make_dir_all("/perso/threads")?
+        std.sys.Fs.write_atomic("/perso/models.json", "{\"favorites\":[\"a\"]}")?
+        std.sys.Fs.write_atomic("/perso/roles.json", "[1]")?
+        std.sys.Fs.write_atomic("/perso/threads/t1.json", "journal")?
+        std.sys.Fs.make_dir_all("/blood")?
+        std.sys.Fs.write_atomic("/blood/roles.json", "[2]")?
+        adopt("/perso", "/blood", Space { entries: [Entry { path: "/a", meta: Meta { thread: "t1" } }, Entry { path: "/a", meta: Meta { thread: "../x" } }] })
+        assert std.sys.Fs.read_text("/blood/models.json")? == "{\"favorites\":[\"a\"]}" && std.sys.Fs.read_text("/blood/roles.json")? == "[2]" && std.sys.Fs.read_text("/blood/threads/t1.json")? == "journal"
+        assert std.sys.Fs.read_text("/perso/roles.json")? == "[1]"
+    }
+}

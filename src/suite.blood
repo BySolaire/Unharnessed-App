@@ -1,0 +1,173 @@
+/// Le message que l'utilisateur va sans doute écrire, en gris dans le brouillon vide : Tab le reprend,
+/// et rien ne part sans lui. Une petite question au modèle du fil, pour que son texte n'aille nulle
+/// part ailleurs : sans réflexion, sans outil, et sans trace dans la session.
+namespace suite
+
+const GUIDE: str = """
+    You complete a chat box. A person talks to their coding agent; you get the end of the conversation and output the message the person types next, nothing else: no reasoning before it.
+
+    You are the person: you give orders and answers. The agent is the one who works.
+
+    Output a single dash - when:
+    - the agent waits for something only the person can do, know or decide (a key, a password, a number, a preference, a login, a test by hand);
+    - the agent only explained something and left nothing to do.
+    Otherwise output one line of 2 to 14 words, with the language, register, case and punctuation habits of the person's own messages:
+    - the agent offered or asked permission: accept, naming the thing;
+    - the agent listed what is left (not tested, not committed, a known defect): order it.
+
+    Never ask the agent what it should do. Never say that you did something. Never invent facts, names, files or figures. No thanks alone, no quotes, no markdown.
+
+    Examples:
+    agent: "C’est corrigé, les tests passent. Rien n’est commité." -> commite
+    agent: "C’est prêt, mais il me faut ton mot de passe SMTP." -> -
+    agent: "Le tri est fait. Le filtre par date a le même problème." -> corrige aussi le filtre par date
+    agent: "How many customers do you have?" -> -
+    agent: "I can also add dark mode if you want." -> yes, add dark mode
+    agent: "Une closure capture les variables de sa portée." -> -
+    """
+/// Un fil regardé en passant ne demande rien.
+const STAY: u64 = 600_000_000
+const LIMIT: u64 = 12_000_000_000
+/// Un modèle qui n'a pas répondu est laissé tranquille un moment.
+const REST: u64 = 1_800_000_000_000
+
+pub struct Next {
+    /// La réponse qu'elle suit : sa place et sa longueur.
+    row: u64 = 0
+    long: u64 = 0
+    since: u64 = 0
+    asked: bool = false
+    pub text: str = ""
+}
+
+/// La réponse qui attend un message, quand rien d'autre ne demande l'attention.
+priv fn answered(c: chat.Chat) -> (u64, u64) {
+    let n = c.thread.entries.len()
+    if n == 0 || !c.ready() || c.gate is .Some(_) || c.limit is .Some(_) || c.error != "" || c.queue.waiting() || c.queue.edit is .Some(_) { return (0, 0) }
+    let e: view fil.Entry = c.thread.entries[n - 1]
+    if e.role != .Agent || e.text.trim() == "" { (0, 0) } else { (n, e.text.len()) }
+}
+
+/// Seulement le fil devant l'utilisateur, tant que son brouillon est vide.
+pub fn watch(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if !d.suggest { d.chats[i].next = Next {}; return }
+    let at = answered(d.chats[i])
+    if at.0 != d.chats[i].next.row || at.1 != d.chats[i].next.long { d.chats[i].next = Next { row: at.0, long: at.1 }; return }
+    if at.0 == 0 || d.chats[i].next.asked { return }
+    if d.chats[i].asks() is .Some(q) {
+        // L'agent a déjà écrit la réponse probable.
+        d.chats[i].next.asked = true
+        d.chats[i].next.text = q.1[0].clone()
+        return
+    }
+    let calm = d.chats[i].draft.text == "" && d.chats[i].files.len() == 0 && !d.chats[i].browsing
+    let shown = calm && d.index == i && d.info.focused && d.prefs is .None && d.over is .None && d.tour is .None
+    if !shown { d.chats[i].next.since = 0; return }
+    if d.chats[i].next.since == 0 { d.chats[i].next.since = d.now }
+    if d.now < d.chats[i].next.since + STAY { return }
+    d.chats[i].next.asked = true
+    // Ce qui reste d'un compte presque vide est pour le travail lui-même.
+    let model = d.chats[i].value("model")
+    d.weary.retain { w => d.now < w.1 + REST }
+    if model == "" || quotas.low(d, d.chats[i]) is .Some(_) || d.weary.any({ w => w.0 == model }) { return }
+    let text = story(d.chats[i].thread)
+    taches.oneshot(mut d, .Next { chat: i, row: at.0, long: at.1, model: model.clone() }, model, GUIDE, text, LIMIT)
+}
+
+/// L'heure à laquelle la question partira, pour réveiller la fenêtre.
+pub fn due(d: desk.Desk) -> Option<u64> {
+    let i = d.at()?
+    let n: view Next = d.chats[i].next
+    if n.since > 0 && !n.asked { .Some(n.since + STAY) } else { .None }
+}
+
+/// Ce que le modèle a répondu.
+pub fn heard(mut d: desk.Desk, i: u64, row: u64, long: u64, model: str, said: str, ok: bool) {
+    if !ok { d.weary.push((model.clone(), d.now)); return }
+    if i >= d.chats.len() || d.chats[i].next.row != row || d.chats[i].next.long != long { return }
+    d.chats[i].next.text = clean(said) ?? ""
+}
+
+/// Ce que le brouillon montre en gris maintenant.
+pub fn shown(d: desk.Desk, c: chat.Chat) -> str { if d.suggest && c.draft.text == "" && c.draft.mark == "" && d.models is .None { c.next.text.clone() } else { "" } }
+
+priv fn head(text: str, most: u64) -> str { let t = text.trim(); let k = prose.take(t, most); if k.len() < t.len() { "$k…" } else { t } }
+priv fn tail(text: str, most: u64) -> str {
+    let t = text.trim()
+    let n = prose.count(t)
+    if n <= most { return t }
+    "…${t[prose.take(t, n - most).len()..]}"
+}
+
+/// La dernière réponse, et un peu de ce qui y a mené : assez pour le sujet, et pour la façon
+/// d'écrire de l'utilisateur.
+priv fn story(t: fil.Thread) -> str {
+    let parts: Vec<str> = ["The person's next message:"]
+    let asked: u64 = 0
+    let answer = true
+    let k = t.entries.len()
+    while k > 0 && asked < 4 {
+        k -= 1
+        let e: view fil.Entry = t.entries[k]
+        if e.role == .Agent && answer { parts.push("<agent>${tail(e.text, if asked == 0 { 3000 } else { 500 })}</agent>"); answer = false }
+        if e.role == .You { parts.push("<person>${head(e.text, 400)}</person>"); asked += 1; answer = true }
+    }
+    let out: Vec<str> = []
+    let n = parts.len()
+    while n > 0 { n -= 1; out.push(parts[n].clone()) }
+    std.text.join(out, "\n\n")
+}
+
+/// Ce que dirait l'agent, ou ce que l'utilisateur n'a pas fait.
+const ODD: [str; 14] = ["tu veux que ", "veux-tu que ", "souhaites-tu ", "voulez-vous ", "je peux ", "j'ai ", "je viens ", "should i ", "do you want me ", "would you like ", "i can ", "i have ", "i've ", "i just "]
+
+/// Une seule ligne courte que l'utilisateur aurait pu écrire, ou rien.
+priv fn clean(said: str) -> Option<str> {
+    // Certains modèles pensent d'abord à voix haute : le message est la dernière ligne.
+    let line = ""
+    for l in said.split("\n") { if l.trim() != "" { line = l.trim() } }
+    loop {
+        let before = line.len()
+        for q in ["\"", "“", "”", "`", "*"] {
+            if line.starts_with(q) { line = line[q.len()..].trim() }
+            if line.ends_with(q) { line = line[..line.len() - q.len()].trim() }
+        }
+        if line.len() == before { break }
+    }
+    if line.starts_with("«") && line.ends_with("»") && line.len() > 4 { line = line["«".len()..line.len() - "»".len()].trim() }
+    let words: u64 = 0
+    for w in line.split(" ") { if w != "" { words += 1 } }
+    let low = line.lower().replace("’", "'")
+    if words > 18 || prose.count(line) > 140 { return .None }
+    for o in ODD { if low.starts_with(o) { return .None } }
+    let letters = false
+    for i in 0..low.len() { let b = low.byte(i); if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { letters = true } }
+    if letters && line != "—" && line != "–" { .Some(line) } else { .None }
+}
+
+/// Au-dessus du champ vide : le texte en gris, puis la touche qui le reprend.
+pub fn ghost(d: desk.Desk, c: chat.Chat, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let text = shown(d, c)
+    if text == "" { return }
+    let room = m.field() - 74.0
+    let long = t.keep.width(text, draft.SIZE, 0)
+    t.row(toile.Box { id: toile.name("suite", c.next.row * 4096 + c.next.long), abs: true, left: 50.0, top: (m.line() - draft.LEAD) * 0.5, h: draft.LEAD, gap: 9.0, rise: 0.01, rise_ms: 220.0 }) { mut t =>
+        t.text(text, toile.Type { size: draft.SIZE, ink: 0x979799ff, line: draft.LEAD, melt: long > room }, if long > room { toile.Box { w: room } } else { toile.Box {} })
+        t.row(toile.Box { radius: 5.0, hover: 0xffffff1c }) { mut t => t.on(.TakeNext); t.tip("Reprendre cette réponse"); bouts.keycap(mut t, "Tab") }
+    }
+}
+
+test "la réponse suggérée est une ligne que l'utilisateur aurait écrite" {
+    assert clean("commite") is .Some(a) && a == "commite"
+    assert clean("réflexion\n\n« corrige le tri »\n") is .Some(b) && b == "corrige le tri"
+    assert clean("**\"oui, vas-y\"**") is .Some(e) && e == "oui, vas-y"
+    assert clean("-") is .None && clean("") is .None && clean("Je peux ajouter un test") is .None && clean("J’ai fini") is .None
+    let long = ""
+    for _ in 0..30u64 { long = "${long}mot " }
+    assert clean(long) is .None
+    assert head("  abcdef ", 3) == "abc…" && tail("abcdéf", 2) == "…éf" && tail("ab", 2) == "ab"
+    let t = fil.Thread.new(false)
+    t.say("Corrige", 1)
+    let _ = t.take(.Text { text: "C'est fait.", id: "a" }, 2)
+    assert story(t) == "<person>Corrige</person>\n\n<agent>C'est fait.</agent>\n\nThe person's next message:"
+}

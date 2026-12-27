@@ -1,0 +1,158 @@
+/// Le fond de caractères animé, repris de https://unharnessed.dev/fr. Toutes les distances sont en
+/// points ; seules les positions finales des caractères tombent sur des pixels.
+namespace champ
+
+const RAMP: [str; 9] = [" ", ".", ":", "-", "=", "+", "*", "#", "%"]
+const ROW: f32 = 13.0
+const FONT: f32 = 11.0
+const INTRO: f32 = 0.9
+
+/// Un déplacement par rapport au centre, et non le pointeur brut. Les trois filtres répondent de
+/// la même façon à 60 et à 120 images par seconde.
+@derive(Copy)
+pub struct Wave { pub time: f32 = 0.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0, pub strength: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Stage { pub wave: Wave = Wave {}, pub last: u64 = 0, pub shown: bool = false }
+
+pub fn Wave.advance(mut v: Wave, dt: f32, over: bool, x: f32, y: f32) {
+    v.time += dt
+    let frames = 60.0 * std.num.min<f32>(dt, 0.05)
+    let follow = 1.0 - std.f32.pow(0.94, frames)
+    v.dx += ((if over { x } else { 0.0 }) - v.dx) * follow
+    v.dy += ((if over { y } else { 0.0 }) - v.dy) * follow
+    v.strength += ((if over { 1.0 } else { 0.0 }) - v.strength) * (1.0 - std.f32.pow(0.92, frames))
+}
+
+priv fn band(v: Wave, y: f32) -> f32 { std.f32.cos((y + v.dy * 36.0) * 0.017 - v.time * 0.45) }
+
+/// La hauteur de la vague en un point, et si elle est assez près du pointeur pour bleuir.
+priv fn sample(v: Wave, x: f32, y: f32, w: f32, h: f32, band: f32) -> (f32, bool) {
+    let a = x + 36.0 * v.dx
+    let b = y + 36.0 * v.dy
+    let rx = a - w * 0.5
+    let ry = b - h * 0.5
+    let value = 0.42 + 0.22 * std.f32.sin(a * 0.021 + v.time * 0.6) * band + 0.18 * std.f32.sin((a * 0.7 - b) * 0.011 + v.time * 0.32)
+        + 0.10 * std.f32.sin(std.f32.sqrt(rx * rx + ry * ry) * 0.03 - v.time * 0.9)
+    let glow: f32 = 0.0
+    if v.strength > 0.004 {
+        let px = x - (v.dx + 0.5) * w
+        let py = y - (v.dy + 0.5) * h
+        let far = px * px + py * py
+        if far < 102400.0 {
+            glow = std.f32.exp(0.0 - far / 12800.0) * v.strength
+            value += glow * (0.4 + 0.18 * std.f32.sin(std.f32.sqrt(far) * 0.08 - v.time * 4.0))
+        }
+    }
+    (value, glow > 0.3)
+}
+
+/// Le moment où chaque case apparaît, toujours le même, sans rien garder en mémoire.
+priv fn delay(col: u64, row: u64) -> f32 {
+    let h = std.u32.wrapping_mul(col.to_u32(), 0x9e3779b1) ^ std.u32.wrapping_mul(row.to_u32(), 0x85ebca77)
+    h = std.u32.wrapping_mul(h ^ (h >> 16), 0x7feb352d)
+    (h >> 8).to_f32() * (0.85 / 16777216.0)
+}
+
+/// Une zone calme derrière le titre, comme sur le site.
+priv fn level(value: f32, far: f32) -> u64 {
+    let fade: f32 = if far < 2.25 { 1.0 - 0.9 * std.f32.exp(0.0 - far * far) } else { 1.0 }
+    std.num.min<u64>((value * fade * 9.0).to_u64(), 8)
+}
+
+/// Neuf forces de gris, puis neuf de glace.
+priv fn ink(blue: bool, level: u64) -> u32 {
+    let k = std.f32.pow(level.to_f32() / 8.0, 1.4)
+    let a = if blue { 0.24 + 0.72 * k } else { 0.04 + 0.30 * k }
+    (if blue { 0x86defc00 } else { 0xececee00 }) | (std.num.min<f32>(a * 1.16, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+/// Un coin arrondi laissé libre pour la zone de rédaction.
+@derive(Copy)
+pub struct Hole { pub at: ui.Rect, pub radius: f32 }
+
+priv fn far(p: f32, from: f32, len: f32, radius: f32) -> f32 { std.num.max<f32>((p - from - len * 0.5).abs() - (len * 0.5 - radius), 0.0) }
+priv fn covers(h: Hole, x: f32, y: f32) -> bool {
+    let dx = far(x, h.at.x, h.at.w, h.radius)
+    let dy = far(y, h.at.y, h.at.h, h.radius)
+    std.f32.sqrt(dx * dx + dy * dy) < h.radius + 8.0
+}
+
+/// Fait avancer la vague d'une image, puis la dessine dans `at`. `center` est la hauteur du titre.
+pub fn paint(mut s: Stage, at: ui.Rect, center: f32, hole: Option<Hole>, paused: bool, front: bool, px: f32, py: f32, mut k: toile.Keep, mut b: toile.Brush) needs { prose.Ruler } {
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    if paused || k.still || !front {
+        s.last = 0
+        s.wave.strength = 0.0
+        // L'entrée en scène ne se rejoue jamais après une pause ou un passage derrière une autre fenêtre.
+        s.shown = s.shown || paused || k.still || s.wave.time > 0.0
+    } else {
+        // La vague est lente : soixante images par seconde suffisent, sauf pendant l'entrée.
+        if s.shown { k.drift = true } else { k.moving = true }
+        let dt = if s.last == 0 { 0.0 } else { k.now.saturating_sub(s.last).to_f32() / 1000000000.0 }
+        s.last = k.now
+        let over = px >= at.x && px < at.x + at.w && py >= at.y && py < at.y + at.h
+        s.wave.advance(dt, over, (px - at.x) / at.w - 0.5, (py - at.y) / at.h - 0.5)
+        if s.wave.time >= INTRO { s.shown = true }
+    }
+    let v = if k.still { Wave {} } else { s.wave }
+    let step = k.width("::::::::::", FONT, look.FACE_MENLO) * 0.1
+    if step <= 0.0 { return }
+    let cols = std.f32.ceil(at.w / step).to_u64()
+    let rows = std.f32.ceil(at.h / ROW).to_u64()
+    let rx = std.num.clamp<f32>(at.w * 0.60, 360.0, 660.0) * 0.54 + 20.0
+    let ry = std.num.clamp<f32>(at.h * 0.36, 160.0, 425.0) * 0.5 + 14.0
+    let intro = if s.shown { 1.0 } else { v.time / INTRO }
+    let colors: Vec<ui.Color> = []
+    for blue in [false, true] { for l in 0..9u64 { colors.push(b.ink(ink(blue, l))) } }
+    let old = b.enclose(at)
+    let h = prose.box_h(FONT)
+    for row in 0..rows {
+        let y = row.to_f32() * ROW
+        let wave = band(v, y)
+        let up = (y + ROW * 0.5 - at.h * center) / ry
+        let run: u64 = 99
+        let from = b.text.len()
+        let start: f32 = 0.0
+        for col in 0..cols + 1 {
+            let x = col.to_f32() * step
+            // Le même caractère de la même couleur se dessine d'un trait.
+            let kind: u64 = 99
+            if col < cols && !(hole is .Some(o) && covers(o, x + step * 0.5, y + ROW * 0.5)) {
+                let (value, blue) = sample(v, x, y, at.w, at.h, wave)
+                let age: f32 = if intro < 1.0 { intro - delay(col, row) } else { 1.0 }
+                if age >= 0.0 {
+                    if age < 0.06 { value = 1.0; blue = true }
+                    let side = (x + step * 0.5 - at.w * 0.5) / rx
+                    let l = level(value, side * side + up * up)
+                    if l > 0 { kind = l + (if blue { 9 } else { 0 }) }
+                }
+            }
+            if kind != run {
+                if run != 99 {
+                    b.ops.push(toile.Op { shape: .Word, x: at.x + start, y: at.y + y + 9.36 - 10.21 - (h - 12.8) * 0.5, w: x - start + 8.0, h, size: FONT, face: look.FACE_MENLO, fill: colors[run], from: from.to_u32(), to: b.text.len().to_u32(), clip: b.clip })
+                }
+                run = kind
+                from = b.text.len()
+                start = x
+            }
+            if kind != 99 { b.text.push(RAMP[kind % 9]) }
+        }
+    }
+    b.clip = old
+}
+
+test "la vague avance pareil à 60 et à 120 images par seconde" {
+    let a = Wave {}
+    let b = Wave {}
+    for _ in 0..60u64 { a.advance(1.0 / 60.0, true, 0.3, -0.2) }
+    for _ in 0..120u64 { b.advance(1.0 / 120.0, true, 0.3, -0.2) }
+    assert (a.dx - b.dx).abs() < 0.001 && (a.strength - b.strength).abs() < 0.001 && (a.time - b.time).abs() < 0.001
+}
+
+test "le trou de la zone de rédaction reste libre, et chaque case apparaît avant la fin" {
+    let h = Hole { at: ui.Rect.new(100.0, 100.0, 300.0, 80.0), radius: 16.0 }
+    assert covers(h, 200.0, 140.0) && covers(h, 96.0, 140.0) && !covers(h, 80.0, 140.0) && !covers(h, 92.0, 92.0)
+    for c in 0..60u64 { for r in 0..60u64 { let d = delay(c, r); assert d >= 0.0 && d < 0.86 } }
+    assert level(1.0, 0.0) == 0 && level(1.0, 4.0) == 8
+}

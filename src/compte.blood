@@ -1,0 +1,125 @@
+/// Les jetons utilisés par compte dans les fils du CLI, comptés dans ses propres fichiers. Ce travail
+/// tourne dans un processus à part (`atelier --jetons`) : il peut lire des centaines de mégaoctets.
+namespace compte
+
+pub const PERIODS: [(str, u64); 3] = [("24 h", 86400), ("7 j", 604800), ("30 j", 2592000)]
+pub const DAYS: u64 = 30
+const HEAD: str = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\""
+const ASK: str = "{\"type\":\"message\",\"message\":{\"role\":\"user\""
+
+@derive(std.Json) pub struct Sum { pub threads: u64 = 0, pub tokens: u64 = 0, pub cached: u64 = 0 }
+/// Un fil gourmand : ce qu'il a coûté en 7 jours, sans le cache.
+@derive(std.Json) pub struct Top { pub session: str, pub file: str, pub folder: str, pub title: str, pub tokens: u64, pub here: bool = false }
+@derive(std.Json) pub struct Tally { pub id: str, pub periods: Vec<Sum> = [Sum {}, Sum {}, Sum {}], pub days: Vec<u64> = [], pub top: Vec<Top> = [] }
+
+pub fn Sum.fresh(s: Sum) -> u64 { s.tokens - s.cached }
+
+priv struct Row { at: u64, id: u64, tokens: u64, cached: u64 }
+
+priv fn one(line: [u8]) -> Option<Row> {
+    if line.len() <= HEAD.len() || !std.bytes.starts_with(line, HEAD) { return .None }
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return .None }
+    let who = acp.text_at(v, ["message", "provider"])
+    let id: u64 = 9
+    for k in 0..quotas.KNOWN.len() { if quotas.KNOWN[k] == who { id = k } }
+    let tokens = acp.number_at(v, ["message", "usage", "totalTokens"]) ?? 0
+    if id == 9 || tokens == 0 { return .None }
+    .Some(Row { at: pastille.iso(acp.text_at(v, ["timestamp"]))?, id, tokens, cached: std.num.min<u64>(acp.number_at(v, ["message", "usage", "cacheRead"]) ?? 0, tokens) })
+}
+
+priv fn title(line: [u8]) -> str {
+    let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return "" }
+    let text = acp.text_at(v, ["message", "content"])
+    if text == "" && acp.dig(v, ["message", "content"]) is .Some(parts) { for i in 0..parts.len() { if text == "" && parts.at_view(i) is .Some(p) { text = acp.text_at(p, ["text"]) } } }
+    let words: Vec<str> = []
+    for w in text.replace("\n", " ").split(" ") { if w != "" && words.len() < 24 { words.push(w.clone()) } }
+    prose.take(std.text.join(words, " "), 96)
+}
+
+/// Compte tous les fils du dossier `home/.unharnessed/sessions`.
+pub fn count(home: str, now: u64, zone: i64) -> Vec<Tally> needs { std.sys.Fs } {
+    let out: Vec<Tally> = []
+    for id in quotas.KNOWN { let t = Tally { id: id.clone() }; for _ in 0..DAYS { t.days.push(0) }; out.push(move t) }
+    let dir = "$home/.unharnessed/sessions"
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    let today = ((now.to_i64() + zone) / 86400).to_u64()
+    for e in all {
+        if !(e.kind is .File) || !e.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if (st.modified.ns / 1_000_000_000).to_u64() + PERIODS[2].1 < now { continue }
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1_073_741_824)
+        let .Some(bytes) = raw else { continue }
+        file(bytes.view_of(), path, now, zone, today, mut out)
+    }
+    for t in mut out {
+        t.top.sort_by { a, b => b.tokens.cmp(a.tokens) }
+        t.top.truncate(3)
+        for x in mut t.top { x.here = std.sys.Fs.exists(x.folder) ?? false }
+    }
+    out
+}
+
+priv fn file(all: [u8], path: str, now: u64, zone: i64, today: u64, mut out: Vec<Tally>) {
+    let rows: Vec<Row> = []
+    let session = ""
+    let folder = ""
+    let name = ""
+    let from: u64 = 0
+    while from < all.len() {
+        let end = std.bytes.find_byte(all, from, all.len(), '\n')
+        // La dernière ligne peut être en train de s'écrire.
+        if end >= all.len() { break }
+        let line = all[from..end]
+        from = end + 1
+        if session == "" && line.len() > 17 && std.bytes.starts_with(line, "{\"type\":\"session\"") {
+            if (try std.json.Value.parse_bytes(line)) is .Ok(v) { session = acp.text_at(v, ["id"]); folder = acp.text_at(v, ["cwd"]) }
+        } else if name == "" && line.len() > ASK.len() && std.bytes.starts_with(line, ASK) { name = title(line) } else if one(line) is .Some(r) { rows.push(r) }
+    }
+    for k in 0..out.len() {
+        let seen: [bool; 3] = [false, false, false]
+        let week: u64 = 0
+        for r in rows {
+            if r.id != k { continue }
+            for p in 0..3u64 {
+                if r.at + PERIODS[p].1 <= now { continue }
+                if !seen[p] { seen[p] = true; out[k].periods[p].threads += 1 }
+                out[k].periods[p].tokens += r.tokens
+                out[k].periods[p].cached += r.cached
+                if p == 1 { week += r.tokens - r.cached }
+            }
+            let day = ((r.at.to_i64() + zone) / 86400).to_u64()
+            if day <= today && today - day < DAYS { out[k].days[DAYS - 1 - (today - day)] += r.tokens - r.cached }
+        }
+        if week > 0 && session != "" { out[k].top.push(Top { session: session.clone(), file: path.clone(), folder: folder.clone(), title: name.clone(), tokens: week }) }
+    }
+}
+
+/// « 46,8 k », « 81,3 M ».
+pub fn short(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (by, unit): (u64, str) = if n < 999_950 { (100, "k") } else if n < 999_950_000 { (100_000, "M") } else { (100_000_000, "Md") }
+    let tenth = (n + by / 2) / by
+    if tenth % 10 == 0 { "${tenth / 10} $unit" } else { "${tenth / 10},${tenth % 10} $unit" }
+}
+
+/// « 24/12 », pour une barre du graphique.
+pub fn day(now: u64, back: u64, zone: i64) -> str {
+    if back == 0 { return "Aujourd’hui" }
+    if back == 1 { return "Hier" }
+    let (_, m, d, _, _) = chat.civil(now - back * 86400, zone)
+    "${if d < 10 { "0" } else { "" }}$d/${if m < 10 { "0" } else { "" }}$m"
+}
+
+test "les jetons se rangent par compte, par période et par jour" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.unharnessed/sessions")?
+        let now: u64 = 1798110540
+        std.sys.write_text("/h/.unharnessed/sessions/a.jsonl", "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/h\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Bonjour  toi\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"usage\":{\"totalTokens\":1000,\"cacheRead\":400}},\"timestamp\":\"2026-12-24T10:00:00Z\"}\n")?
+        let rows: Vec<Tally> = [Tally { id: "anthropic" }]
+        for _ in 0..DAYS { rows[0].days.push(0) }
+        file(std.bytes.of_str(std.sys.Fs.read_text("/h/.unharnessed/sessions/a.jsonl")?), "/h/a", now, 0, now / 86400, mut rows)
+        assert rows[0].periods[0].tokens == 1000 && rows[0].periods[2].fresh() == 600 && rows[0].days[29] == 600 && rows[0].top[0].title == "Bonjour toi"
+    }
+    assert short(999) == "999" && short(46800) == "46,8 k" && short(81_300_000) == "81,3 M" && short(1000) == "1 k"
+}

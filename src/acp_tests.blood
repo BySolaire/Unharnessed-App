@@ -1,0 +1,145 @@
+/// Trames relevées sur le CLI 0.0.12, puis cas limites de la version Rust.
+namespace acp
+
+priv fn fed(mut s: Session, line: str) -> Vec<Event> {
+    let out: Vec<Event> = []
+    s.take(line, mut out)
+    out
+}
+
+priv fn sent(mut s: Session) -> str {
+    let text = s.wire.to_str() ?? ""
+    s.wire.clear()
+    text
+}
+
+priv fn update(inner: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$inner}}"
+}
+
+priv fn opened() -> Session {
+    let s = Session.open("/tmp/projet", "")
+    let _ = sent(mut s)
+    let _ = fed(mut s, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    let _ = sent(mut s)
+    let _ = fed(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[]}}"#)
+    s
+}
+
+test "ouvre une session, puis lit les modèles et le fichier à reprendre" {
+    let s = Session.open("/tmp/a \"b\"", "")
+    assert sent(mut s).contains("\"method\":\"initialize\"")
+    assert fed(mut s, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).len() == 0
+    let frame = sent(mut s)
+    assert frame.contains("session/new") && frame.contains(r#""cwd":"/tmp/a \"b\"""#)
+    let got = fed(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"model","name":"Model","currentValue":"[\"anthropic\",\"claude-opus-5-6\"]","options":[{"value":"[\"anthropic\",\"claude-opus-5-6\"]","name":"Claude Opus 5.6 (anthropic)"}]}],"_meta":{"unharnessed":{"saved":{"sessionId":"s9","path":"/x/s9.jsonl"}}}}}"#)
+    assert got.len() == 1 && s.id != ""
+    let .Ready { id, file, settings } = got[0] else { assert false; return }
+    assert id == "s9" && file == "/x/s9.jsonl"
+    assert settings[0].choices[0].name == "Claude Opus 5.6 (anthropic)"
+    assert settings[0].now == settings[0].choices[0].value
+}
+
+test "reprend une conversation enregistrée" {
+    let s = Session.open("/tmp", "abc")
+    let _ = sent(mut s)
+    let _ = fed(mut s, r#"{"id":1,"result":{}}"#)
+    let frame = sent(mut s)
+    assert frame.contains("session/load") && frame.contains(r#""sessionId":"abc""#)
+}
+
+test "un refus du fournisseur garde sa vraie raison" {
+    let s = opened()
+    s.ask(acp.blocks("Salut"))
+    assert s.prompt != 0 && sent(mut s).contains(r#""text":"Salut""#)
+    let got = fed(mut s, r#"{"id":3,"error":{"message":"Internal error","data":{"details":"unharnessed turn failed: 429 quota"}}}"#)
+    assert got.len() == 2 && s.prompt == 0
+    assert got[0] is .Fault(why) && why == "429 quota"
+    assert got[1] is .Done(end) && end == .Failed
+}
+
+test "texte, réflexion et cellule Python" {
+    let s = opened()
+    let a = fed(mut s, update(r#"{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"text":"ça"}}"#))
+    assert a[0] is .Text { id, text } && id == "m1" && text == "ça"
+    let b = fed(mut s, update(r#"{"sessionUpdate":"session_info_update","_meta":{"unharnessed":{"thinking":{"state":"start"}}}}"#))
+    assert b[0] is .Thinking(on) && on
+    let c = fed(mut s, update(r#"{"sessionUpdate":"tool_call","toolCallId":"a","title":"Python cell","rawInput":{"code":"print(42)"}}"#))
+    assert c[0] is .Call { code, .. } && code == "print(42)"
+    let d = fed(mut s, update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","content":[{"content":{"type":"text","text":"boum"}}],"_meta":{"unharnessed":{"ipython":{"errorEname":"ValueError"}}}}"#))
+    assert d[0] is .Progress { status, output, .. } && status == "failed" && output == "ValueError\nboum"
+}
+
+test "un plan est pris en entier ou pas du tout" {
+    let s = opened()
+    let good = fed(mut s, update(r#"{"sessionUpdate":"plan","entries":[{"status":"completed","content":"Étudier"},{"status":"in_progress","content":"Coder"}]}"#))
+    assert good[0] is .Plan(steps) && steps.len() == 2 && steps[1].stage == .Live
+    let bad = fed(mut s, update(r#"{"sessionUpdate":"plan","entries":[{"status":"completed","content":"A"},{"status":"inconnu","content":"B"}]}"#))
+    assert bad.len() == 0
+}
+
+test "une redirection attend que le CLI nomme le tour" {
+    let s = opened()
+    assert s.steer(acp.blocks("trop tôt")) is .None
+    s.ask(acp.blocks("Travaille"))
+    let _ = sent(mut s)
+    let .Some(token) = s.steer(acp.blocks("plutôt ceci")) else { assert false; return }
+    assert sent(mut s) == ""
+    let _ = fed(mut s, update(r#"{"sessionUpdate":"session_info_update","_meta":{"unharnessed":{"promptTurnId":7,"turnStart":{"origin":"prompt"}}}}"#))
+    let frame = sent(mut s)
+    assert frame.contains("_unharnessed/session/steer") && frame.contains("\"turn\":7") && frame.contains("plutôt ceci")
+    let got = fed(mut s, "{\"id\":\"steer:$token\",\"result\":{}}")
+    assert got[0] is .Steered { token: t, ok } && ok && t == token
+}
+
+const GATE: str = r#"{"id":"p1","method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"non","kind":"reject_once"},{"optionId":"oui","kind":"allow_once"}],"toolCall":{"toolCallId":"t","title":"Écrire","rawInput":{"path":"a.txt"}}}}"#
+
+test "une autorisation ne sert qu'une fois, et seulement pendant un tour" {
+    let s = opened()
+    assert fed(mut s, GATE)[0] is .Note(_)
+    assert sent(mut s).contains("cancelled")
+    s.ask(acp.blocks("Écris"))
+    let _ = sent(mut s)
+    let got = fed(mut s, GATE)
+    let .Permission { token, title, details } = got[0] else { assert false; return }
+    assert title == "Écrire" && details.contains("a.txt")
+    assert !s.decide(token + 1, true) && sent(mut s) == ""
+    assert s.decide(token, true)
+    let frame = sent(mut s)
+    assert frame.contains(r#""id":"p1""#) && frame.contains(r#""optionId":"oui""#)
+    assert !s.decide(token, true)
+}
+
+test "refuser une action empêche d'annoncer un succès" {
+    let s = opened()
+    s.ask(acp.blocks("Écris"))
+    let got = fed(mut s, GATE)
+    let .Permission { token, .. } = got[0] else { assert false; return }
+    assert s.decide(token, false)
+    let end = fed(mut s, r#"{"id":3,"result":{"stopReason":"end_turn"}}"#)
+    assert end[0] is .Done(e) && e == .Failed
+}
+
+test "arrêter répond d'abord à l'autorisation en attente" {
+    let s = opened()
+    s.ask(acp.blocks("Écris"))
+    let _ = fed(mut s, GATE)
+    let _ = sent(mut s)
+    s.cancel()
+    let frame = sent(mut s)
+    let refused = frame.find("cancelled") ?? 0
+    let stopped = frame.find("session/cancel") ?? 0
+    assert refused > 0 && refused < stopped
+    let end = fed(mut s, r#"{"id":3,"result":{"stopReason":"cancelled"}}"#)
+    assert end[0] is .Done(e) && e == .Cancelled
+}
+
+test "une ligne illisible ou inconnue ne casse rien" {
+    let s = opened()
+    assert fed(mut s, "pas du JSON").len() == 0
+    assert fed(mut s, "[1,2]").len() == 0
+    assert fed(mut s, r#"{"method":"_unharnessed/inconnu","params":{}}"#).len() == 0
+    assert fed(mut s, r#"{"method":"_unharnessed/kernel/changed","params":{}}"#)[0] is .Kernel(_)
+    assert fed(mut s, r#"{"id":"x","method":"fs/read_text_file","params":{}}"#).len() == 0
+    assert sent(mut s).contains("-32601")
+}

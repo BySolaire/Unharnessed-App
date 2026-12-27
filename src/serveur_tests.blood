@@ -1,0 +1,56 @@
+/// Ce que déclarent les projets, ce qu'écrivent leurs serveurs, et leur arrêt pour de bon.
+namespace serveur
+
+test "la commande vient du projet, avec l'outil qui installe ses paquets" {
+    provide { std.sys.MemFs } {
+        for (path, text) in [
+            ("/h/a/package.json", "{\"scripts\":{\"start\":\"node .\",\"dev\":\"vite\"}}"), ("/h/b/package.json", "{\"packageManager\":\"pnpm@9.1.0\",\"scripts\":{\"start\":\"x\"}}"), ("/h/c/package.json", "{\"scripts\":{\"build\":\"x\"}}")
+            ("/h/mono/.git/HEAD", ""), ("/h/mono/bun.lock", ""), ("/h/mono/apps/web/package.json", "{\"scripts\":{\"dev\":\"next dev\"}}"), ("/h/yarn.lock", ""), ("/h/d/.git/HEAD", ""), ("/h/d/package.json", "{\"scripts\":{\"dev\":\"x\"}}")
+            ("/h/e/deno.json", "{\"tasks\":{\"dev\":\"deno run main.ts\"}}"), ("/h/f/bin/dev", ""), ("/h/g/package.json", "pas du JSON"),
+        ] { std.sys.Fs.make_dir_all(std.path.parent(path)?)?; std.sys.write_text(path, text)? }
+        assert declared("/h/a", "/h") == "yarn run dev" && declared("/h/b", "/h") == "pnpm run start" && declared("/h/c", "/h") == ""
+        // Le verrou se cherche jusqu'à la racine du dépôt, pas au-delà.
+        assert declared("/h/mono/apps/web", "/h") == "bun run dev" && declared("/h/d", "/h") == "npm run dev"
+        assert declared("/h/e", "/h") == "deno task dev" && declared("/h/f", "/h") == "bin/dev" && declared("/h/g", "/h") == "" && declared("/absent", "/h") == ""
+    }
+}
+
+test "l'adresse du site se reconnaît, et passe devant celle de son API" {
+    for (line, worth, site) in [
+        ("  ➜  Local:   http://localhost:5173/", 3u64, "http://localhost:5173/"), ("   - Local:        http://localhost:3000", 3, "http://localhost:3000"), ("┃ Local    http://localhost:4321/blog", 3, "http://localhost:4321/blog")
+        ("Starting development server at http://127.0.0.1:8000/", 2, "http://127.0.0.1:8000/"), ("Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)", 2, "http://localhost:8000"), ("Ready on https://app.localhost:1355.", 2, "https://app.localhost:1355")
+        ("[api] [dev-api] API server running on http://localhost:3000", 1, "http://localhost:3000"), ("Server listening on port 3000", 1, "http://localhost:3000"), ("Le serveur écoute sur le port 4000", 1, "http://localhost:4000")
+        ("  ➜  Network: http://192.168.1.20:5173/", 0, ""), ("Port 5173 is in use, trying another one...", 0, ""), ("Rapport 2024 : 12 pages", 0, ""), ("  port: 3999", 0, ""), ("Error: connect ECONNREFUSED http://localhost:3000", 0, ""), ("Something is already running on port 3000.", 0, ""), ("voir https://vite.dev/config", 0, ""), ("", 0, ""),
+    ] { let got = address(line); assert got.0 == worth && got.1 == site }
+}
+
+test "une ligne coupée en deux et en couleurs se lit, puis l'attente dépend de sa valeur" {
+    let s = Server { id: 1, path: "/p", command: "x", shell: tty.Shell { link: pipe.Link.none(), grid: vt.Terminal.new(4, 20), shot: vt.Snapshot.empty() }, pid: 0, since: 10 }
+    let second: u64 = 1_000_000_000
+    scan(mut s, std.bytes.of_str("[api] prête sur http://localhost:3000\r\n\u{1b}[32m  ➜\u{1b}[39m  \u{1b}[1mLoc"), 20)
+    assert s.worth == 1 && s.state(second) == .Starting && s.state(7 * second) == .Ready && s.due(second) == .Some(20 + 6 * second)
+    scan(mut s, std.bytes.of_str("al\u{1b}[22m:   \u{1b}[36mhttp://localhost:\u{1b}[1m5173\u{1b}[22m/\u{1b}[39m\r\nhttp://localhost:9\n"), 30)
+    assert s.url(30) == "http://localhost:5173/" && s.place() == "localhost:5173" && s.due(30) is .None
+    assert !s.taken
+    s.worth = 0
+    scan(mut s, std.bytes.of_str("Error: listen EADDRINUSE: address already in use :::3999\n"), 40)
+    assert s.taken && s.worth == 0
+    assert s.state(19 * second) == .Starting && s.state(21 * second) == .Quiet
+    assert plain(std.bytes.of_str("\u{1b}]0;npm run dev\u{7}a\u{1b}]8;;x\u{1b}\\b\u{1b}(")) == "ab"
+}
+
+test "arrêter un serveur arrête aussi ses enfants" {
+    provide { natif.Mac, std.os.Libc, std.os.FdAtSys, std.sys.ProcSys, std.sys.Clock.Live } {
+        let s = tty.start("/", ["PATH=/bin:/usr/bin", "HOME=/var/empty"], "sleep 60 & (trap '' TERM HUP; echo pret; sleep 60; sleep 60)")
+        let pid = s.link.pid
+        let said = ""
+        for _ in 0..300u64 { said.push(std.text.from_utf8_lossy(s.pump())); if said.contains("pret") { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert said.contains("pret") && pid > 1
+        // Poliment, l'un d'eux résiste ; ensuite, plus rien ne reste.
+        assert natif.Mac.pty_stop(pid, 0) >= 2
+        std.sys.Clock.sleep(std.time.millis(150))
+        assert natif.Mac.pty_stop(pid, 1) >= 1
+        for _ in 0..100u64 { let _ = s.pump(); if s.ended { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert s.ended && natif.Mac.pty_stop(pid, 1) == 0
+    }
+}

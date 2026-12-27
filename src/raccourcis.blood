@@ -1,0 +1,95 @@
+/// Une seule table pour les raccourcis : leur action, leur nom, et la touche d'origine.
+namespace raccourcis
+
+pub const LIST: [(str, str, str); 27] = [
+    ("new", "Nouveau fil", "cmd-n"), ("open", "Ouvrir un projet", "cmd-o"), ("palette", "Palette de commandes", "cmd-k"), ("models", "Choisir le modèle", "cmd-e"),
+    ("queue", "Envoyer le message après ce tour", "cmd-enter"), ("find", "Rechercher dans les conversations", "cmd-f"), ("favorite", "Ajouter ou retirer des favoris", "cmd-d"),
+    ("write", "Écrire dans la conversation", "cmd-l"), ("close", "Masquer l’onglet", "cmd-w"), ("reopen", "Rouvrir le dernier onglet", "cmd-shift-t"), ("back", "Page précédente", "cmd-["),
+    ("forward", "Page suivante", "cmd-]"), ("sidebar", "Afficher ou masquer les projets", "cmd-b"), ("dock", "Fichiers, Git et Kernel", "cmd-shift-b"), ("terminal", "Terminal", "ctrl-`"),
+    ("review", "Revue des changements", "cmd-shift-g"), ("peek", "Voir la modification", "cmd-j"), ("permission", "Aller à la demande d’autorisation", "cmd-shift-j"), ("file", "Ouvrir un fichier", "cmd-p"),
+    ("search", "Rechercher dans le projet", "cmd-shift-f"), ("save", "Enregistrer le fichier", "cmd-s"), ("missions", "Mission Control", "cmd-shift-m"), ("history", "Historique du projet", "cmd-shift-h"),
+    ("bottom", "Derniers messages", "cmd-alt-j"), ("glass", "Verre ou mat", "cmd-alt-g"), ("wave", "Suspendre ou reprendre le fond animé", "cmd-shift-p"), ("settings", "Réglages", "cmd-,"),
+]
+/// Gardés pour le texte, les onglets et la fenêtre elle-même.
+const RESERVED: [str; 13] = ["cmd-q", "cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z", "cmd-shift-z", "cmd-h", "cmd-m", "cmd-alt-up", "cmd-alt-down", "cmd-shift-[", "cmd-shift-]"]
+
+/// Une touche avec ses modificateurs, comme dans la table.
+pub fn name(k: ui.KeyIn, m: ui.Mods) -> str {
+    let key = match k {
+        .Enter => "enter", .Escape => "escape", .Tab => "tab", .Space => "space", .Backspace => "backspace", .Delete => "delete", .Left => "left", .Right => "right", .Up => "up", .Down => "down"
+        .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown", .Insert => "insert", .F { n } => "f$n", .Hotkey { .. } => "", .Char { ch } => std.text.from_scalar(ch).lower()
+    }
+    "${if m.cmd { "cmd-" } else { "" }}${if m.ctrl { "ctrl-" } else { "" }}${if m.shift { "shift-" } else { "" }}${if m.opt { "alt-" } else { "" }}$key"
+}
+
+/// Sur un clavier français, la rangée des chiffres donne d'abord des signes : ⌘ & vaut ⌘ 1.
+pub fn digit(ch: u32) -> Option<u64> {
+    if ch >= '1' && ch <= '9' { return .Some((ch - '1').to_u64()) }
+    match ch { '&' => .Some(0), 0xe9 => .Some(1), '"' => .Some(2), 39 => .Some(3), '(' => .Some(4), 0xa7 => .Some(5), 0xe8 => .Some(6), '!' => .Some(7), 0xe7 => .Some(8), _ => .None }
+}
+
+/// La touche d'une action, celle de l'utilisateur d'abord.
+pub fn of(id: str, own: Vec<(str, str)>) -> str {
+    for (k, v) in own { if k == id { return v.clone() } }
+    for (k, _, v) in LIST { if k == id { return v.clone() } }
+    ""
+}
+
+/// L'action d'une touche, ou rien.
+pub fn action(key: str, own: Vec<(str, str)>) -> str { for (id, _, _) in LIST { if of(id, own) == key { return id.clone() } }; "" }
+
+pub fn command(id: str) -> desk.Msg {
+    match id {
+        "new" => .New, "open" => .OpenProject, "palette" => .Palette, "models" => .Models, "queue" => .Later, "find" => .Find(false), "favorite" => .Favorite, "write" => .Write
+        "close" => .CloseView, "reopen" => .Reopen, "back" => .Travel(true), "forward" => .Travel(false), "sidebar" => .Side, "dock" => .Dock, "terminal" => .Terminal, "review" => .Review
+        "peek" => .Peek, "permission" => .AimGate, "file" => .QuickFile, "search" => .FindProject, "save" => .SaveCode, "missions" => .Missions, "history" => .History, "bottom" => .Bottom
+        "glass" => .Mat, "wave" => .PauseField, "settings" => .Settings
+        _ => .Nothing
+    }
+}
+
+/// « cmd-shift-g » comme dans les menus : « ⇧ ⌘ G ».
+pub fn shown(key: str) -> str {
+    let out: Vec<str> = []
+    if key.contains("ctrl-") { out.push("⌃") }
+    if key.contains("alt-") { out.push("⌥") }
+    if key.contains("shift-") { out.push("⇧") }
+    if key.contains("cmd-") { out.push("⌘") }
+    let last = key.replace("ctrl-", "").replace("alt-", "").replace("shift-", "").replace("cmd-", "")
+    out.push(match last { "up" => "↑", "down" => "↓", "left" => "←", "right" => "→", "enter" => "↵", "space" => "Espace", _ => last.upper() })
+    std.text.join(out, " ")
+}
+
+/// Les aides citent la touche d'origine : celle de l'utilisateur la remplace.
+pub fn live(text: str, own: Vec<(str, str)>) -> str {
+    for (id, key) in own {
+        let old = shown(of(id, []))
+        if !text.ends_with(old) { continue }
+        let head = text[..text.len() - old.len()].clone()
+        // « ⌘ G » termine aussi « ⇧ ⌘ G », un autre raccourci.
+        if head.ends_with("⇧ ") || head.ends_with("⌥ ") || head.ends_with("⌃ ") { continue }
+        return "$head${shown(key)}"
+    }
+    text.clone()
+}
+
+/// Pourquoi cette touche ne peut pas servir, ou rien.
+pub fn refuse(id: str, key: str, own: Vec<(str, str)>) -> str {
+    if !key.contains("cmd-") && !key.contains("ctrl-") { return "Ajoute ⌘ ou ⌃ : une touche seule sert à écrire." }
+    let last = key[key.len() - 1..]
+    let kept = false
+    for r in RESERVED { kept = kept || r == key }
+    if kept || (key.starts_with("cmd-") && key.len() == 5 && last.byte(0) >= '0' && last.byte(0) <= '9') { return "${shown(key)} est réservé." }
+    for (k, label, _) in LIST { if k != id && of(k, own) == key { return "${shown(key)} sert déjà à « $label »." } }
+    ""
+}
+
+test "chaque touche mène à une action, et une touche personnelle remplace l'ancienne" {
+    assert name(.Char { ch: 'G' }, ui.Mods { cmd: true, shift: true }) == "cmd-shift-g" && action("cmd-shift-g", []) == "review"
+    let own: Vec<(str, str)> = [("review", "cmd-y")]
+    assert action("cmd-y", own) == "review" && action("cmd-shift-g", own) == ""
+    assert shown("cmd-shift-g") == "⇧ ⌘ G" && live("Revue  ⇧ ⌘ G", own) == "Revue  ⌘ Y" && live("Autre  ⌥ ⇧ ⌘ G", own) == "Autre  ⌥ ⇧ ⌘ G"
+    assert refuse("new", "g", []) != "" && refuse("new", "cmd-c", []) != "" && refuse("new", "cmd-k", []) != "" && refuse("new", "cmd-y", []) == ""
+    let seen: Vec<str> = []
+    for (_, _, k) in LIST { assert !seen.contains(k); seen.push(k.clone()) }
+}

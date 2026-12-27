@@ -1,0 +1,49 @@
+/// Ce que l'app retient d'un projet en plus de ses fils : le nom que l'utilisateur lui donne, et sa place.
+namespace projets
+
+/// Son nom, celui de son dossier tant qu'on ne lui en a pas donné d'autre.
+pub fn name(d: desk.Desk, path: str) -> str {
+    for p in d.projects { if p.path == path && p.name != "" { return p.name.clone() } }
+    chat.project(path)
+}
+
+pub fn pinned(d: desk.Desk, path: str) -> bool { d.projects.any({ p => p.pinned && p.path == path }) }
+
+/// Une ligne de la liste : le projet, ses fils, et son rang dans les récents quand il n'en a pas.
+pub struct Row { pub path: str, pub chats: Vec<u64> = [], pub recent: Option<u64> = .None }
+
+/// Les projets de la barre latérale : les épinglés, ceux qui ont un fil, puis les récents.
+pub fn rows(d: desk.Desk) -> Vec<Row> {
+    let all: Vec<Row> = []
+    let i = d.chats.len()
+    while i > 0 {
+        i -= 1
+        let c: view chat.Chat = d.chats[i]
+        if c.meta.archived != d.archived || c.meta.deleted || c.meta.until > 0 || chat.loose(c.path) { continue }
+        let known = false
+        for r in mut all { if r.path == c.path { r.chats.push(i); known = true } }
+        if !known { all.push(Row { path: c.path.clone(), chats: [i] }) }
+    }
+    if !d.archived {
+        for k in 0..d.recent.len() { let p = d.recent[k].clone(); if !chat.loose(p) && !all.any({ r => r.path == p }) { all.push(Row { path: p, recent: .Some(k) }) } }
+        for p in d.projects { if p.pinned && !all.any({ r => r.path == p.path }) { all.push(Row { path: p.path.clone() }) } }
+    }
+    let out: Vec<Row> = []
+    for p in d.projects { if p.pinned { for r in all { if r.path == p.path { out.push(r.clone()) } } } }
+    for r in all { if !pinned(d, r.path) { out.push(r.clone()) } }
+    out
+}
+
+test "un projet épinglé reste en tête, même sans fil, et garde le nom qu'on lui donne" {
+    let d = desk.Desk.new()
+    for (path, archived) in [("/a", false), ("/b", false), ("/a", false), ("/c", true)] { d.chats.push(chat.open(vault.Entry { path: path.clone(), meta: vault.Meta { archived } })) }
+    d.recent = ["/b", "/d"]
+    let order = rows(d)
+    assert order.len() == 3 && order[0].path == "/a" && order[0].chats == [2, 0] && order[1].path == "/b" && order[2].recent == .Some(1)
+    d.projects = [vault.Project { path: "/e", pinned: true }, vault.Project { path: "/b", name: "Boutique", pinned: true }, vault.Project { path: "/a", name: "Atelier" }]
+    let next = rows(d)
+    assert next.len() == 4 && next[0].path == "/e" && next[0].chats.len() == 0 && next[1].path == "/b" && next[2].path == "/a" && next[3].path == "/d"
+    assert name(d, "/b") == "Boutique" && name(d, "/d") == "d" && pinned(d, "/e") && !pinned(d, "/a")
+    d.archived = true
+    assert rows(d).len() == 1 && rows(d)[0].path == "/c"
+}

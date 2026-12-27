@@ -1,0 +1,239 @@
+/// Les logos : quelle marque pour un modèle, un fournisseur, un service, un site ou un fichier.
+/// Un nom venu de l'extérieur ne sert jamais de chemin : il désigne une icône connue, ou aucune.
+namespace marques
+
+@derive(Copy, Eq) pub struct Mark { pub icon: u32, pub ink: u32 }
+
+pub fn brand(k: u32) -> Mark {
+    let ink = match k {
+        icones.CLAUDE => look.CLAUDE
+        icones.OPENAI | icones.XAI | icones.GROK | icones.ANTHROPIC | icones.GITHUB | icones.GITHUBCOPILOT | icones.OLLAMA => 0xe3e3e5ff
+        icones.MISTRAL => 0xff9958ff
+        icones.DEEPSEEK => 0x5f7affff
+        icones.META | icones.GEMMA => 0x799dffff
+        // Son bleu, plus clair : l'exact se lit mal sur un fond sombre.
+        icones.QWEN => 0x5b74ffff
+        icones.GROQ => 0xff5a26ff
+        icones.CLOUDFLARE | icones.WORKERSAI => 0xf6821fff
+        icones.CEREBRAS => 0xf15a29ff
+        icones.OPENROUTER => 0xc8ff66ff
+        icones.HUGGINGFACE => 0xffd871ff
+        icones.NVIDIA => 0x9bd942ff
+        icones.MINIMAX => 0xff769eff
+        _ => 0xccd3dbff
+    }
+    Mark { icon: k, ink }
+}
+
+const KEPT: [(str, u32); 9] = [
+    ("claude", icones.CLAUDE), ("openai", icones.OPENAI), ("gemini", icones.GEMINI), ("grok", icones.GROK), ("deepseek", icones.DEEPSEEK),
+    ("mistral", icones.MISTRAL), ("qwen", icones.QWEN), ("kimi", icones.KIMI), ("meta", icones.META),
+]
+
+/// Une marque enregistrée par l'application. Tout autre texte prend l'icône neutre.
+pub fn known(id: str) -> Mark {
+    for (name, k) in KEPT { if name == id { return brand(k) } }
+    Mark { icon: icones.GLYPH, ink: look.FROST }
+}
+
+/// Le nom sous lequel une marque est enregistrée.
+pub fn key(icon: u32) -> str {
+    for (name, k) in KEPT { if k == icon { return name.clone() } }
+    ""
+}
+
+pub fn provider(id: str, local: bool) -> Mark {
+    let k = icones.provider(id.lower())
+    brand(if k != 0 { k } else if local { icones.MONITOR } else { icones.CHIP })
+}
+
+pub fn service(id: str) -> Mark {
+    let k = id.lower()
+    for lead in ["mcp:", "@modelcontextprotocol/server-", "mcp-server-"] { if k.starts_with(lead) { k = k[lead.len()..].clone() } }
+    let found = icones.service(k)
+    brand(if found != 0 { found } else { icones.MCP })
+}
+
+/// Les sites dont le logo est dans l'application. Le domaine exact seulement : une adresse qui
+/// lui ressemble ne doit pas emprunter son logo.
+pub fn site(host: str) -> Option<Mark> {
+    let h: view str = if host.starts_with("www.") { host[4..] } else { host }
+    let k = match h {
+        "github.com" | "gist.github.com" | "docs.github.com" | "raw.githubusercontent.com" => icones.GITHUB
+        "gitlab.com" => icones.GITLAB
+        "openai.com" | "platform.openai.com" | "chatgpt.com" => icones.OPENAI
+        "claude.ai" | "claude.com" | "code.claude.com" => icones.CLAUDE
+        "anthropic.com" | "docs.anthropic.com" | "console.anthropic.com" => icones.ANTHROPIC
+        "vercel.com" => icones.VERCEL
+        "notion.so" | "notion.com" => icones.NOTION
+        "linear.app" => icones.LINEAR
+        "figma.com" => icones.FIGMA
+        "ollama.com" => icones.OLLAMA
+        "openrouter.ai" => icones.OPENROUTER
+        "x.ai" => icones.XAI
+        "resend.com" => icones.RESEND
+        "railway.com" => icones.RAILWAY
+        "expo.dev" => icones.EXPO
+        "stripe.com" | "docs.stripe.com" => icones.STRIPE
+        "supabase.com" => icones.SUPABASE
+        "discord.com" | "discord.gg" => icones.DISCORD
+        _ => 0
+    }
+    if k == 0 { return .None }
+    let (back, _, _) = icones.palette(k)
+    let light = std.num.max<u32>((back >> 16) & 255, std.num.max<u32>((back >> 8) & 255, back & 255))
+    .Some(Mark { icon: k, ink: if light > 150 { (back << 8) | 255 } else { 0xe9e9ebff } })
+}
+
+/// La famille d'un modèle d'après son nom, ou 0.
+pub fn family(raw: str) -> u32 {
+    let lower = raw.lower()
+    let from: u64 = 0
+    for i in 0..lower.len() { if lower.byte(i) == '/' { from = i + 1 } }
+    let word = ""
+    for i in from..lower.len() + 1 {
+        let c = if i < lower.len() { lower.byte(i) } else { ' ' }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { word.push(lower[i..i + 1]); continue }
+        let k = match word {
+            "claude" | "opus" | "haiku" | "sonnet" => icones.CLAUDE
+            "gpt" | "chatgpt" | "codex" | "o1" | "o3" | "o4" | "dall" => icones.OPENAI
+            "gemini" => icones.GEMINI
+            "gemma" => icones.GEMMA
+            "grok" => icones.GROK
+            "deepseek" => icones.DEEPSEEK
+            "llama" => icones.META
+            "mistral" | "codestral" | "magistral" | "ministral" | "devstral" | "pixtral" => icones.MISTRAL
+            "qwen" | "qwen2" | "qwen3" | "qwen3coder" => icones.QWEN
+            "kimi" => icones.KIMI
+            "glm" => icones.ZAI
+            "minimax" => icones.MINIMAX
+            "mimo" => icones.XIAOMIMIMO
+            "command" => icones.COHERE
+            "nova" => icones.BEDROCK
+            "nemotron" => icones.NVIDIA
+            "sonar" => icones.PERPLEXITY
+            "phi" => icones.MICROSOFT
+            _ => 0
+        }
+        if k != 0 { return k }
+        word = ""
+    }
+    0
+}
+
+/// La famille du modèle avant celle de sa passerelle. Un ancien agent ne donne qu'une étiquette
+/// comme « Claude Opus (anthropic) ».
+pub fn model(name: str, value: str, meta_name: str = "", meta_id: str = "", meta_provider: str = "") -> Mark {
+    let label = name.clone()
+    let hint = ""
+    if name.ends_with(")") {
+        let bare: str = name[..name.len() - 1].clone()
+        let parts = bare.split(" (")
+        if parts.len() > 1 {
+            hint = parts[parts.len() - 1].clone()
+            label = name[..name.len() - hint.len() - 3].clone()
+        }
+    }
+    let k = family(meta_name)
+    if k == 0 { k = family(label) }
+    if k == 0 { k = family(meta_id) }
+    if k == 0 { k = family(value) }
+    if k == 0 { k = icones.provider(meta_provider) }
+    if k == 0 { k = icones.provider(hint) }
+    brand(if k != 0 { k } else { icones.MODEL7 })
+}
+
+pub fn effort(v: str) -> Mark {
+    let icon = match v {
+        "off" => icones.BLOCK
+        "minimal" | "low" => icones.EFFORT_LOW
+        "medium" => icones.EFFORT_MID
+        "high" => icones.EFFORT_HIGH
+        "max" | "xhigh" => icones.BOLT
+        _ => icones.EFFORT
+    }
+    Mark { icon, ink: 0xc5c8cfff }
+}
+
+pub fn skill(v: str) -> Mark {
+    let bare = if v.starts_with("/") { v[1..].lower() } else { v.lower() }
+    match bare {
+        "mcp" => Mark { icon: icones.MCP, ink: 0xb4bdffff }
+        "goal" => Mark { icon: icones.GOAL, ink: 0xe7b681ff }
+        "attach-image" | "image" => Mark { icon: icones.IMAGE, ink: 0x8dd3b7ff }
+        "review" | "review-code" | "revue-code" => Mark { icon: icones.DIFF, ink: look.ICE }
+        "git" | "commit" => Mark { icon: icones.GIT, ink: 0xf48e6fff }
+        "help" | "docs" => Mark { icon: icones.BOOK, ink: look.ICE }
+        "compact" => Mark { icon: icones.LAYERS, ink: look.ICE }
+        "model" => Mark { icon: icones.MODEL7, ink: look.ICE }
+        "clear" | "reset" => Mark { icon: icones.REFRESH6, ink: look.DIM }
+        _ => if v.starts_with("/") { Mark { icon: icones.SLASH, ink: 0xabe3faff } } else { Mark { icon: icones.SKILL7, ink: 0xc9aeffff } }
+    }
+}
+
+pub fn file(name: str) -> Mark {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' { from = i + 1 } }
+    let base = name[from..].lower()
+    let ix = icones.names(base)
+    if ix is .None { ix = by_ending(base, false) }
+    if ix is .None { ix = icones.langnames(base) }
+    if ix is .None { ix = by_ending(base, true) }
+    let (icon, tint) = icones.FILES[ix ?? icones.PLAIN]
+    Mark { icon, ink: ((if tint == 0x6d8086 { 0xa4b6bd } else { tint }) << 8) | 255 }
+}
+
+/// La plus longue extension d'abord : « d.ts » avant « ts ».
+priv fn by_ending(base: str, lang: bool) -> Option<u64> {
+    for i in 0..base.len() {
+        if base.byte(i) != '.' { continue }
+        let end: view str = base[i + 1..]
+        let found = if lang { icones.langexts(end) } else { icones.exts(end) }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+pub fn language(lang: str) -> Mark {
+    let l = lang.lower()
+    if l == "" { return Mark { icon: icones.CODE6, ink: look.DIM } }
+    let ext = match l {
+        "rust" => "rs"
+        "python" | "python3" => "py"
+        "javascript" => "js"
+        "typescript" => "ts"
+        "ruby" => "rb"
+        "markdown" => "md"
+        "shell" | "bash" | "zsh" => "sh"
+        "c++" => "cpp"
+        "csharp" => "cs"
+        _ => l.clone()
+    }
+    file("code.$ext")
+}
+
+/// La couleur de l'orbe quand ce modèle travaille.
+pub fn tint(icon: u32) -> u32 {
+    match icon {
+        icones.CLAUDE => 0xe88a68ff
+        icones.OPENAI => 0x83dcc0ff
+        icones.GEMINI => 0x82a8ffff
+        icones.GROK => 0xdcdce2ff
+        _ => look.ICE
+    }
+}
+
+test "la famille vient du nom, sans se tromper sur un mot qui la contient" {
+    assert family("claude-opus-5-6") == icones.CLAUDE && family("openai/gpt-6") == icones.OPENAI
+    assert family("google/gemini-3-pro") == icones.GEMINI && family("opusculus") == 0
+    assert model("Truc (openrouter)", "truc").icon == icones.OPENROUTER
+    assert model("Claude Haiku 5.5 (anthropic)", "x").icon == icones.CLAUDE
+}
+
+test "les fichiers ont l'icone de leur langage" {
+    assert file("src/main.rs").icon == icones.FILES[icones.langexts("rs") ?? 0].0 && icones.exts("rs") is .None
+    assert file("a/b/Dockerfile") != file("a/b/inconnu.zzz")
+    assert language("rust") == file("x.rs") && language("").icon == icones.CODE6
+    assert site("github.com") is .Some(m) && m.icon == icones.GITHUB
+    assert site("github.com.pirate.net") is .None
+}

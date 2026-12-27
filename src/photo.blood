@@ -1,0 +1,182 @@
+/// Les images à l'écran : logos en couleurs, fond de la fenêtre, pièces jointes. Une vue demande
+/// une image à sa taille ; elle arrive à l'image suivante, une fois décodée et envoyée à la carte.
+namespace photo
+
+@derive(Eq)
+pub enum Want {
+    /// Une case de `Marques.png`, à partir de 1.
+    Brand(u32)
+    /// Un fichier livré avec l'application.
+    Asset(str)
+    /// Un fichier de l'utilisateur, réduit pour tenir dans la taille demandée.
+    File(str)
+    /// Le même, à 39 % sur la nuit de l'introduction.
+    Night(str)
+}
+
+/// Le logo d'un site : demandé, en route, prêt ou introuvable.
+@derive(Copy, Eq) pub enum Logo { Wanted, Coming, Ready, Missing }
+pub struct Site { pub host: str, pub state: Logo }
+
+@derive(Copy, Eq) enum State { Waiting, Shown, Broken }
+
+struct Shot { key: u64, want: Want, px: u32, id: u32 = 0, w: u32 = 0, h: u32 = 0, used: u64 = 0, state: State = .Waiting, dark: bool = false }
+
+pub struct Store {
+    shots: Vec<Shot> = []
+    sheet: Option<image.Image> = .None
+    /// Une vue attend une image.
+    pub hungry: bool = false
+    pub turn: u64 = 0
+    /// Les logos des sites, gardés dans ce dossier.
+    pub sites: Vec<Site> = []
+    pub folder: str = ""
+    /// Le message s'écrit encore : le nom d'un site peut être incomplet.
+    pub writing: bool = false
+}
+
+/// La fenêtre garde 256 images ; on en laisse aux surfaces du système.
+const MOST: u64 = 230
+
+priv fn key_of(want: Want, px: u32) -> u64 {
+    match want {
+        .Brand(n) => toile.name("marque", n.to_u64() * 4096 + px.to_u64())
+        .Asset(name) => toile.name(name, px.to_u64() + 1)
+        .File(path) => toile.name(path, px.to_u64() + 2)
+        .Night(path) => toile.name(path, px.to_u64() + 3)
+    }
+}
+
+/// L'image pour un carré de `px` pixels, ou 0 tant qu'elle n'est pas prête.
+pub fn Store.ask(mut s: Store, want: Want, px: u32) -> u32 {
+    let key = key_of(want, px)
+    for x in mut s.shots {
+        if x.key != key { continue }
+        x.used = s.turn
+        return x.id
+    }
+    s.shots.push(Shot { key, want: want.clone(), px, used: s.turn })
+    s.hungry = true
+    0
+}
+
+/// Le logo d'un site, et s'il faut une plaque claire derrière. `sure` permet une seule demande au site
+/// quand il n'est pas encore connu.
+pub fn Store.site(mut s: Store, host: str, sure: bool) -> Option<(u32, u32, u32, bool)> {
+    for x in s.sites {
+        if x.host != host { continue }
+        if x.state != .Ready { return .None }
+        let want = Want.File("${s.folder}/$host.png")
+        let id = s.ask(want, 32)
+        if id == 0 { return .None }
+        let key = key_of(want, 32)
+        for q in s.shots { if q.key == key { return .Some((id, q.w, q.h, q.dark)) } }
+        return .None
+    }
+    if sure && s.sites.len() < 400 { s.sites.push(Site { host: host.clone(), state: .Wanted }) }
+    .None
+}
+
+/// Un dessin sombre, prévu pour une page blanche.
+priv fn dark(p: [u8]) -> bool {
+    let sum: u64 = 0
+    let seen: u64 = 0
+    let all = p.len() / 4
+    for k in 0..all {
+        if p[k * 4 + 3] <= 100 { continue }
+        seen += 1
+        sum += std.num.max<u8>(std.num.max<u8>(p[k * 4], p[k * 4 + 1]), p[k * 4 + 2]).to_u64()
+    }
+    seen > 0 && seen < all * 97 / 100 && sum / seen < 90
+}
+
+/// Les vraies dimensions d'une image déjà prête.
+pub fn Store.size(s: Store, want: Want, px: u32) -> Option<(u32, u32)> {
+    let key = key_of(want, px)
+    for x in s.shots { if x.key == key && x.state == .Shown { return .Some((x.w, x.h)) } }
+    .None
+}
+
+pub fn Store.broken(s: Store, want: Want, px: u32) -> bool {
+    let key = key_of(want, px)
+    for x in s.shots { if x.key == key { return x.state == .Broken } }
+    false
+}
+
+priv fn load(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    image.decode(bytes, image.Caps.default())?
+}
+
+/// Réduit à la boîte demandée, sans jamais agrandir.
+priv fn fitted(move src: image.Image, px: u32) -> image.Image fails { image.Error } {
+    let long = std.num.max<u32>(src.w, src.h)
+    if long <= px || px == 0 { return move src }
+    let w = std.num.max<u32>((src.w.to_u64() * px.to_u64() / long.to_u64()).to_u32(), 1)
+    let h = std.num.max<u32>((src.h.to_u64() * px.to_u64() / long.to_u64()).to_u32(), 1)
+    image.resample(src, w, h, .Lanczos)?
+}
+
+priv fn brand(mut s: Store, slot: u32, px: u32, dir: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if s.sheet is .None { s.sheet = .Some(load("$dir/Marques.png")?) }
+    let .Some(sheet) = s.sheet else { fail image.Error.Malformed }
+    let cell = icones.CELL
+    let x = (slot - 1).to_u64() % icones.COLS * cell
+    let y = (slot - 1).to_u64() / icones.COLS * cell
+    let pixels: Vec<u8> = Vec.with_capacity(cell * cell * 4)
+    for row in 0..cell {
+        let at = ((y + row) * sheet.w.to_u64() + x) * 4
+        for b in sheet.pixels.view_of()[at..at + cell * 4] { pixels.push(b) }
+    }
+    let one = image.Image { w: cell.to_u32(), h: cell.to_u32(), pixels: move pixels }
+    if px >= cell.to_u32() { return move one }
+    image.resample(one, px, px, .Lanczos)?
+}
+
+/// Décode ce qui est attendu et le confie à la fenêtre. Vrai si une image vient d'arriver.
+pub fn Store.serve(mut s: Store, mut w: ui.Window, dir: str) -> bool needs { ui.WindowHost, std.sys.Fs, natif.Mac } {
+    if !s.hungry { return false }
+    s.hungry = false
+    let got = false
+    for i in 0..s.shots.len() {
+        if s.shots[i].state != .Waiting { continue }
+        let px = s.shots[i].px
+        let want = s.shots[i].want.clone()
+        let made: Option<image.Image> = try {
+            match want {
+                .Brand(n) => brand(mut s, n, px, dir)?
+                .Asset(name) => fitted(load("$dir/$name")?, px)?
+                .File(path) => { let got = natif.picture(path, px); let .Some(p) = move got else { fail image.Error.Malformed }; let (w, h, pixels) = move p; image.Image { w, h, pixels: move pixels } }
+                .Night(path) => {
+                    let got = natif.picture(path, px)
+                    let .Some(p) = move got else { fail image.Error.Malformed }
+                    let (w, h, pixels) = move p
+                    for k in 0..pixels.len() / 4 { for c in 0..3u64 { pixels[k * 4 + c] = ((pixels[k * 4 + c].to_u32() * 39 + (if c == 2 { 27u32 } else { 26 }) * 61 + 50) / 100).to_u8() } }
+                    image.Image { w, h, pixels: move pixels }
+                }
+            }
+        }
+        if made is .Some(img) {
+            let id = w.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            s.shots[i].id = id.raw
+            s.shots[i].w = img.w
+            s.shots[i].h = img.h
+            s.shots[i].dark = px == 32 && dark(img.pixels.view_of())
+            s.shots[i].state = if id.raw == 0 { .Broken } else { .Shown }
+        } else { s.shots[i].state = .Broken }
+        got = true
+    }
+    trim(mut s, mut w)
+    got
+}
+
+/// Rend les images que plus rien ne montre.
+priv fn trim(mut s: Store, mut w: ui.Window) needs { ui.WindowHost } {
+    while s.shots.len() > MOST {
+        let oldest: u64 = 0
+        for i in 0..s.shots.len() { if s.shots[i].used < s.shots[oldest].used { oldest = i } }
+        if s.shots[oldest].used + 2 >= s.turn { return }
+        if s.shots[oldest].id != 0 { w.release_image(ui.ImageId { raw: s.shots[oldest].id }) }
+        let _ = try s.shots.swap_remove(oldest)
+    }
+}

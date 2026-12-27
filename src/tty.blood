@@ -1,0 +1,160 @@
+/// Un terminal : le shell d'un fil dans son dossier, ou le serveur d'un projet. Lancé seulement à la demande.
+namespace tty
+
+const SIZE: f32 = 12.0
+const LEAD: f32 = 18.0
+/// Largeur d'un caractère de Menlo, par point de corps.
+const CELL: f32 = 7.224609
+const BACK: u32 = 0x0d1116ff
+const TEXT: u32 = 0xdedee3ff
+
+pub struct Shell {
+    pub link: pipe.Link
+    grid: vt.Terminal
+    shot: vt.Snapshot
+    pub ended: bool = false
+    /// Saisie refusée : trop longue.
+    pub full: bool = false
+    turn: f32 = 0.0
+    cols: u64 = 60
+    rows: u64 = 12
+}
+
+/// Un shell dans `dir`, ou la seule commande `command`.
+pub fn start(dir: str, vars: Vec<str>, command: str = "", rows: u64 = 12, cols: u64 = 60) -> Shell needs { natif.Mac, std.os.Libc } {
+    let env = vars.clone()
+    env.retain { v => !v.starts_with("TERM") && !v.starts_with("COLORTERM=") }
+    env.push("TERM=xterm-256color")
+    env.push("COLORTERM=truecolor")
+    env.push("TERM_PROGRAM=Unharnessed")
+    let s = Shell { link: pipe.Link.none(), grid: vt.Terminal.new(rows, cols), shot: vt.Snapshot.empty(), rows, cols }
+    let got = natif.shell(dir, command, env, rows, cols)
+    match move got { .Some(l) => s.link = move l, .None => { s.ended = true; s.grid.feed_str("\r\nLe terminal ne démarre pas.\r\n") } }
+    vt.build_snapshot_into(s.grid, mut s.shot)
+    s
+}
+
+pub fn Shell.running(s: Shell) -> bool { !s.ended }
+
+/// Lit ce que le shell a écrit, et le rend tel quel.
+pub fn Shell.pump(mut s: Shell) -> Vec<u8> needs { std.os.FdAtSys, std.os.Libc, std.sys.ProcSys } {
+    if s.ended { return [] }
+    let open = s.link.pump()
+    let data = s.link.take()
+    if data.len() > 0 { s.grid.feed(data.view_of()) }
+    let events: Vec<vt.Event> = []
+    s.grid.drain_events(mut events)
+    for e in events { if e is .Reply(b) { s.link.send(b.view_of()) } }
+    if !open { s.link.close(); s.ended = true }
+    if data.len() == 0 && open { return data }
+    vt.build_snapshot_into(s.grid, mut s.shot)
+    s.grid.clear_dirty()
+    data
+}
+
+priv fn send(mut s: Shell, bytes: [u8]) needs { std.os.FdAtSys, std.os.Libc } {
+    s.grid.scroll(.Bottom)
+    s.full = false
+    s.link.send(bytes)
+    vt.build_snapshot_into(s.grid, mut s.shot)
+}
+
+/// Une touche. Faux quand elle appartient à l'application : ⌘ ne veut rien dire pour un shell, et
+/// ⌃ ` le referme.
+pub fn Shell.key(mut s: Shell, k: ui.KeyIn, m: ui.Mods) -> bool needs { std.os.FdAtSys, std.os.Libc } {
+    if m.cmd || (m.ctrl && k is .Char { ch } && ch == '`') { return false }
+    if s.ended { return true }
+    let key: vt.Key = match k {
+        .Enter => .Enter, .Tab => .Tab, .Backspace => .Backspace, .Escape => .Escape, .Delete => .Delete, .Insert => .Insert
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .Space => .Char(32), .F { n } => .F(n), .Hotkey { .. } => return true
+        .Char { ch } => { if !m.ctrl && !m.opt { return true }; .Char(ch) }
+    }
+    let out = std.bytes.Bytes.new()
+    let text = if k is .Space { " " } else { "" }
+    vt.encode_key_into(vt.KeyEvent { key, mods: vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl }, text }, vt.KeyEncodeConfig { modes: s.grid.modes(), kitty: s.grid.kitty_flags(), option_as_alt: .None }, mut out)
+    send(mut s, out.view_of())
+    true
+}
+
+/// Ce que le clavier écrit, accents et touches mortes compris.
+pub fn Shell.typed(mut s: Shell, text: str) needs { std.os.FdAtSys, std.os.Libc } { if !s.ended { send(mut s, std.bytes.of_str(text)) } }
+
+pub fn Shell.paste(mut s: Shell, text: str) needs { std.os.FdAtSys, std.os.Libc } {
+    if s.ended || text == "" { return }
+    if text.len() > 65536 { s.full = true; return }
+    let out = std.bytes.Bytes.new()
+    vt.encode_paste_into(text, s.grid.modes().bracketed_paste, mut out)
+    send(mut s, out.view_of())
+}
+
+pub fn Shell.wheel(mut s: Shell, dy: f32) {
+    s.turn -= dy
+    let n = (s.turn / LEAD).to_i64()
+    if n == 0 { return }
+    s.turn -= n.to_f32() * LEAD
+    s.grid.scroll(.Delta(n))
+    vt.build_snapshot_into(s.grid, mut s.shot)
+}
+
+/// Donne au shell la taille de sa fenêtre.
+pub fn Shell.fit(mut s: Shell, w: f32, h: f32) -> bool needs { natif.Mac } {
+    let cols = std.num.clamp<f32>(w / CELL, 10.0, 512.0).to_u64()
+    let rows = std.num.clamp<f32>(h / LEAD, 2.0, 128.0).to_u64()
+    if cols == s.cols && rows == s.rows { return false }
+    s.cols = cols
+    s.rows = rows
+    s.grid.resize(rows, cols)
+    if s.link.is_open() { let _ = natif.Mac.pty_size(s.link.read, rows.to_i32(), cols.to_i32()) }
+    vt.build_snapshot_into(s.grid, mut s.shot)
+    true
+}
+
+/// Le texte visible, sans les espaces de fin.
+pub fn Shell.screen(s: Shell) -> str {
+    let out: Vec<str> = []
+    for r in 0..s.rows { out.push(s.grid.row_text(r).trim_end()) }
+    std.text.join(out, "\n").trim_end()
+}
+
+pub fn Shell.close(mut s: Shell) needs { std.os.Libc, std.sys.ProcSys } { s.link.close(); s.ended = true }
+
+const NAMED: [u32; 16] = [0x0e1115ff, 0xf09a99ff, 0x90dcb9ff, 0xecc087ff, 0x94baffff, 0xd5a9efff, 0x86defcff, 0xdddddfff, 0x8c8c95ff, 0xffacabff, 0xa0eac9ff, 0xffd69aff, 0xb2caffff, 0xe2befaff, 0xa3e7ffff, 0xffffffff]
+
+priv fn ink(c: vt.Color, default: u32) -> u32 {
+    match c {
+        .Default => default
+        .Rgb { r, g, b } => (r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | 255
+        .Indexed(i) => {
+            if i < 16 { return NAMED[i.to_u64()] }
+            if i >= 232 { return (8 + (i.to_u32() - 232) * 10) * 0x1010100 | 255 }
+            let v = i.to_u32() - 16
+            (level(v / 36) << 24) | (level(v / 6 % 6) << 16) | (level(v % 6) << 8) | 255
+        }
+    }
+}
+priv fn level(n: u32) -> u32 { if n == 0 { 0 } else { 55 + 40 * n } }
+
+pub fn Shell.paint(s: Shell, at: ui.Rect, focused: bool, mut b: toile.Brush) {
+    let old = b.enclose(at)
+    for r in 0..s.shot.rows.len() {
+        let row: view vt.RowSnapshot = s.shot.rows[r]
+        let y = at.y + r.to_f32() * LEAD
+        for p in row.bg_spans { b.plate(at.x + p.start_col.to_f32() * CELL, y, (p.end_col - p.start_col).to_f32() * CELL, LEAD, ink(p.color, BACK)) }
+        for c in row.runs {
+            let x = at.x + c.start_col.to_f32() * CELL
+            let fg = ink(c.style.fg.to_color(), TEXT)
+            if (c.style.attrs & vt.ATTR_REVERSE) != 0 {
+                let bg = ink(c.style.bg.to_color(), BACK)
+                b.plate(x, y, (c.end_col - c.start_col).to_f32() * CELL, LEAD, fg)
+                fg = bg
+            }
+            if (c.style.attrs & vt.ATTR_HIDDEN) != 0 || c.text.trim() == "" { continue }
+            if (c.style.attrs & vt.ATTR_DIM) != 0 { fg = toile.blend(BACK, fg, 0.6) }
+            b.word(c.text, x, y, LEAD, (c.end_col - c.start_col).to_f32() * CELL, SIZE, look.FACE_MENLO, fg)
+            if !(c.style.underline is .None) { b.plate(x, y + LEAD - 3.0, (c.end_col - c.start_col).to_f32() * CELL, 1.0, fg) }
+        }
+    }
+    if focused && !s.ended && s.shot.cursor is .Visible { row, col, .. } { b.plate(at.x + col.to_f32() * CELL, at.y + row.to_f32() * LEAD, 2.0, LEAD, look.ICE) }
+    b.clip = old
+}

@@ -1,0 +1,101 @@
+namespace draft
+
+priv fn typed(text: str) -> Draft {
+    let d = Draft.from("")
+    for c in text.chars() { d.insert(std.text.from_scalar(c)) }
+    d
+}
+
+test "la frappe s'annule par mots, puis se rétablit" {
+    let d = typed("un été")
+    assert d.text == "un été" && d.caret == d.text.len()
+    assert d.undo() && d.text == "un "
+    assert d.undo() && d.text == "un"
+    assert d.undo() && d.text == "" && !d.undo()
+    assert d.redo() && d.redo() && d.redo() && d.text == "un été" && !d.redo()
+}
+
+test "effacer enlève un caractère entier, un mot, ou la sélection" {
+    let d = Draft.from("été 👩‍👩‍👧 fin")
+    d.erase(.Word, false)
+    assert d.text == "été 👩‍👩‍👧 "
+    d.erase(.Grapheme, false)
+    d.erase(.Grapheme, false)
+    assert d.text == "été "
+    d.all()
+    assert d.selected() == "été "
+    d.erase(.Grapheme, true)
+    assert d.is_empty()
+}
+
+test "effacer au début d'une ligne la joint à la précédente" {
+    let d = Draft.from("a\nb")
+    d.go(.Line, false, false)
+    assert d.caret == 2
+    d.erase(.Line, false)
+    assert d.text == "ab" && d.caret == 1
+}
+
+test "une composition se voit sans être écrite" {
+    provide { prose.Ruler.Even } {
+        let d = Draft.from("for")
+        d.mark = "^"
+        d.layout(200.0)
+        assert d.shown() == "for^" && d.text == "for" && d.shade.len() == 1
+        d.insert("êt")
+        assert d.text == "forêt" && d.mark == ""
+    }
+}
+
+test "monter et descendre gardent la colonne, même à travers une ligne courte" {
+    provide { prose.Ruler.Even } {
+        let d = Draft.from("abcdef\nx\nabcdef")
+        d.layout(500.0)
+        assert d.rows.len() == 3
+        d.go(.Grapheme, false, false)
+        d.layout(500.0)
+        d.vertical(false, false)
+        assert d.caret == 8
+        d.layout(500.0)
+        d.vertical(false, false)
+        assert d.caret == 5
+        d.vertical(false, false)
+        assert d.caret == 0
+    }
+}
+
+test "un double clic prend le mot, un triple clic la ligne" {
+    provide { prose.Ruler.Even } {
+        let d = Draft.from("un deux\ntrois")
+        d.layout(500.0)
+        d.point(5.0 * SIZE * 0.5, 4.0, false, 2)
+        assert d.selected() == "deux"
+        d.point(5.0 * SIZE * 0.5, 4.0, false, 3)
+        assert d.selected() == "un deux"
+    }
+}
+
+test "rien ne casse, quelles que soient les touches" (seed: u64, mut random: std.Tape) {
+    provide { prose.Ruler.Even } {
+        let d = Draft.from("")
+        let bits = ["a", "é", " ", "\n", "👩‍👩‍👧", "mot", "\r\n"]
+        for _ in 0..random.pick(60) {
+            let unit: ui.CaretUnit = match random.pick(3) { 0 => .Grapheme, 1 => .Word, _ => .Line }
+            match random.pick(9) {
+                0 | 1 | 2 => d.insert(bits[random.pick(bits.len())])
+                3 => d.erase(unit, random.pick(2) == 1)
+                4 => d.go(unit, random.pick(2) == 1, random.pick(2) == 1)
+                5 => { let _ = d.undo() }
+                6 => { let _ = d.redo() }
+                7 => { d.layout(60.0); d.vertical(random.pick(2) == 1, random.pick(2) == 1) }
+                _ => { d.layout(60.0); d.point(random.pick(80).to_f32(), random.pick(90).to_f32(), random.pick(2) == 1, 1) }
+            }
+            assert d.caret <= d.text.len() && d.anchor <= d.text.len()
+            assert d.text.is_char_boundary(d.caret) && d.text.is_char_boundary(d.anchor)
+            d.layout(60.0)
+            assert d.rows.len() > 0 && d.rows[d.rows.len() - 1].to == d.text.len()
+        }
+        while d.undo() {}
+        assert d.text == ""
+    }
+}

@@ -1,0 +1,347 @@
+/// Les modèles du CLI, rangés par famille, avec l'effort du modèle actif. Un seul catalogue réunit
+/// tous les comptes connectés.
+namespace modeles
+
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub provider: str
+    pub mark: marques.Mark
+    pub favorite: bool = false
+    /// « opus » dans « Claude Opus 5.6 ».
+    line: str
+    version: f64
+    /// Le plus récent de sa gamme, dans la génération actuelle de sa famille.
+    pub recent: bool = false
+}
+
+/// Les favoris, et le dernier catalogue vu : il sert aux réglages avant tout fil ouvert.
+pub struct Library { pub favorites: Vec<str> = [], pub catalog: Vec<acp.Choice> = [] }
+
+/// « Claude Opus 4.5 (latest) (anthropic) » : le nom, puis le fournisseur.
+pub fn split(full: str) -> (str, str) {
+    let name = full.replace(" (latest)", "")
+    if !name.ends_with(")") { return (name, "") }
+    let cut = std.text.rfind(name, " (") ?? 0
+    if cut == 0 { return (name, "") }
+    (name[..cut].clone(), name[cut + 2..name.len() - 1].clone())
+}
+/// Sans sa famille : l'icône la dit déjà.
+pub fn short(name: str) -> str { let (bare, _) = split(name); if bare.starts_with("Claude ") { bare[7..].clone() } else { bare } }
+
+pub fn family(icon: u32) -> str {
+    match icon {
+        icones.CLAUDE => "Claude", icones.OPENAI => "GPT", icones.GEMINI => "Gemini", icones.GROK => "Grok", icones.DEEPSEEK => "DeepSeek", icones.MODEL7 => "Autres modèles"
+        icones.MISTRAL => "Mistral", icones.QWEN => "Qwen", icones.KIMI => "Kimi", icones.META => "Meta", icones.ZAI => "Zai", icones.MINIMAX => "Minimax"
+        _ => "Autres"
+    }
+}
+priv fn rank(icon: u32) -> u64 { if icon == icones.CLAUDE { 0 } else if icon == icones.OPENAI { 1 } else if icon == icones.GEMINI { 2 } else if icon == icones.GROK { 3 } else if icon == icones.MODEL7 { 99 } else { 9 } }
+
+pub fn effort(v: str) -> str {
+    match v {
+        "off" => "Désactivé", "none" => "Désactivé", "minimal" => "Minimal", "low" => "Faible", "medium" => "Moyen", "high" => "Élevé", "xhigh" => "Très élevé", "max" => "Max", "ultra" => "Ultra", "persistent" => "Continu", "default" => "Auto"
+        _ => v.clone()
+    }
+}
+
+/// Le premier nombre d'un nom est sa version : 4.20 vaut 4.2, donc avant 4.3.
+priv fn version(name: str) -> (str, f64) {
+    let found: f64 = -1.0
+    let words: Vec<str> = []
+    for w in name.lower().replace("-", " ").split(" ") {
+        let n = std.num.parse_f64(w) ?? -1.0
+        if found < 0.0 && n >= 0.0 { found = n } else if w != "" { words.push(w.clone()) }
+    }
+    (std.text.join(words, " "), if found < 0.0 { 0.0 } else { found })
+}
+
+/// Un modèle nommé par sa date, comme `claude-opus-4-5-20251101`.
+priv fn dated(value: str) -> bool {
+    let id = value.replace("\"", "").replace("]", "")
+    let parts = id.split("-")
+    let last = parts[parts.len() - 1]
+    if last.len() != 8 { return false }
+    for i in 0..8u64 { if last.byte(i) < '0' || last.byte(i) > '9' { return false } }
+    true
+}
+
+/// Des familles dans un ordre stable, les modèles récents d'abord, puis par version.
+pub fn sort(l: Library) -> Vec<Model> {
+    let out: Vec<Model> = []
+    for c in l.catalog {
+        let (name, provider) = split(c.name)
+        // Le même modèle est parfois listé deux fois : par son nom, puis par sa date.
+        if dated(c.value) && l.catalog.any({ o => { let (n, p) = split(o.name); !dated(o.value) && n == name && p == provider } }) { continue }
+        let (line, version) = version(name)
+        out.push(Model { id: c.value.clone(), mark: marques.model(c.name, c.value, c.model, c.id, c.provider), name, provider, favorite: l.favorites.contains(c.value), line, version })
+    }
+    for i in 0..out.len() {
+        let top: f64 = 0.0
+        let line: f64 = 0.0
+        for m in out {
+            if m.mark.icon != out[i].mark.icon { continue }
+            if m.version > top { top = m.version }
+            if m.line == out[i].line && m.version > line { line = m.version }
+        }
+        out[i].recent = out[i].version == line && std.f64.floor(out[i].version) >= std.f64.floor(top)
+    }
+    out.sort_by { a, b =>
+        let (ra, rb) = (rank(a.mark.icon), rank(b.mark.icon))
+        if ra != rb { ra.cmp(rb) } else if a.mark.icon != b.mark.icon { a.mark.icon.cmp(b.mark.icon) }
+        else if a.recent != b.recent { b.recent.cmp(a.recent) }
+        else if a.version != b.version { if a.version > b.version { Ordering.Less } else { Ordering.Greater } }
+        else { a.name.cmp(b.name) }
+    }
+    out
+}
+
+pub fn families(all: Vec<Model>) -> Vec<marques.Mark> {
+    let out: Vec<marques.Mark> = []
+    for m in all { if !out.any({ k => k.icon == m.mark.icon }) { out.push(m.mark) } }
+    out
+}
+
+// --------------------------------------------------------------------------------------- Mémoire
+
+pub fn load(dir: str) -> Library needs { std.sys.Fs } {
+    let l = Library {}
+    let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/models.json") ?? "{}") catch { std.json.Bad { .. } => return l }
+    if v.get_view("favorites") is .Some(f) { for i in 0..f.len() { if f.at_view(i) is .Some(x) { l.favorites.push(x.as_str() ?? "") } } }
+    if v.get_view("catalog") is .Some(c) {
+        let text = "[{\"id\":\"model\",\"options\":${c.encode()}}]"
+        let one = std.json.Value.parse(text) catch { std.json.Bad { .. } => return l }
+        let all = acp.settings_of(one)
+        if all.len() > 0 { l.catalog = all[0].choices.clone() }
+    }
+    l
+}
+
+pub fn save(dir: str, l: Library) needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for c in l.catalog { rows.push("{\"value\":${acp.quote(c.value)},\"name\":${acp.quote(c.name)},\"_meta\":{\"unharnessed\":{\"model\":{\"name\":${acp.quote(c.model)},\"id\":${acp.quote(c.id)},\"provider\":${acp.quote(c.provider)},\"contextWindow\":${c.window}}}}}") }
+    let _ = try std.sys.Fs.write_atomic("$dir/models.json", "{\"favorites\":${std.json.encode(l.favorites)},\"catalog\":[${std.text.join(rows, ",")}]}")
+}
+
+// ------------------------------------------------------------------------------------------ Panneau
+
+/// `shelf` : 0 pour les favoris, sinon l'icône d'une famille.
+pub struct Panel { pub shelf: u32, pub query: draft.Draft, pub index: u64 = 0, pub efforts: bool = false }
+
+pub const LIST: u64 = 0x6d6f64656c
+pub const FIELD: u32 = 10
+const ROW: f32 = 36.0
+
+/// Les modèles montrés : une étagère, ou tout ce que la recherche trouve.
+pub fn found(l: Library, p: Panel, now: u32) -> Vec<Model> {
+    let all = sort(l)
+    let q = p.query.text.trim().lower()
+    let out: Vec<Model> = []
+    if q == "" {
+        if p.shelf == 0 { for id in l.favorites { for m in all { if m.id == id { out.push(m.clone()) } } }; return out }
+        for m in all { if m.mark.icon == p.shelf { out.push(m.clone()) } }
+        return out
+    }
+    let words = q.split(" ")
+    for m in all { let text = "${m.name} ${m.provider} ${family(m.mark.icon)}".lower(); if words.all({ w => text.contains(w) }) { out.push(m.clone()) } }
+    // La famille en cours d'abord, puis les modèles récents de chacune.
+    out.sort_by { a, b =>
+        let fa = a.mark.icon != now
+        let fb = b.mark.icon != now
+        if fa != fb { if fb { Ordering.Less } else { Ordering.Greater } } else { b.recent.cmp(a.recent) }
+    }
+    out
+}
+
+/// Un titre avant les anciennes versions, sauf dans les favoris et la recherche.
+pub fn heading(rows: Vec<Model>, i: u64, plain: bool) -> bool { !plain && i > 0 && rows[i - 1].recent && !rows[i].recent }
+
+pub fn can_configure(c: chat.Chat) -> bool { !c.busy() && (c.phase == .Ready || c.phase == .Opening) }
+
+/// Largeur du bouton sous le brouillon, avec son espace.
+pub fn width(d: desk.Desk, c: chat.Chat, compact: bool, mut t: toile.Tree) -> f32 needs { prose.Ruler } {
+    if quotas.missing(d) && quotas.useless(d, c) { return t.keep.width("Connecter un compte", 12.5, 0) + 40.0 }
+    let name = short(c.chosen("model"))
+    let level = effort(c.value("thought_level"))
+    let more = if level == "" { 0.0 } else { t.keep.width(level, 12.5, 0) + 36.0 }
+    std.num.min<f32>(t.keep.width(if name == "" { "Connexion…" } else { name }, 12.5, 0), if compact { 104.0 } else { 178.0 }) + 32.0 + more
+}
+
+priv fn chip(mut t: toile.Tree, on: bool, ready: bool, m: desk.Msg, tip: str, body: |mut toile.Tree| -> ()) {
+    t.row(toile.Box { h: 25.0, px: 6.0, gap: 6.0, radius: 7.0, bg: if on { 0xffffff17 } else { 0 }, hover: if ready { 0xffffff0f } else { 0 }, fade: if ready { 1.0 } else { 0.6 } }) { mut t =>
+        if ready { t.on(m.clone()) }
+        if tip != "" { t.tip(tip) }
+        body(mut t)
+    }
+}
+
+pub fn button(d: desk.Desk, c: chat.Chat, compact: bool, mut t: toile.Tree) needs { prose.Ruler } {
+    if quotas.missing(d) && quotas.useless(d, c) {
+        // Un modèle que personne ne peut utiliser ne mérite pas d'être montré.
+        t.row(toile.Box { h: 25.0, px: 8.0, gap: 6.0, radius: 7.0, bg: 0x86defc1c, hover: 0x86defc30 }) { mut t => t.on(.Tour(.Accounts)); t.icon(icones.ACCOUNTS, 14.0, look.ICE); t.text("Connecter un compte", toile.Type { size: 12.5, ink: look.ICE }) }
+        return
+    }
+    let ready = can_configure(c)
+    let name = short(c.chosen("model"))
+    if name == "" { name = if c.phase == .Opening || c.phase == .Waiting { "Connexion…" } else { "Modèle" } }
+    let mark = if c.settings.len() > 0 { c.brand() } else { marques.Mark { icon: icones.MODEL7, ink: look.DIM } }
+    let level = effort(c.value("thought_level"))
+    let shown = d.models is .Some(_)
+    let efforts = d.models is .Some(p) && p.efforts
+    t.row(toile.Box { gap: 4.0 }) { mut t =>
+        chip(mut t, shown && !efforts, ready, .Models, if shown { "" } else { "Modèle et effort  ⌘ E" }) { mut t =>
+            bouts.small(mut t, mark, 14.0)
+            t.text(prose.fit(name, 12.5, 0, if compact { 104.0 } else { 178.0 }), toile.Type { size: 12.5, ink: look.SOFT })
+        }
+        if level != "" {
+            chip(mut t, efforts, ready, .Efforts, "") { mut t =>
+                t.icon(icones.GAUGE, 14.0, look.DIM)
+                t.text(level, toile.Type { size: 12.5, ink: look.DIM })
+            }
+        }
+        if d.models is .Some(p) { panel(d, c, p, compact, mut t) }
+    }
+}
+
+priv fn panel(d: desk.Desk, c: chat.Chat, p: Panel, compact: bool, mut t: toile.Tree) needs { prose.Ruler } {
+    t.col(toile.Box { abs: true, right: 0.0, bottom: 33.0, w: if compact { 500.0 } else { 556.0 }, rise: 4.0, rise_ms: 150.0, id: toile.name("modeles"), ..bouts.popover() }) { mut t =>
+        t.row(toile.Box { h: if compact { 316.0 } else { 344.0 }, align: .Stretch }) { mut t =>
+            shelves(d, p, mut t)
+            list(d, c, p, mut t)
+            efforts(c, p, if compact { 158.0 } else { 190.0 }, mut t)
+        }
+        footer(c, mut t)
+    }
+}
+
+priv fn shelves(d: desk.Desk, p: Panel, mut t: toile.Tree) {
+    let searching = p.query.text.trim() != ""
+    t.col(toile.Box { w: 45.0, align: .Center, py: 7.0, gap: 3.0, rim_r: 0xffffff12 }) { mut t =>
+        shelf(mut t, 0, marques.Mark { icon: icones.STAR_FILL, ink: if !searching && p.shelf == 0 { look.TEXT } else { look.DIM } }, 17.0, !searching && p.shelf == 0, "Favoris", .Shelf(0))
+        t.rect(toile.Box { h: 1.0, w: 22.0, mt: 2.0, mb: 2.0, bg: 0xffffff14 })
+        for k in families(sort(d.library)) { shelf(mut t, k.icon, k, 18.0, !searching && p.shelf == k.icon, family(k.icon), .Shelf(k.icon)) }
+        t.space()
+        shelf(mut t, 99, marques.Mark { icon: icones.PLUS, ink: look.DIM }, 17.0, false, "Connecter un fournisseur", .Providers)
+    }
+}
+priv fn shelf(mut t: toile.Tree, _id: u32, k: marques.Mark, size: f32, on: bool, tip: str, m: desk.Msg) {
+    t.row(toile.Box { w: 36.0, h: 36.0, radius: 9.0, justify: .Center, hover: 0xffffff0d }) { mut t =>
+        t.on(m.clone())
+        t.tip(tip)
+        bouts.small(mut t, k, size)
+        if on { t.rect(toile.Box { abs: true, right: -4.0, top: 9.0, w: 2.0, h: 18.0, radius: 1.0, bg: look.TEXT }) }
+    }
+}
+
+priv fn list(d: desk.Desk, c: chat.Chat, p: Panel, mut t: toile.Tree) needs { prose.Ruler } {
+    let now = c.brand().icon
+    let rows = found(d.library, p, now)
+    let searching = p.query.text.trim() != ""
+    let plain = searching || p.shelf == 0
+    let active = c.value("model")
+    let at = std.num.min<u64>(p.index, rows.len().saturating_sub(1))
+    t.col(toile.Box { flex: 1.0 }) { mut t =>
+        t.row(toile.Box { ml: 11.0, mr: 11.0, mb: 9.0, h: 42.0, gap: 4.0, rim_b: look.ICE }) { mut t =>
+            t.icon(icones.SEARCH, 15.0, look.DIM)
+            t.hole(FIELD, toile.Box { flex: 1.0, h: 30.0, cursor: .Text })
+        }
+        t.col(toile.Box { id: LIST, flex: 1.0, scroll: true, px: 8.0, pb: 8.0 }) { mut t =>
+            if rows.len() == 0 {
+                let text = if searching { "Aucun modèle trouvé" } else if p.shelf == 0 { "Aucun favori · clique sur l’étoile d’un modèle pour le garder ici." } else if c.settings.len() == 0 { "Lecture des modèles…" } else { "Aucun modèle · connecte un fournisseur avec +" }
+                t.text(text, toile.Type { size: 12.0, ink: look.DIM, line: 19.0, wrap: true }, toile.Box { px: 8.0, py: 8.0 })
+            }
+            for i in 0..rows.len() {
+                let m = rows[i]
+                if heading(rows, i, plain) { t.text("Versions précédentes", toile.Type { size: 11.5, ink: look.DIM }, toile.Box { px: 8.0, pt: 12.0, pb: 5.0 }) }
+                let on = m.id == active
+                let twice: u64 = 0
+                for o in rows { if o.name == m.name { twice += 1 } }
+                t.row(toile.Box { id: toile.name(m.id, i), h: ROW, px: 8.0, gap: 8.0, radius: 8.0, group: true, bg: if on { 0xffffff12 } else if i == at && !p.efforts { 0xffffff09 } else { 0 }, hover: 0xffffff0e }) { mut t =>
+                    t.on(.TakeModel(i))
+                    t.tip("${m.name} · ${m.provider}")
+                    bouts.small(mut t, m.mark, 16.0)
+                    t.text(m.name, toile.Type { size: 13.5, cut: true }, toile.Box { soft: true })
+                    if on { t.icon(icones.CHECK, 14.0, look.DIM) }
+                    t.space()
+                    // Le fournisseur ne compte que si deux comptes offrent le même modèle.
+                    if twice > 1 { bouts.label(mut t, m.provider, 11.5) }
+                    t.row(toile.Box { w: 22.0, h: 22.0, radius: 6.0, justify: .Center, fade: if m.favorite { 1.0 } else { 0.0 }, fade_hover: if m.favorite { 1.0 } else { 0.75 } }) { mut t =>
+                        t.on(.Star(m.id.clone()))
+                        t.icon(if m.favorite { icones.STAR_FILL } else { icones.STAR }, 14.0, if m.favorite { 0xf2b544ff } else { look.DIM })
+                    }
+                    if i < 9 { bouts.keycap(mut t, "⌘${i + 1}") }
+                }
+            }
+        }
+    }
+}
+
+priv fn efforts(c: chat.Chat, p: Panel, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let now = c.value("thought_level")
+    let choices: Vec<str> = []
+    if c.setting_of("thought_level") is .Some(s) { for o in s.choices { choices.push(o.value.clone()) } }
+    t.col(toile.Box { w, rim_l: 0xffffff12 }) { mut t =>
+        t.row(toile.Box { h: 42.0, ml: 10.0, mr: 10.0, justify: .Between, gap: 8.0, rim_b: 0xffffff12 }) { mut t =>
+            bouts.label(mut t, "Réflexion", 13.0)
+            bouts.label(mut t, prose.fit(short(c.chosen("model")), 13.0, 0, w - 92.0), 13.0)
+        }
+        t.col(toile.Box { id: LIST + 1, flex: 1.0, scroll: true, px: 6.0, py: 6.0 }) { mut t =>
+            if choices.len() == 0 { t.text(if c.settings.len() == 0 { "Connexion à l’agent…" } else { "Ce modèle règle son effort lui-même." }, toile.Type { size: 12.0, ink: look.DIM, line: 18.0, wrap: true }, toile.Box { px: 8.0, py: 8.0 }) }
+            for v in choices {
+                let on = v == now
+                t.row(toile.Box { h: 34.0, px: 10.0, radius: 8.0, hover: 0xffffff0e, bg: if on && p.efforts { 0xffffff12 } else { 0 } }) { mut t =>
+                    t.on(.SetEffort(v.clone()))
+                    t.text(effort(v), toile.Type { size: 13.5 })
+                    t.space()
+                    if on { t.icon(icones.CHECK, 14.0, look.SOFT) }
+                }
+            }
+        }
+    }
+}
+
+/// Ce que le CLI dit du modèle actif.
+priv fn footer(c: chat.Chat, mut t: toile.Tree) {
+    let facts: Vec<str> = []
+    if c.setting_of("model") is .Some(s) {
+        for o in s.choices {
+            if o.value != s.now { continue }
+            if o.provider != "" { facts.push(o.provider.clone()) }
+            if o.window >= 1_000_000 { facts.push("contexte ${(o.window + 500_000) / 1_000_000} M") } else if o.window > 0 { facts.push("contexte ${o.window / 1000} k") }
+        }
+    }
+    t.row(toile.Box { h: 38.0, px: 12.0, gap: 5.0, rim_t: 0xffffff12 }) { mut t =>
+        bouts.label(mut t, std.text.join(facts, "  ·  "), 11.5)
+        t.space()
+        bouts.keycap(mut t, "Tab")
+        bouts.label(mut t, "Effort", 11.5, look.DIM, toile.Box { mr: 4.0 })
+        bouts.keycap(mut t, "↵")
+        bouts.label(mut t, "Choisir", 11.5)
+    }
+}
+
+priv fn one(value: str, name: str) -> acp.Choice { acp.Choice { value: value.clone(), name: name.clone() } }
+
+test "familles dans l'ordre, versions récentes d'abord, sans doublon daté" {
+    let l = Library { favorites: ["[\"x\",\"local\"]"], catalog: [
+        one("[\"openai\",\"gpt-6\"]", "GPT-6 (openai)"), one("[\"anthropic\",\"claude-opus-4-5\"]", "Claude Opus 4.5 (latest) (anthropic)"),
+        one("[\"anthropic\",\"claude-opus-4-5-20251101\"]", "Claude Opus 4.5 (anthropic)"), one("[\"anthropic\",\"claude-opus-5-6\"]", "Claude Opus 5.6 (anthropic)"),
+        one("[\"anthropic\",\"claude-haiku-5-5\"]", "Claude Haiku 5.5 (anthropic)"), one("[\"x\",\"local\"]", "Mon modèle")] }
+    let names: Vec<str> = []
+    for m in sort(l) { names.push(m.name.clone()) }
+    assert names == ["Claude Opus 5.6", "Claude Haiku 5.5", "Claude Opus 4.5", "GPT-6", "Mon modèle"]
+    let p = Panel { shelf: 0, query: draft.Draft.from("") }
+    assert found(l, p, 0).len() == 1
+    p.query = draft.Draft.from("claude 5")
+    assert found(l, p, 0).len() == 3 && short("Claude Opus 5.6 (anthropic)") == "Opus 5.6"
+    assert effort("xhigh") == "Très élevé" && effort("autre") == "autre"
+}
+
+test "la bibliothèque se relit telle qu'écrite" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/e")?
+        save("/e", Library { favorites: ["a"], catalog: [acp.Choice { value: "v", name: "N (p)", model: "N", id: "n", provider: "p", window: 200000 }] })
+        let l = load("/e")
+        assert l.favorites == ["a"] && l.catalog.len() == 1 && l.catalog[0].window == 200000 && l.catalog[0].provider == "p"
+    }
+}

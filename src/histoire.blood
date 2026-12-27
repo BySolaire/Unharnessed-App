@@ -1,0 +1,46 @@
+/// Les conversations que le CLI a gardées pour ce projet.
+namespace histoire
+
+pub const LIST: u64 = 0x686973746f
+
+pub fn view(d: desk.Desk, i: u64, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    t.col(toile.Box { flex: 1.0, h: toile.FULL, px: std.num.max<f32>((m.width - 878.0) * 0.5, 0.0) + 24.0, py: 24.0, gap: 16.0, id: toile.name("histoire"), rise: 7.0, rise_ms: 205.0 }) { mut t =>
+        t.row(toile.Box { justify: .Between }) { mut t =>
+            t.text("Historique du projet", toile.Type { size: 20.0, face: ui.FACE_SEMIBOLD })
+            bouts.icon_button(mut t, "Retour   Échap", icones.BACK, look.DIM, .Write)
+        }
+        t.row(toile.Box {}) { mut t => t.tip(c.path); t.text(chat.short_path(c.path, d.home), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { soft: true }) }
+        match c.history {
+            .None => t.row(toile.Box { gap: 8.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, "Lecture des sessions…") }
+            .Some(.Err(why)) => t.col(toile.Box { px: 16.0, py: 16.0, gap: 8.0, radius: 8.0, bg: look.RAISED }) { mut t =>
+                t.row(toile.Box { gap: 8.0 }) { mut t => t.icon(icones.ALERT, 16.0, 0xf6c991ff); t.text("Historique indisponible", toile.Type { size: 15.0 }) }
+                bouts.label(mut t, why)
+                t.row(toile.Box {}) { mut t => bouts.icon_button(mut t, "Réessayer", icones.REFRESH6, look.DIM, .AskHistory) }
+            }
+            .Some(.Ok(rows)) => if rows.len() == 0 {
+                t.col(toile.Box { flex: 1.0, w: toile.FULL, justify: .Center, align: .Center, gap: 12.0 }) { mut t =>
+                    t.row(toile.Box { radius: 12.0, px: 12.0, py: 12.0, bg: look.RAISED }) { mut t => t.icon(icones.duo(icones.HISTORY), 38.0, look.ICE) }
+                    t.text("Pas encore de conversation enregistrée", toile.Type { size: 18.0 })
+                    bouts.label(mut t, "Les sessions du CLI pour ce projet apparaîtront ici.")
+                    bouts.button(mut t, "Revenir au chat   ⌘ L", .Write, 0x303034ff, look.ICE)
+                }
+            } else {
+                t.col(toile.Box { id: LIST, flex: 1.0, w: toile.FULL, scroll: true, gap: 4.0 }) { mut t =>
+                    for k in 0..rows.len() {
+                        let r: view acp.Past = rows[k]
+                        let open = false
+                        for o in d.chats { if o.path == c.path && o.id == r.id && !o.asleep() && o.phase != .Lost { open = true } }
+                        t.row(toile.Box { gap: 12.0, radius: 8.0, px: 12.0, py: 12.0, group: true, glide: 0x1d262eff }) { mut t =>
+                            t.on(.Past(k))
+                            t.control(icones.THREAD, 15.0, look.DIM, open)
+                            bouts.label(mut t, r.date)
+                            t.text(r.title, toile.Type { size: 15.0, cut: true }, toile.Box { flex: 1.0 })
+                            bouts.label(mut t, if open { "Ouverte  ↗" } else { "Reprendre  →" }, 12.0, look.ICE)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

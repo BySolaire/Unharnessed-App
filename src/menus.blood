@@ -1,0 +1,251 @@
+/// Ce que l'on peut faire d'un fil, depuis sa ligne ou son onglet, et d'un projet, depuis son dossier. macOS
+/// dessine le menu.
+namespace menus
+
+pub enum Act {
+    Show
+    Close
+    Reopen
+    Rename
+    Pin
+    Unread
+    /// Hors de la liste jusque-là ; 0 le ramène.
+    Later(u64)
+    Model(str)
+    Role(str)
+    /// Dans un nouvel arbre de travail, ou dans le même dossier.
+    Fork(bool)
+    CopyFolder
+    CopyAnswer
+    CopyTalk
+    CopySession
+    CopyFile
+    Terminal
+    Detach
+    Reveal
+    Archive
+    Delete
+    /// Pour un projet seulement : un nouveau fil, tout lire, épingler, changer de dossier, quitter la liste.
+    New
+    Read
+    Fix
+    Move
+    Forget
+    /// Son serveur : le lancer ou le relancer, l'ouvrir, montrer sa sortie ou la copier, l'arrêter.
+    Serve
+    Visit
+    Output
+    CopyOutput
+    Halt
+    None
+}
+
+/// Un fil, ou le projet de ce dossier.
+pub enum Of { Thread(u64), Project(str) }
+/// Le menu en attente d'une réponse : ce qu'il concerne, et l'action de chaque ligne.
+pub struct Open { pub of: Of, pub acts: Vec<Act> = [] }
+
+struct Made { lines: Vec<natif.Line> = [], acts: Vec<Act> = [], keys: Vec<(str, str)> = [] }
+
+priv fn put(mut m: Made, move l: natif.Line, move a: Act) { m.lines.push(move l); m.acts.push(move a) }
+priv fn line(icon: u32, label: str) -> natif.Line { natif.Line { label: label.clone(), icon } }
+
+/// Le raccourci ne se montre que s'il atteint ce même fil.
+priv fn keyed(m: Made, move l: natif.Line, id: str, here: bool) -> natif.Line {
+    if !here { return move l }
+    let k = raccourcis.of(id, m.keys)
+    let last = k.replace("cmd-", "").replace("shift-", "").replace("alt-", "").replace("ctrl-", "")
+    if last.len() == 1 { l.key = last; l.cmd = k.contains("cmd-"); l.shift = k.contains("shift-"); l.alt = k.contains("alt-") }
+    move l
+}
+
+/// Des moments habituels pour revenir à quelque chose, toujours après `now`.
+pub fn moments(now: u64, zone: i64) -> Vec<(str, u64)> {
+    let local = (now.to_i64() + zone).to_u64()
+    let midnight = (now.to_i64() - (local % 86400).to_i64()).to_u64()
+    let hour = local % 86400 / 3600
+    // Le 1er janvier 1970 était un jeudi.
+    let day = (local / 86400 + 4) % 7
+    let monday = if day == 0 { 1 } else { 8 - day }
+    let out: Vec<(str, u64)> = [("Dans 1 heure", now + 3600)]
+    if hour < 18 { out.push(("Ce soir", midnight + 19 * 3600)) }
+    out.push(("Demain matin", midnight + 86400 + 9 * 3600))
+    if monday > 1 { out.push(("Lundi matin", midnight + monday * 86400 + 9 * 3600)) }
+    out
+}
+
+pub fn thread(d: desk.Desk, i: u64, tab: bool) -> (Vec<natif.Line>, Vec<Act>) {
+    let c: view chat.Chat = d.chats[i]
+    let m = Made { keys: d.keys.clone() }
+    let here = d.index == i
+    let shelved = c.meta.archived
+    let busy = c.busy()
+    let spoken = c.meta.has_messages || !c.is_empty()
+    if tab {
+        put(mut m, keyed(m, line(icones.CLOSE, "Fermer l’onglet"), "close", here), .Close)
+        if d.closed.len() > 0 { put(mut m, keyed(m, line(icones.HISTORY, "Rouvrir l’onglet fermé"), "reopen", true), .Reopen) }
+    }
+    let rename = line(icones.RENAME, "Renommer le fil…")
+    rename.rule = true
+    put(mut m, move rename, .Rename)
+    put(mut m, keyed(m, line(icones.PIN, if c.meta.pinned { "Retirer des favoris" } else { "Ajouter aux favoris" }), "favorite", here && !shelved), .Pin)
+    if !shelved {
+        put(mut m, if c.unread { line(icones.READ, "Marquer comme lu") } else { line(icones.UNREAD, "Marquer comme non lu") }, .Unread)
+        let later = line(icones.LATER, "Remettre à plus tard")
+        later.off = busy
+        later.rule = true
+        put(mut m, move later, .None)
+        if c.meta.until > 0 { let l = line(0, "Remettre dans la liste"); l.sub = true; put(mut m, move l, .Later(0)) }
+        let first = true
+        for (name, at) in moments(d.clock, d.zone) {
+            let (_, _, _, h, min) = chat.civil(at, d.zone)
+            let l = line(0, "$name · ${if h < 10 { "0" } else { "" }}$h:${if min < 10 { "0" } else { "" }}$min")
+            l.sub = true
+            l.rule = first
+            first = false
+            put(mut m, move l, .Later(at))
+        }
+        // Le plus récent modèle de chaque famille.
+        let all = modeles.sort(d.library)
+        let rule = true
+        if all.len() > 0 {
+            let l = line(icones.SWAP, "Passer à un autre modèle")
+            l.rule = true
+            rule = false
+            put(mut m, move l, .None)
+            let now = c.value("model")
+            for k in modeles.families(all) {
+                for x in all { if x.mark.icon == k.icon { let l = line(k.icon, x.name); l.sub = true; l.checked = x.id == now; put(mut m, move l, .Model(x.id.clone())); break } }
+            }
+        }
+        let team = equipe.everyone(d.roles)
+        if d.roles.len() > 0 {
+            let l = line(icones.ROLES, "Passer la main à un rôle")
+            l.rule = rule
+            rule = false
+            put(mut m, move l, .None)
+            let now = relais.speaker(c).id
+            for r in team { if r.is_plain() && !c.shared() { continue }; let l = line(0, r.name); l.sub = true; l.checked = r.id == now; put(mut m, move l, .Role(r.id.clone())) }
+        }
+        let fork = line(icones.BRANCH6, "Dupliquer le fil")
+        fork.rule = rule
+        fork.off = !spoken || busy
+        put(mut m, move fork, .None)
+        let same = line(icones.FOLDER, "Dans le même dossier")
+        same.sub = true
+        put(mut m, move same, .Fork(false))
+        let tree = line(icones.BRANCH6, "Dans un nouveau worktree")
+        tree.sub = true
+        tree.off = !c.facts.repository
+        put(mut m, move tree, .Fork(true))
+    }
+    let copy = line(icones.COPY, "Copier")
+    copy.rule = true
+    put(mut m, move copy, .None)
+    let copies: Vec<(u32, str, Act, bool, bool)> = [
+        (icones.FOLDER, "Chemin du dossier", .CopyFolder, true, false), (icones.THREAD, "Dernière réponse", .CopyAnswer, spoken, false), (icones.CODE6, "Conversation en Markdown", .CopyTalk, spoken, false)
+        (icones.HASH, "Identifiant de session", .CopySession, c.id != "", true), (icones.FILES6, "Chemin du fichier de session", .CopyFile, c.meta.file is .Some(_), false),
+    ]
+    for (icon, label, act, on, rule) in copies { let l = line(icon, label); l.sub = true; l.off = !on; l.rule = rule; put(mut m, move l, act.clone()) }
+    if !shelved {
+        put(mut m, line(icones.TERM, "Ouvrir dans le terminal"), .Terminal)
+        if !d.tabs.contains(i) && d.elsewhere(i) is .None { put(mut m, line(icones.DOCK, "Ouvrir dans un onglet"), .Show) }
+        let detach = line(icones.DETACH, "Détacher dans une nouvelle fenêtre")
+        detach.off = d.solo && d.tabs.len() == 1 && d.tabs[0] == i
+        put(mut m, move detach, .Detach)
+    }
+    put(mut m, line(icones.REVEAL, "Ouvrir dans le Finder"), .Reveal)
+    let archive = line(icones.ARCHIVE, if shelved { "Restaurer" } else { "Archiver" })
+    archive.rule = true
+    archive.off = busy
+    put(mut m, move archive, .Archive)
+    let trash = line(icones.TRASH, "Supprimer…")
+    trash.rule = true
+    put(mut m, move trash, .Delete)
+    (move m.lines, move m.acts)
+}
+
+/// Les fils rangés sous un projet dans la liste affichée. Un fil remis à plus tard n'y est pas.
+pub fn under(d: desk.Desk, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.chats.len() { let c: view chat.Chat = d.chats[i]; if c.path == path && c.meta.archived == d.archived && !c.meta.deleted && c.meta.until == 0 { out.push(i) } }
+    out
+}
+
+/// Son serveur : une ligne pour le lancer, puis pour l'ouvrir ; le reste se range dessous.
+priv fn server(d: desk.Desk, path: str, declared: bool, mut m: Made) {
+    let .Some(s) = serveur.of(d, path) else {
+        if declared { let run = line(icones.PLAY, "Démarrer le serveur"); run.rule = true; put(mut m, move run, .Serve) }
+        return
+    }
+    let state = s.state(d.now)
+    let (icon, label, act): (u32, str, Act) = match state {
+        .Ready => (icones.EXTERNAL, "Ouvrir ${s.place()}", .Visit), .Starting => (icones.EXTERNAL, "Le serveur démarre…", .None), .Halting => (icones.EXTERNAL, "Le serveur s’arrête…", .None)
+        .Ended => (icones.PLAY, "Relancer le serveur", .Serve), .Quiet => (icones.EXTERNAL, "Serveur sans adresse", .None)
+    }
+    let main = line(icon, label)
+    main.rule = true
+    main.off = act is .None
+    put(mut m, move main, act)
+    if state == .Ended { put(mut m, line(icones.TERM, "Voir la sortie du serveur"), .Output); return }
+    put(mut m, line(icones.TERM, "Serveur"), .None)
+    let more: Vec<(u32, str, Act)> = [(icones.TERM, "Voir la sortie", .Output), (icones.REFRESH6, "Relancer", .Serve), (icones.CLOSE, "Arrêter", .Halt)]
+    for (icon, label, act) in more { let l = line(icon, label); l.sub = true; l.off = state == .Halting && !(act is .Output); put(mut m, move l, act.clone()) }
+}
+
+/// Le menu d'un projet. `real` : son dossier existe toujours. `served` : il déclare un serveur.
+pub fn project(d: desk.Desk, path: str, real: bool, served: bool) -> (Vec<natif.Line>, Vec<Act>) {
+    let m = Made { keys: d.keys.clone() }
+    let ids = under(d, path)
+    let busy = ids.any({ i => d.chats[i].busy() })
+    if !d.archived {
+        let fresh = line(icones.COMPOSE, "Nouveau fil")
+        fresh.off = !real
+        put(mut m, keyed(m, move fresh, "new", d.at() is .Some(i) && d.chats[i].path == path), .New)
+        if ids.len() > 0 {
+            let read = line(icones.CHECKS, "Tout marquer comme lu")
+            read.off = !ids.any({ i => d.chats[i].unread })
+            put(mut m, move read, .Read)
+        }
+        server(d, path, served && real, mut m)
+    }
+    let reveal = line(icones.REVEAL, "Ouvrir dans le Finder")
+    reveal.off = !real
+    reveal.rule = true
+    put(mut m, move reveal, .Reveal)
+    put(mut m, line(icones.COPY, "Copier le chemin"), .CopyFolder)
+    let fix = line(icones.PIN, if projets.pinned(d, path) { "Désépingler" } else { "Épingler" })
+    let rename = line(icones.RENAME, "Renommer…")
+    if d.archived { rename.rule = true } else { fix.rule = true; put(mut m, move fix, .Fix) }
+    put(mut m, move rename, .Rename)
+    let place = line(icones.FOLDER, "Changer de dossier…")
+    // Un agent au travail ne change pas de dossier en route.
+    place.off = d.chats.any({ c => c.path == path && c.busy() })
+    put(mut m, move place, .Move)
+    let last = if d.archived { line(icones.ARCHIVE, "Restaurer ${if ids.len() == 1 { "le fil" } else { "les ${ids.len()} fils" }}") } else { line(icones.CLOSE, "Retirer de la liste") }
+    last.rule = true
+    last.off = busy
+    put(mut m, move last, if d.archived { .Archive } else { .Forget })
+    (move m.lines, move m.acts)
+}
+
+/// Un titre par interlocuteur, quel que soit le nombre de messages à la suite.
+pub fn markdown(title: str, talk: Vec<(bool, str)>) -> str {
+    let out = "# $title\n"
+    let last: Option<bool> = .None
+    for (mine, text) in talk {
+        if last != .Some(mine) { out.push("\n## ${if mine { "Vous" } else { "Unharnessed" }}\n"); last = .Some(mine) }
+        out.push("\n${text.trim()}\n")
+    }
+    out
+}
+
+test "les moments proposés sont tous à venir, et lundi n'est jamais demain" {
+    // Jeudi 24 décembre 2026, 11 h 09.
+    let m = moments(1798110540, 0)
+    assert m.len() == 4 && m[1].1 == 1798110540 - 11 * 3600 - 540 + 19 * 3600 && m.all({ x => x.1 > 1798110540 })
+    // Dimanche soir : ni « ce soir », ni « lundi matin » en double de demain.
+    let s = moments(1798110540 + 3 * 86400 + 8 * 3600, 0)
+    assert s.len() == 2 && s[1].0 == "Demain matin"
+    assert markdown("T", [(true, "a"), (false, "b"), (false, "c")]) == "# T\n\n## Vous\n\na\n\n## Unharnessed\n\nb\n\nc\n"
+}

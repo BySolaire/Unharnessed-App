@@ -1,0 +1,29 @@
+/// Une décision explicite, à usage unique, liée à une seule demande de l'agent.
+namespace permission
+
+priv fn text_h(c: chat.Chat) -> f32 {
+    let .Some(g) = c.gate else { return 0.0 }
+    std.num.min<f32>(std.num.min<u64>(g.details.lines().len(), 60).to_f32() * 17.0, 119.0) + 14.0
+}
+pub fn height(c: chat.Chat) -> f32 { 20.0 + 18.0 + 8.0 + text_h(c) + 8.0 + 32.0 }
+
+/// Ce qui serait lancé, puis deux boutons de même poids.
+pub fn view(d: desk.Desk, i: u64, mut t: toile.Tree) {
+    let c: view chat.Chat = d.chats[i]
+    let .Some(g) = c.gate else { return }
+    t.col(toile.Box { px: 10.0, py: 10.0, gap: 8.0 }) { mut t =>
+        t.text(g.title, toile.Type { size: 12.5, line: 18.0, cut: true })
+        t.col(toile.Box { id: toile.name("demande", g.token), h: text_h(c), radius: 8.0, bg: 0x00000040, scroll: true }) { mut t =>
+            t.text(g.details, toile.Type { size: 11.5, line: 17.0, face: ui.FACE_MONO, wrap: true }, toile.Box { px: 10.0, py: 7.0 })
+        }
+        t.row(toile.Box { gap: 8.0, h: 32.0 }) { mut t =>
+            for yes in [false, true] {
+                t.row(toile.Box { flex: 1.0, h: 32.0, radius: 8.0, justify: .Center, rim: if d.consent == .Some(yes) { look.ICE } else { 0x00000001 }, bg: 0xffffff12, hover: 0xffffff20 }) { mut t =>
+                    t.on(.Decide { chat: i, yes })
+                    t.text(if yes { "Autoriser" } else { "Refuser" }, toile.Type { size: 12.5 })
+                }
+            }
+            if g.offer is .Some(_) { bouts.square(mut t, icones.SPLIT, "Voir la modification  ⌘ J", .Peek, toile.Box { w: 32.0, h: 32.0, bg: 0xffffff12 }) }
+        }
+    }
+}

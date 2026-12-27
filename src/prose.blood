@@ -1,0 +1,416 @@
+/// Mise en page du texte : des passages stylés deviennent des lignes, puis une feuille prête à
+/// dessiner. Les mesures viennent du service `Ruler`, que les tests remplacent.
+namespace prose
+
+pub service Ruler {
+    /// Position du stylo, en points, à chaque octet de `at` dans une ligne de texte.
+    fn offsets(text: [u8], size: f32, face: u8, at: Vec<u64>, mut out: Vec<f32>)
+}
+
+/// Mesure avec les polices de la fenêtre `host`.
+pub layer Ruler.Host(move host: u64): Ruler needs { ui.WindowHost } {
+    fn offsets(text: [u8], size: f32, face: u8, at: Vec<u64>, mut out: Vec<f32>) {
+        out.clear()
+        for _ in 0..at.len() { out.push(0.0) }
+        if at.len() == 0 || text.len() == 0 { return }
+        let got = ui.WindowHost.field_offsets(host, text, size, face.to_u64(), at, mut out.items.slice_mut(0, at.len()))
+        if got != at.len() { even(text, size, at, mut out) }
+    }
+}
+
+/// Un demi-corps par caractère : des mesures connues d'avance.
+pub layer Ruler.Even: Ruler {
+    fn offsets(text: [u8], size: f32, _face: u8, at: Vec<u64>, mut out: Vec<f32>) { even(text, size, at, mut out) }
+}
+
+priv fn even(text: [u8], size: f32, at: Vec<u64>, mut out: Vec<f32>) {
+    out.clear()
+    for stop in at {
+        let n: u64 = 0
+        for i in 0..stop { if ui.utf8_is_lead(text[i]) { n += 1 } }
+        out.push(n.to_f32() * size * 0.5)
+    }
+}
+
+/// Le style d'un passage, qui va de la fin du précédent jusqu'à `to`.
+@derive(Copy, Eq)
+pub struct Mark {
+    pub to: u64 = 0
+    pub ink: u32 = look.TEXT
+    pub face: u8 = 0
+    /// Fond de code dans le texte.
+    pub chip: bool = false
+    pub struck: bool = false
+    /// Numéro du lien, à partir de 1.
+    pub link: u32 = 0
+    /// Ce passage ne montre pas ses lettres : il garde la place du logo du lien.
+    pub logo: bool = false
+    pub under: bool = false
+    /// Fond derrière ce passage.
+    pub paper: u32 = 0
+}
+
+/// Un morceau de ligne, d'un seul style.
+@derive(Copy, Eq, Show)
+pub struct Frag {
+    pub line: u32
+    pub x: f32
+    pub w: f32
+    pub from: u64
+    pub to: u64
+    pub mark: u32
+}
+
+/// Un mot et les espaces qui le suivent.
+@derive(Copy)
+priv struct Piece {
+    from: u64
+    word: u64
+    to: u64
+    ink: f32
+    all: f32
+    mark: u32
+    /// Fin de ligne imposée.
+    turn: bool = false
+}
+
+priv fn pieces(text: str, marks: [Mark], size: f32, mut out: Vec<Piece>) needs { Ruler } {
+    let stops: Vec<u64> = []
+    let pens: Vec<f32> = []
+    let start: u64 = 0
+    for m in 0..marks.len() {
+        let end = marks[m].to
+        while start < end {
+            let stop = start
+            while stop < end && text.byte(stop) != '\n' { stop += 1 }
+            let first = out.len()
+            stops.clear()
+            let i = start
+            while i < stop {
+                let from = i
+                while i < stop && text.byte(i) != ' ' { i += 1 }
+                let word = i
+                while i < stop && text.byte(i) == ' ' { i += 1 }
+                out.push(Piece { from, word, to: i, ink: 0.0, all: 0.0, mark: m.to_u32() })
+                stops.push(from - start)
+                stops.push(word - start)
+                stops.push(i - start)
+            }
+            if stops.len() > 0 {
+                let line: view str = text[start..stop]
+                Ruler.offsets(line, size, marks[m].face, stops, mut pens)
+                for k in first..out.len() {
+                    let at = (k - first) * 3
+                    out[k].ink = pens[at + 1] - pens[at]
+                    out[k].all = pens[at + 2] - pens[at]
+                }
+            }
+            if stop < end {
+                out.push(Piece { from: stop, word: stop, to: stop + 1, ink: 0.0, all: 0.0, mark: m.to_u32(), turn: true })
+                stop += 1
+            }
+            start = stop
+        }
+    }
+}
+
+priv fn place(mut out: Vec<Frag>, line: u32, x: f32, w: f32, from: u64, to: u64, mark: u32) {
+    let n = out.len()
+    if n > 0 && out[n - 1].line == line && out[n - 1].mark == mark && out[n - 1].to == from {
+        out[n - 1].to = to
+        out[n - 1].w = x + w - out[n - 1].x
+        return
+    }
+    out.push(Frag { line, x, w, from, to, mark })
+}
+
+/// Coupe un mot plus large que la ligne, entre deux caractères.
+priv fn chop(text: str, p: Piece, face: u8, size: f32, width: f32, mut line: u32, mut x: f32, mut out: Vec<Frag>) needs { Ruler } {
+    let word: view str = text[p.from..p.word]
+    let stops: Vec<u64> = []
+    let at: u64 = 0
+    while at < word.len() {
+        at += 1
+        while at < word.len() && !ui.utf8_is_lead(word.byte(at)) { at += 1 }
+        stops.push(at)
+    }
+    let pens: Vec<f32> = []
+    Ruler.offsets(word, size, face, stops, mut pens)
+    let from: u64 = 0
+    let base: f32 = 0.0
+    for k in 0..stops.len() {
+        let fits = x + pens[k] - base <= width || (x == 0.0 && (if k == 0 { true } else { stops[k - 1] == from }))
+        if fits { continue }
+        let end = if k == 0 { from } else { stops[k - 1] }
+        if end > from { place(mut out, line, x, pens[k - 1] - base, p.from + from, p.from + end, p.mark) }
+        line += 1
+        x = 0.0
+        base = if k == 0 { 0.0 } else { pens[k - 1] }
+        from = end
+    }
+    if from < word.len() {
+        place(mut out, line, x, p.ink - base, p.from + from, p.word, p.mark)
+        x += p.ink - base
+    }
+    if p.to > p.word {
+        place(mut out, line, x, p.all - p.ink, p.word, p.to, p.mark)
+        x += p.all - p.ink
+    }
+}
+
+/// Répartit `text` sur des lignes de `width` points. Renvoie leur nombre, au moins une.
+/// Seule l'espace ordinaire coupe : une espace insécable garde « 12 € » ou « Vraiment ? » entier.
+pub fn flow(text: str, marks: [Mark], size: f32, width: f32, mut out: Vec<Frag>) -> u32 needs { Ruler } {
+    let all: Vec<Piece> = []
+    pieces(text, marks, size, mut all)
+    let line: u32 = 0
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].turn {
+            line += 1
+            x = 0.0
+            i += 1
+            continue
+        }
+        // Des morceaux collés, comme « **gras**, », forment un seul mot.
+        let end = i
+        let need: f32 = 0.0
+        loop {
+            let p = all[end]
+            end += 1
+            if p.word < p.to || end >= all.len() || all[end].turn { need += p.ink; break }
+            need += p.all
+        }
+        if x > 0.0 && x + need > width + 0.01 {
+            line += 1
+            x = 0.0
+        }
+        for k in i..end {
+            let p = all[k]
+            if x + p.ink > width + 0.01 {
+                chop(text, p, marks[p.mark.to_u64()].face, size, width, mut line, mut x, mut out)
+            } else {
+                place(mut out, line, x, p.all, p.from, p.to, p.mark)
+                x += p.all
+            }
+        }
+        i = end
+    }
+    line + 1
+}
+
+/// Ce qu'un clic déclenche dans une feuille.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    None
+    /// Ouvre ou ferme les étapes qui commencent à cette entrée.
+    Group(u64)
+    /// Ouvre ou ferme le plan de ce message.
+    Plan(u64)
+    /// Ouvre ou ferme une cellule ou une réflexion.
+    Step(u64)
+    /// Montre le code (faux) ou la sortie (vrai) d'une cellule.
+    Tab { entry: u64, output: bool }
+    /// Montre une cellule en entier.
+    Whole(u64)
+    /// Copie une cellule, un message, ou son bloc de code `block`.
+    Copy { entry: u64, block: Option<u64> }
+    Link { entry: u64, link: u64 }
+    /// Répond à une question avec le choix de ce rang.
+    Reply { entry: u64, choice: u64 }
+    Retry
+}
+
+@derive(Copy)
+pub struct Word {
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub size: f32, pub ink: u32, pub face: u8
+    pub from: u64, pub to: u64
+    /// Une étiquette de l'interface : elle est dans `tags`, et ne se sélectionne pas.
+    pub tag: bool = false
+}
+@derive(Copy)
+pub struct Plate { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub fill: u32 = 0, pub radius: f32 = 0.0, pub rim: u32 = 0 }
+@derive(Copy)
+pub struct Sign { pub x: f32, pub y: f32, pub size: f32, pub icon: u32, pub ink: u32 }
+@derive(Copy)
+pub struct Spot { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub act: Act, pub radius: f32 = 6.0 }
+
+/// Un contenu déjà placé, du haut (0) jusqu'à `h`.
+pub struct Sheet {
+    pub h: f32 = 0.0
+    /// Tout le texte dans l'ordre de lecture : `words` y pointe, et la sélection le copie.
+    pub text: str = ""
+    pub tags: str = ""
+    pub words: Vec<Word> = []
+    pub plates: Vec<Plate> = []
+    pub signs: Vec<Sign> = []
+    pub spots: Vec<Spot> = []
+    pub links: Vec<str> = []
+}
+
+/// Hauteur dessinée d'une ligne, centrée dans son interligne.
+pub fn box_h(size: f32) -> f32 { size * 1.4 }
+
+priv fn measure(text: str, size: f32, face: u8) -> f32 needs { Ruler } {
+    if text == "" { return 0.0 }
+    let pens: Vec<f32> = []
+    Ruler.offsets(text, size, face, [text.len()], mut pens)
+    pens[0]
+}
+
+/// Écrit une étiquette sur une ligne, et renvoie sa largeur.
+pub fn Sheet.tag(mut s: Sheet, text: str, x: f32, y: f32, leading: f32, size: f32, face: u8, ink: u32) -> f32 needs { Ruler } {
+    if text == "" { return 0.0 }
+    let w = measure(text, size, face)
+    let from = s.tags.len()
+    s.tags.push(text)
+    let h = box_h(size)
+    s.words.push(Word { x, y: y + (leading - h) * 0.5, w, h, size, ink, face, from, to: s.tags.len(), tag: true })
+    w
+}
+
+/// Comme `tag`, mais coupe avec « … » au-delà de `room` points.
+pub fn Sheet.short(mut s: Sheet, text: str, room: f32, x: f32, y: f32, leading: f32, size: f32, face: u8, ink: u32) -> f32 needs { Ruler } {
+    s.tag(fit(text, size, face, room), x, y, leading, size, face, ink)
+}
+
+/// Nombre de caractères.
+pub fn count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if ui.utf8_is_lead(text.byte(i)) { n += 1 } }
+    n
+}
+
+/// Les `n` premiers caractères.
+pub fn take(text: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if !ui.utf8_is_lead(text.byte(i)) { continue }
+        if seen == n { return text[..i].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+/// `text`, raccourci avec « … » s'il dépasse `room` points.
+pub fn fit(text: str, size: f32, face: u8, room: f32) -> str needs { Ruler } {
+    if measure(text, size, face) <= room { return text.clone() }
+    let stops: Vec<u64> = []
+    for i in 0..text.len() { if ui.utf8_is_lead(text.byte(i)) { stops.push(i) } }
+    let pens: Vec<f32> = []
+    Ruler.offsets(text, size, face, stops, mut pens)
+    let left = room - measure("…", size, face)
+    let cut: u64 = 0
+    for k in 0..stops.len() { if pens[k] <= left { cut = stops[k] } }
+    "${text[..cut]}…"
+}
+
+/// Les mots de `text` qui tiennent sur une première ligne.
+pub fn first(text: str, size: f32, room: f32) -> str needs { Ruler } {
+    if measure(text, size, 0) <= room { return text.clone() }
+    let frags: Vec<Frag> = []
+    let _ = flow(text, [Mark { to: text.len() }], size, room, mut frags)
+    let end: u64 = 0
+    for f in frags { if f.line == 0 { end = f.to } }
+    text[..end].trim_end()
+}
+
+/// Écrit un repère de liste, sélectionnable avec la ligne qui le suit.
+pub fn Sheet.lead(mut s: Sheet, text: str, x: f32, y: f32, leading: f32, size: f32, ink: u32) needs { Ruler } {
+    let from = s.text.len()
+    s.text.push(text)
+    let h = box_h(size)
+    s.words.push(Word { x, y: y + (leading - h) * 0.5, w: measure(text, size, 0), h, size, ink, face: 0, from, to: from + text.len() })
+    s.text.push(" ")
+}
+
+/// Écrit un paragraphe à partir de `y` et renvoie sa hauteur. `s.h` ne change pas.
+pub fn Sheet.prose(mut s: Sheet, text: str, marks: [Mark], x: f32, y: f32, width: f32, size: f32, leading: f32, entry: u64 = 0, links: u64 = 0) -> f32 needs { Ruler } {
+    if text == "" { return leading }
+    let frags: Vec<Frag> = []
+    let lines = flow(text, marks, size, width, mut frags)
+    let base = s.text.len()
+    s.text.push(text)
+    s.text.push("\n")
+    let h = box_h(size)
+    for f in frags {
+        let m = marks[f.mark.to_u64()]
+        let top = y + f.line.to_f32() * leading
+        if m.chip {
+            s.plates.push(Plate { x: x + f.x - 3.0, y: top + (leading - size - 6.0) * 0.5, w: f.w + 6.0, h: size + 6.0, fill: 0x22262aff, radius: 5.0 })
+        }
+        if m.struck {
+            s.plates.push(Plate { x: x + f.x, y: top + leading * 0.5, w: f.w, h: 1.0, fill: toile.thin(m.ink, 0.7) })
+        }
+        if m.link > 0 {
+            s.spots.push(Spot { x: x + f.x - 2.0, y: top, w: f.w + 4.0, h: leading, act: .Link { entry, link: links + m.link.to_u64() - 1 }, radius: 5.0 })
+        }
+        s.words.push(Word { x: x + f.x, y: top + (leading - h) * 0.5, w: f.w, h, size, ink: m.ink, face: m.face, from: base + f.from, to: base + f.to })
+    }
+    lines.to_f32() * leading
+}
+
+/// Déplace vers la droite les mots, boîtes et zones ajoutés depuis ces rangs.
+pub fn Sheet.shift(mut s: Sheet, words: u64, plates: u64, spots: u64, dx: f32) {
+    for i in words..s.words.len() { s.words[i].x += dx }
+    for i in plates..s.plates.len() { s.plates[i].x += dx }
+    for i in spots..s.spots.len() { s.spots[i].x += dx }
+}
+
+/// La zone cliquable sous le pointeur, la dernière posée d'abord.
+pub fn Sheet.hit(s: Sheet, x: f32, y: f32) -> Option<u64> {
+    let i = s.spots.len()
+    while i > 0 {
+        i -= 1
+        let p = s.spots[i]
+        if x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h { return .Some(i) }
+    }
+    .None
+}
+
+/// Le caractère le plus proche d'un point, comme position dans `text`.
+pub fn Sheet.caret(s: Sheet, x: f32, y: f32) -> u64 needs { Ruler } {
+    if s.words.len() == 0 { return 0 }
+    let best: u64 = 0
+    let least: f32 = 1.0e12
+    let any = false
+    for i in 0..s.words.len() {
+        let w = s.words[i]
+        if w.tag { continue }
+        any = true
+        let mid = w.y + w.h * 0.5
+        let dy = if y < mid { mid - y } else { y - mid }
+        let dx = if x < w.x { w.x - x } else if x > w.x + w.w { x - w.x - w.w } else { 0.0 }
+        // D'abord la bonne ligne, ensuite le bon mot.
+        let far = (if dy < w.h * 0.8 { 0.0 } else { dy * 1000.0 }) + dx
+        if far < least { least = far; best = i }
+    }
+    if !any { return 0 }
+    let w = s.words[best]
+    let part: view str = s.text[w.from..w.to]
+    let stops: Vec<u64> = [0]
+    for i in 1..part.len() { if ui.utf8_is_lead(part.byte(i)) { stops.push(i) } }
+    stops.push(part.len())
+    let pens: Vec<f32> = []
+    Ruler.offsets(part, w.size, w.face, stops, mut pens)
+    let at: u64 = 0
+    for k in 1..stops.len() {
+        if x - w.x > (pens[k - 1] + pens[k]) * 0.5 { at = stops[k] }
+    }
+    w.from + at
+}
+
+/// Les rectangles de la sélection entre deux positions de `text`.
+pub fn Sheet.shade(s: Sheet, from: u64, to: u64, mut out: Vec<ui.Rect>) needs { Ruler } {
+    let pens: Vec<f32> = []
+    for w in s.words {
+        if w.tag { continue }
+        let a = if w.from > from { w.from } else { from }
+        let b = if w.to < to { w.to } else { to }
+        if a >= b { continue }
+        let part: view str = s.text[w.from..w.to]
+        Ruler.offsets(part, w.size, w.face, [a - w.from, b - w.from], mut pens)
+        out.push(ui.Rect.new(w.x + pens[0], w.y - 1.0, pens[1] - pens[0], w.h + 2.0))
+    }
+}

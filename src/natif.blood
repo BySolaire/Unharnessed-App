@@ -1,0 +1,167 @@
+/// Les quelques fonctions que seule AppKit offre, écrites dans `natif/`.
+namespace natif
+
+pub extern service Mac {
+    fn dress(x: f64, y: f64) = "uh_dress"
+    fn grab(clicks: i32) = "uh_grab"
+    fn raise(host: u64) = "uh_raise"
+    fn journal(path: std.ffi.CStr, version: std.ffi.CStr) = "uh_journal"
+    fn glass(host: u64, art: std.ffi.CStr, on: i32, still: i32, x: f64, y: f64, w: f64, h: f64) -> i32 = "uh_glass"
+    fn drops(mut out: [u8]) -> std.ffi.CSize = "uh_drops"
+    fn menu_begin() = "uh_menu_begin"
+    fn menu_line(label: std.ffi.CStr, key: std.ffi.CStr, mods: i32, flags: i32, icon: std.ffi.CStr, font: std.ffi.CStr) = "uh_menu_line"
+    fn menu_open(x: f64, y: f64) = "uh_menu_open"
+    fn menu_choice() -> i32 = "uh_menu_choice"
+    fn zone(at: i64) -> i64 = "uh_zone"
+    fn wishes() -> i32 = "uh_wishes"
+    fn attention() = "uh_attention"
+    fn active() -> i32 = "uh_active"
+    fn ask(title: std.ffi.CStr, text: std.ffi.CStr, no: std.ffi.CStr, yes: std.ffi.CStr) -> i32 = "uh_ask"
+    fn reveal(path: std.ffi.CStr) = "uh_reveal"
+    fn dress_as(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "uh_dress_as"
+    fn pty(dir: std.ffi.CStr, command: std.ffi.CStr, env: [u8], rows: i32, cols: i32, mut pid: Pid) -> i32 = "uh_pty"
+    fn pty_stop(pid: i32, hard: i32) -> i32 = "uh_pty_stop"
+    fn picture(path: std.ffi.CStr, side: i32, mut out: [u8], mut w: Pid, mut h: Pid) -> i32 = "uh_picture"
+    fn logo(path: std.ffi.CStr, side: i32, mut out: [u8]) -> i32 = "uh_logo"
+    fn paste(dir: std.ffi.CStr, mut out: [u8]) -> std.ffi.CSize = "uh_paste"
+    fn voice_ready() -> i32 = "uh_voice_ready"
+    fn voice_start() = "uh_voice_start"
+    fn voice_finish() = "uh_voice_finish"
+    fn voice_cancel() = "uh_voice_cancel"
+    fn voice_poll(mut out: [u8], mut volume: Pid) -> i32 = "uh_voice_poll"
+    fn pty_size(fd: i32, rows: i32, cols: i32) -> i32 = "uh_pty_size"
+}
+@repr(C) pub struct Pid { pub value: i32 }
+
+/// Garde les messages d'erreur dans un fichier quand personne ne les lit.
+pub fn journal(path: str, version: str) needs { Mac } {
+    provide { std.mem.Arena } { Mac.journal(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }, std.ffi.CStr.from_str(version) catch { std.Malformed { .. } => return }) }
+}
+
+/// Pose le verre d'Apple sous `at`. Faux s'il n'existe pas sur ce Mac, ou si `at` est vide.
+pub fn glass(host: u64, art: str, still: bool, at: ui.Rect) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(art) catch { std.Malformed { .. } => return false }
+        Mac.glass(host, file, if at.w > 0.0 { 1 } else { 0 }, if still { 1 } else { 0 }, at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64()) == 1
+    }
+}
+
+/// Lance un shell dans un pseudo-terminal, relié comme un autre processus. Avec `command`, il ne fait qu'elle.
+pub fn shell(dir: str, command: str, vars: Vec<str>, rows: u64, cols: u64) -> Option<pipe.Link> needs { Mac, std.os.Libc } {
+    let env = std.bytes.Bytes.new()
+    for v in vars { if v != "" && !v.contains("\0") { env.push_str(v); env.push_byte(0) } }
+    env.push_byte(0)
+    let pid = Pid { value: 0 }
+    let fd: i32 = provide { std.mem.Arena } {
+        let at = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => return .None }
+        let said = std.ffi.CStr.from_str(command) catch { std.Malformed { .. } => return .None }
+        Mac.pty(at, said, env.view_of(), rows.to_i32(), cols.to_i32(), mut pid)
+    }
+    if fd < 0 { return .None }
+    .Some(pipe.Link.both(pid.value, fd))
+}
+
+/// Une ligne de menu. `sub` la range dans le sous-menu de la précédente.
+pub struct Line {
+    pub label: str
+    pub icon: u32 = 0
+    pub key: str = ""
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub off: bool = false
+    pub checked: bool = false
+    pub rule: bool = false
+    pub sub: bool = false
+}
+
+/// Ouvre un menu du système en (`x`, `y`). La réponse arrive par `choice`.
+pub fn menu(lines: Vec<Line>, x: f32, y: f32, font: str) needs { Mac } {
+    Mac.menu_begin()
+    for l in lines {
+        let icon = ""
+        if l.icon != 0 { std.text.push_scalar(mut icon, l.icon) }
+        let mods: i32 = (if l.cmd { 1 } else { 0 }) + (if l.shift { 2 } else { 0 }) + (if l.alt { 4 } else { 0 })
+        let flags: i32 = (if l.off { 0 } else { 1 }) + (if l.checked { 2 } else { 0 }) + (if l.rule { 4 } else { 0 }) + (if l.sub { 8 } else { 0 })
+        provide { std.mem.Arena } {
+            let label = std.ffi.CStr.from_str(l.label) catch { std.Malformed { .. } => c"?" }
+            let key = std.ffi.CStr.from_str(l.key) catch { std.Malformed { .. } => c"" }
+            let mark = std.ffi.CStr.from_str(icon) catch { std.Malformed { .. } => c"" }
+            let face = std.ffi.CStr.from_str(font) catch { std.Malformed { .. } => c"" }
+            Mac.menu_line(label, key, mods, flags, mark, face)
+        }
+    }
+    Mac.menu_open(x.to_f64(), y.to_f64())
+}
+
+/// Pose une question avec les boîtes du système. Vrai si l'utilisateur choisit `yes`.
+pub fn ask(title: str, text: str, no: str, yes: str = "") -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => c"?" }
+        let b = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => c"" }
+        let n = std.ffi.CStr.from_str(no) catch { std.Malformed { .. } => c"OK" }
+        let y = std.ffi.CStr.from_str(yes) catch { std.Malformed { .. } => c"" }
+        Mac.ask(a, b, n, y) == 1
+    }
+}
+
+/// Donne à un fichier les droits et les attributs d'un autre.
+pub fn dress_as(from: str, to: str) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => return false }
+        let b = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => return false }
+        Mac.dress_as(a, b) == 1
+    }
+}
+
+/// Une image réduite à `side` pixels : largeur, hauteur et pixels.
+pub fn picture(path: str, side: u32) -> Option<(u32, u32, Vec<u8>)> needs { Mac } {
+    let n = std.num.clamp<u32>(side, 1, 4096)
+    let room: Vec<u8> = Vec.filled(n.to_u64() * n.to_u64() * 4, 0)
+    let w = Pid { value: 0 }
+    let h = Pid { value: 0 }
+    let ok: i32 = provide { std.mem.Arena } { Mac.picture(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }, n.to_i32(), mut room.items.slice_mut(0, room.len()), mut w, mut h) }
+    if ok != 1 { return .None }
+    room.truncate(w.value.to_u64() * h.value.to_u64() * 4)
+    .Some((w.value.to_u32(), h.value.to_u32(), move room))
+}
+
+/// Un logo de n'importe quel format, SVG compris, au centre d'un carré de `side` pixels.
+pub fn logo(path: str, side: u64) -> Option<Vec<u8>> needs { Mac } {
+    let room: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let ok: i32 = provide { std.mem.Arena } { Mac.logo(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }, side.to_i32(), mut room.items.slice_mut(0, room.len())) }
+    if ok == 1 { .Some(move room) } else { .None }
+}
+
+/// Les fichiers du presse-papiers, ou l'image qu'il contient, rangée dans `dir`.
+pub fn pasted(dir: str) -> Vec<str> needs { Mac } {
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    let n: u64 = provide { std.mem.Arena } { Mac.paste(std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => return [] }, mut room.items.slice_mut(0, 65536)).to_u64() }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..n { if room[i] == 0 { out.push(std.text.from_utf8_lossy(room.view_of()[from..i])); from = i + 1 } }
+    out
+}
+
+/// Ce que la dictée vient d'entendre : son état, le texte, et le volume.
+pub fn heard() -> (i32, str, f32) needs { Mac } {
+    let room: Vec<u8> = Vec.filled(32768, 0)
+    let level = Pid { value: 0 }
+    let state = Mac.voice_poll(mut room.items.slice_mut(0, 32768), mut level)
+    let n: u64 = 0
+    while n < 32768 && room[n] != 0 { n += 1 }
+    (state, std.text.from_utf8_lossy(room.view_of()[..n]), level.value.to_f32() * 0.000001)
+}
+
+/// Ouvre un dossier dans le Finder.
+pub fn reveal(path: str) needs { Mac } { provide { std.mem.Arena } { Mac.reveal(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }) } }
+
+/// Les fichiers déposés sur la fenêtre depuis le dernier appel.
+pub fn drops() -> Vec<str> needs { Mac } {
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    let n = Mac.drops(mut room.items.slice_mut(0, 65536)).to_u64()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..n { if room[i] == 0 { let part: str = std.text.from_utf8_lossy(room.view_of()[from..i]); if part != "" { out.push(part) }; from = i + 1 } }
+    out
+}

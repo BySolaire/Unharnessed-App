@@ -1,0 +1,162 @@
+/// Les orbes au travail. Les mêmes points prennent une forme par type d'étape et coulent de l'une
+/// à l'autre. La teinte suit la famille du modèle.
+namespace orbe
+
+@derive(Copy, Eq, Show)
+pub enum Orb {
+    /// Démarrage ou connexion : une lente spirale.
+    Wake
+    /// Réflexion : trois rubans autour d'un noyau.
+    Think
+    /// Lecture ou recherche : un globe balayé par une lumière.
+    Search
+    /// Une commande : une hélice rapide.
+    Run
+    /// Du texte ou du code : une sphère liquide.
+    Write
+    /// Condensation du contexte : une sphère qui se replie.
+    Fold
+    /// À l'utilisateur de jouer : complète et immobile.
+    Hold
+}
+
+const DOTS: u64 = 60
+const GOLDEN: f32 = 2.399963
+const TAU: f32 = 6.2831853
+const AMBER: u32 = 0xffcc92ff
+
+@derive(Copy) struct Dot { x: f32, y: f32, z: f32, glow: f32 }
+
+priv fn lean(x: f32, y: f32, z: f32, glow: f32 = 0.0) -> Dot { Dot { x: x * 0.9211 - y * 0.3894, y: x * 0.3894 + y * 0.9211, z, glow } }
+
+/// Des points répartis sur une sphère, qui tourne autour d'un axe penché.
+priv fn globe(i: f32, spin: f32) -> Dot {
+    let y = 1.0 - 2.0 * (i + 0.5) / 60.0
+    let ring = std.f32.sqrt(1.0 - y * y)
+    let a = i * GOLDEN + spin
+    lean(ring * std.f32.cos(a), y, ring * std.f32.sin(a))
+}
+
+priv fn root(v: f32) -> f32 { std.f32.sqrt(std.num.max<f32>(v, 0.0)) }
+
+/// Une cellule n'a qu'un titre.
+pub fn of_tool(title: str) -> Orb {
+    let t = title.lower()
+    for lead in ["↳", " "] { while t.starts_with(lead) { t = t[lead.len()..].clone() } }
+    for w in ["lire", "chercher", "voir", "web", "read", "grep", "glob", "search", "list"] { if t.starts_with(w) { return .Search } }
+    for w in ["écrire", "ecrire", "modifier", "write", "edit", "file ", "create"] { if t.starts_with(w) { return .Write } }
+    .Run
+}
+
+priv fn dot(o: Orb, n: u64, t: f32) -> Dot {
+    let i = n.to_f32()
+    match o {
+        .Wake => {
+            let r = std.f32.sqrt((i + 0.5) / 60.0)
+            let breath = 0.86 + 0.12 * std.f32.sin(t * 1.9 - r * 2.2)
+            let a = i * GOLDEN + t * (1.5 - r)
+            Dot { x: r * breath * std.f32.cos(a), y: r * breath * std.f32.sin(a), z: 0.9 - 1.3 * r, glow: 0.3 * std.num.max<f32>(std.f32.sin(t * 1.9 - r * 5.0), 0.0) }
+        }
+        .Think => {
+            let tilt = std.f32.sin(t * 1.35 + (n % 3).to_f32() * TAU / 3.0)
+            let a = (n / 3).to_f32() * TAU / 20.0 + t * 0.6
+            let sn = std.f32.sin(a)
+            let cs = std.f32.cos(a)
+            let r = 0.9 + 0.07 * std.f32.sin(t * 2.6)
+            Dot { x: r * (cs * 0.94 - sn * tilt * 0.34), y: r * (cs * 0.34 + sn * tilt * 0.94), z: sn * root(1.0 - tilt * tilt), glow: 0.0 }
+        }
+        .Search => {
+            let d = globe(i, t * 0.55)
+            // La lumière fait le tour plus vite que le globe ne tourne.
+            let gap = look.turn(std.f32.atan2(d.z, d.x) - t * 2.7, TAU) / TAU
+            d.glow = std.num.max<f32>(1.0 - gap * 2.6, 0.0)
+            d
+        }
+        .Run => {
+            // Deux brins autour de l'axe, et une impulsion qui court le long.
+            let y = 0.94 - 1.88 * (n / 2).to_f32() / 29.0
+            let ring = root(1.0 - y * y)
+            let a = y * 3.3 + (n % 2).to_f32() * TAU * 0.5 + t * 4.2
+            let at = 1.0 - 2.0 * look.turn(t * 0.8, 1.0)
+            lean(ring * std.f32.cos(a), y, ring * std.f32.sin(a), std.num.max<f32>(1.0 - (y - at).abs() * 3.5, 0.0))
+        }
+        .Write => {
+            let line = (n / 10).to_f32()
+            let across = (n % 10).to_f32() / 9.0 * 2.0 - 1.0
+            let level = (line - 2.5) * 0.335
+            let x = across * root(1.0 - level * level) * 0.97
+            let swell = std.f32.sin(x * 3.1 + line * 0.9 - t * 4.0)
+            Dot { x, y: level + 0.13 * swell * (1.0 - across * across), z: 0.75 - 0.9 * across.abs(), glow: 0.45 * std.num.max<f32>(swell, 0.0) }
+        }
+        .Fold => {
+            let beat = 0.5 + 0.5 * std.f32.sin(t * 2.3 - i / 60.0 * 1.4)
+            let r = 0.34 + 0.62 * beat
+            let d = globe(i, t * 1.1 + (1.0 - beat) * 1.6)
+            Dot { x: d.x * r, y: d.y * r, z: d.z, glow: 0.5 * (1.0 - beat) }
+        }
+        .Hold => globe(i, 0.6)
+    }
+}
+
+/// La forme en cours et celle d'où elle vient.
+@derive(Copy)
+pub struct Morph { pub from: Orb = .Wake, pub to: Orb = .Wake, pub since: u64 = 0 }
+
+pub fn still(o: Orb) -> Morph { Morph { from: o, to: o } }
+
+pub fn Morph.towards(mut m: Morph, o: Orb, now: u64) {
+    if m.to == o { return }
+    // Les étapes changent parfois plus vite qu'une transition : on repart de la dernière forme.
+    m.from = m.to
+    m.to = o
+    m.since = now
+}
+
+/// Dessine l'orbe dans un carré de `size` points.
+pub fn paint(m: Morph, tint: u32, x: f32, y: f32, size: f32, mut k: toile.Keep, mut b: toile.Brush) {
+    let mix: f32 = 1.0
+    if m.since > 0 && !k.still {
+        let t = std.num.min<f32>(k.now.saturating_sub(m.since).to_f32() / 550000000.0, 1.0)
+        mix = t * t * (3.0 - 2.0 * t)
+    }
+    // Un orbe à l'arrêt n'a plus besoin d'images : c'est à l'utilisateur de jouer.
+    let t = if m.to == .Hold && mix >= 1.0 { 0.0 } else { k.pulse() }
+    let ink = toile.blend(if m.from == .Hold { AMBER } else { tint }, if m.to == .Hold { AMBER } else { tint }, mix)
+    let dots: Vec<Dot> = Vec.with_capacity(DOTS)
+    for i in 0..DOTS {
+        let d = dot(m.to, i, t)
+        if mix < 1.0 {
+            let a = dot(m.from, i, t)
+            d = Dot { x: a.x + (d.x - a.x) * mix, y: a.y + (d.y - a.y) * mix, z: a.z + (d.z - a.z) * mix, glow: a.glow + (d.glow - a.glow) * mix }
+        }
+        dots.push(d)
+    }
+    dots.sort_by { a, c => if a.z < c.z { .Less } else if a.z > c.z { .Greater } else { .Equal } }
+    let cx = x + size * 0.5
+    let cy = y + size * 0.5
+    let radius = size * 0.42
+    for d in dots {
+        let near = std.num.clamp<f32>(d.z * 0.5 + 0.5, 0.0, 1.0)
+        let r = size * (0.021 + 0.02 * near + 0.016 * d.glow)
+        let light = toile.blend(ink, 0xffffffff, std.num.min<f32>(d.glow * 0.75, 1.0))
+        b.plate(cx + d.x * radius - r, cy + d.y * radius - r, r * 2.0, r * 2.0, toile.thin(light, 0.2 + 0.62 * near + 0.4 * d.glow), r)
+    }
+}
+
+test "chaque forme reste dans son cercle, et l'arrêt ne demande plus d'images" {
+    for o in [Orb.Wake, Orb.Think, Orb.Search, Orb.Run, Orb.Write, Orb.Fold, Orb.Hold] {
+        for i in 0..DOTS {
+            for step in 0..20u64 {
+                let d = dot(o, i, step.to_f32() * 0.37)
+                assert d.x * d.x + d.y * d.y < 1.35 && d.glow >= 0.0 && d.glow <= 1.0
+            }
+        }
+    }
+    let k = toile.Keep { now: 5_000_000_000 }
+    let b = toile.Brush {}
+    b.reset(100.0, 100.0)
+    paint(still(.Hold), look.ICE, 0.0, 0.0, 20.0, mut k, mut b)
+    assert b.ops.len() == DOTS && !k.alive
+    paint(still(.Run), look.ICE, 0.0, 0.0, 20.0, mut k, mut b)
+    assert k.alive
+}

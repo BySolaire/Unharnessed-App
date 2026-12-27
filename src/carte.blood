@@ -1,0 +1,623 @@
+/// La carte d'une pull request : un titre, le graphe des commits, où l'on en est, et le clic suivant.
+/// Les lignes glissent quand un commit arrive, les traits se dessinent, et un titre qui change s'épelle
+/// lettre par lettre.
+namespace carte
+
+const ROW: f32 = 27.0
+const WIDE: f32 = 50.0
+const BLUE: u32 = 0x6aa5ffff
+const TEAL: u32 = 0x43cf9bff
+const GREY: u32 = 0x7b7b82ff
+const AMBER: u32 = 0xf0a94cff
+const GREEN: u32 = 0x35c98cff
+const RED: u32 = 0xf07a7aff
+const VIOLET: u32 = 0xa88bffff
+const BACK: u32 = 0x202022ff
+const MUTED: u32 = 0x909091ff
+pub const GRAPH: u32 = 40
+pub const TITLE: u32 = 41
+
+priv fn ink(t: demande.Tone) -> u32 { match t { .Quiet => look.DIM, .Good => GREEN, .Warn => AMBER, .Bad => RED, .Done => VIOLET } }
+priv fn lane_x(lane: u64) -> f32 { if lane == graphe.BASE { 9.0 } else if lane == graphe.OWN { 21.0 } else { 33.0 } }
+/// Une couleur à `part` de sa force, sur le fond de la carte : deux traits superposés ne s'assombrissent pas.
+priv fn thin(rgba: u32, part: f32) -> u32 { toile.over((rgba & 0xffffff00) | (part * 255.0 + 0.5).to_u32(), BACK) }
+
+/// Un point, un anneau (pas encore un commit, ou une fusion), ou un signe.
+@derive(Copy, Eq) enum Node { Dot, Ring, Check, Alert }
+
+struct Line {
+    /// Suit la ligne quand d'autres viennent se placer avant.
+    key: str = ""
+    lane: u64 = 0
+    node: Node = .Dot
+    ink: u32 = 0
+    /// La base entre dans la branche ici.
+    merge: bool = false
+    spin: bool = false
+    title: str = ""
+    strong: bool = false
+    tint: u32 = 0
+    branch: str = ""
+    branch_ink: u32 = 0
+    /// Les conflits de ce commit, ou 0 une fois réglés.
+    held: Option<u64> = .None
+    id: str = ""
+    right: str = ""
+    right_ink: u32 = 0
+}
+@derive(Copy) struct Trait { a: u64, b: u64, ink: u32, dashed: bool = false, up: bool = false, born: u64 = 0 }
+struct Seen { key: str, born: u64, title: str, changed: u64 = 0 }
+
+/// Ce qui a déjà été montré, pour animer seulement ce qui est nouveau.
+@derive(std.Default)
+pub struct Motion {
+    lines: Vec<Line> = []
+    traits: Vec<Trait> = []
+    rows: Vec<Seen> = []
+    drawn: Vec<(str, u64)> = []
+    opened: u64 = 0
+}
+
+priv fn since(then: u64, now: u64, ms: f32) -> f32 { std.num.clamp<f32>(now.saturating_sub(then).to_f32() / (ms * 1000000.0), 0.0, 1.0) }
+priv fn ago(at: u64, now: u64) -> str { let s = now.saturating_sub(at); if s < 60 { "à l’instant" } else if s < 3600 { "${s / 60} min" } else if s < 86400 { "${s / 3600} h" } else { "${s / 86400} j" } }
+
+// ------------------------------------------------------------------------------------- Les lignes
+
+priv fn lines(s: demande.State, clock: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let .Some(l) = s.local else { return out }
+    let current = s.current()
+    let merged = if current is .Some(p) { p.fate == .Merged } else { false }
+    let step = if s.phase == .Busy { s.step.kind.clone() } else { "" }
+    let own = if merged { VIOLET } else { BLUE }
+    // La fusion elle-même, en haut, dès qu'il y a une pull request.
+    if current is .Some(_) || step == "open" {
+        let held = s.open_conflicts()
+        let text = ""
+        let tone = demande.Tone.Quiet
+        if step == "fetch" || step == "check" || step == "open" { text = "vérification" } else if step == "settle" {
+            text = if held == 0 { "résolus" } else { "$held conflit${if held > 1 { "s" } else { "" }}" }
+            tone = if held == 0 { .Good } else { .Warn }
+        } else if (step == "seal" || step == "push") && (s.settled || held == 0) { text = "résolus"; tone = .Good } else if s.standing() is .Some(a) { text = a.0.lower(); tone = a.1 }
+        out.push(Line {
+            key: "merge", lane: graphe.BASE, node: if tone == .Quiet { .Ring } else if tone == .Good || tone == .Done { .Check } else { .Alert }
+            ink: if tone == .Quiet { GREY } else { ink(tone) }, spin: step == "open" || step == "fetch" || step == "check" || step == "merge"
+            title: if merged { "Fusionnée dans ${l.base}" } else { "Fusion dans ${l.base}" }, strong: step == "check" || step == "merge", right: text, right_ink: ink(tone)
+        })
+    }
+    let joining = l.merging || step == "join"
+    let named = false
+    if (l.files.len() > 0 && !merged) || joining {
+        named = true
+        let n = l.files.len()
+        let all = s.conflicts.len()
+        let branch = if joining { "" } else if l.on_base() { if s.text is .Some(t) { t.branch.clone() } else { "" } } else { l.branch.clone() }
+        out.push(Line {
+            // Le commit à venir prend la place de cette ligne.
+            key: "own-${s.graph.own + 1}", lane: graphe.OWN, node: .Ring, ink: own, merge: joining, spin: step == "commit" || (joining && step != "")
+            title: if joining { "Fusion de ${l.base} dans ${l.branch}" } else { "Changements non commités" }, strong: true, tint: if joining { BLUE } else { 0 }
+            // Sur la base, la branche n'existe qu'une fois le texte écrit.
+            branch, branch_ink: own
+            right: if joining { if all == 0 { "en cours" } else { "${all - std.num.min<u64>(s.open_conflicts(), all)}/$all" } } else if n == 1 { "1 fichier" } else { "$n fichiers" }, right_ink: look.SOFT
+        })
+    }
+    let main = false
+    let other = false
+    let place = s.graph.own
+    let last = s.graph.rows.len().saturating_sub(1)
+    for i in 0..s.graph.rows.len() {
+        let c = s.graph.rows[i].clone()
+        let held = held(s, c.id)
+        let branch = ""
+        let tone: u32 = 0
+        if c.lane == graphe.OWN && !named { named = true; branch = l.branch.clone(); tone = own }
+        if c.lane == graphe.BASE && !main { main = true; branch = l.base.clone(); tone = look.SOFT }
+        if c.lane == graphe.OTHER && !other { other = true; branch = s.graph.other.clone(); tone = TEAL }
+        let hot = held is .Some(n) && n > 0
+        // Les commits de la branche se comptent depuis le plus ancien : un nouveau prend la place du
+        // travail non commité, et les autres ne bougent pas.
+        let key = if c.lane != graphe.OWN || c.id == graphe.MORE { "${c.id}-${c.lane}" } else { "own-$place" }
+        if c.lane == graphe.OWN && c.id != graphe.MORE { place = place.saturating_sub(1) }
+        let who = if c.mine { "Toi" } else { prose.take(c.author, 16) }
+        let more = c.id == graphe.MORE
+        out.push(Line {
+            key, lane: c.lane, node: if c.merge && c.lane == graphe.OWN { .Ring } else { .Dot }
+            ink: if hot { AMBER } else if c.lane == graphe.OWN { own } else if c.lane == graphe.BASE { GREY } else { TEAL }
+            merge: c.merge && c.lane == graphe.OWN, spin: c.lane == graphe.OWN && place + 1 == s.graph.own && step == "push"
+            title: c.title.clone(), strong: c.lane == graphe.OWN && !more, tint: if c.lane == graphe.BASE && i != last { AMBER } else { 0 }
+            branch, branch_ink: tone, held
+            id: if more { "" } else { prose.take(c.id, 6) }, right: if more { "" } else { "$who · ${ago(c.at, clock)}" }, right_ink: look.DIM
+        })
+    }
+    out
+}
+
+/// Les conflits d'un commit qui sont encore dans les fichiers.
+priv fn held(s: demande.State, id: str) -> Option<u64> {
+    let hits: Vec<u64> = []
+    for k in 0..s.conflicts.len() { if s.conflicts[k].commit == id { hits.push(k) } }
+    if hits.len() == 0 { return .None }
+    if s.settled { return .Some(0) }
+    let .Some(left) = s.left else { return .Some(hits.len()) }
+    // Un fichier se règle du haut vers le bas : ses premiers conflits partent d'abord.
+    let open: u64 = 0
+    for h in hits {
+        let all: u64 = 0
+        let place: u64 = 0
+        for k in 0..s.conflicts.len() { if s.conflicts[k].file == s.conflicts[h].file { if k < h { place += 1 }; all += 1 } }
+        let still: u64 = 0
+        for x in left { if x.0 == s.conflicts[h].file { still = std.num.min<u64>(x.1, all) } }
+        if place >= all - still { open += 1 }
+    }
+    .Some(open)
+}
+
+/// Met à jour les lignes et leurs traits. Vrai tant que quelque chose bouge.
+pub fn prepare(mut s: demande.State, now: u64, clock: u64) -> bool {
+    let all = lines(s, clock)
+    let m = std.mem.take(mut s.motion)
+    if m.opened == 0 { m.opened = now }
+    let fresh = now < m.opened + 60_000_000
+    m.rows.retain { r => all.any({ l => l.key == r.key }) }
+    let moving = false
+    for i in 0..all.len() {
+        let known = false
+        for r in mut m.rows {
+            if r.key != all[i].key { continue }
+            known = true
+            if r.title != all[i].title { r.title = all[i].title.clone(); r.changed = now }
+        }
+        if !known { m.rows.push(Seen { key: all[i].key.clone(), born: now + (if fresh { i * 34_000_000 } else { 0 }), title: all[i].title.clone(), changed: if fresh { 0 } else { now } }) }
+    }
+    for r in m.rows { moving = moving || now < r.born + 1_500_000_000 || (r.changed > 0 && now < r.changed + 700_000_000) }
+    // Les traits : le long de chaque voie, puis celui de la fusion à venir.
+    m.traits.clear()
+    let top: u64 = if all.len() > 0 && all[0].key == "merge" { 1 } else { 0 }
+    let lanes: Vec<u64> = []
+    let merges: Vec<bool> = []
+    for k in top..all.len() { lanes.push(all[k].lane); merges.push(all[k].merge) }
+    for e in graphe.edges(lanes, merges) {
+        let (a, b) = (e.from + top, e.to + top)
+        let tone = if e.lane == graphe.BASE { GREY } else if e.lane == graphe.OTHER { TEAL } else if all[a].ink == VIOLET { VIOLET } else { BLUE }
+        m.traits.push(Trait { a, b, ink: tone, born: birth(mut m.drawn, "${all[a].key}|${all[b].key}", now) })
+    }
+    if top == 1 {
+        let own: Option<u64> = .None
+        for k in 0..all.len() { if own is .None && all[k].lane == graphe.OWN { own = .Some(k) } }
+        // Encore à venir : en pointillés jusqu'à la fusion.
+        if own is .Some(k) { m.traits.push(Trait { a: 0, b: k, ink: all[0].ink, dashed: all[0].ink != VIOLET, up: true, born: birth(mut m.drawn, "merge|${all[k].key}", now) }) }
+    }
+    for t in m.traits { moving = moving || now < t.born + 640_000_000 }
+    m.lines = move all
+    s.motion = move m
+    moving
+}
+priv fn birth(mut drawn: Vec<(str, u64)>, key: str, now: u64) -> u64 { for d in drawn { if d.0 == key { return d.1 } }; drawn.push((key.clone(), now)); now }
+
+// ------------------------------------------------------------------------------------- Les traits
+
+/// Les points d'un trait entre deux lignes. Une autre voie n'est rejointe qu'à la toute fin.
+priv fn trace(from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
+    if from.0 == to.0 { return [from, to] }
+    let bend = std.num.min<f32>(to.1 - from.1, ROW * 1.35)
+    let top = to.1 - bend
+    let out: Vec<(f32, f32)> = [from, (from.0, top)]
+    for i in 1..15u64 {
+        let t = i.to_f32() / 14.0
+        // Une courbe qui part et arrive à la verticale.
+        out.push((from.0 + (to.0 - from.0) * t * t * (3.0 - 2.0 * t), top + bend * t))
+    }
+    out
+}
+
+/// Peint la part `t` d'une suite de points, pleine ou en pointillés.
+priv fn stroke(points: Vec<(f32, f32)>, t: f32, dashed: bool, rgba: u32, x: f32, y: f32, mut b: toile.Brush) {
+    let total: f32 = 0.0
+    for k in 1..points.len() { total += long(points[k - 1], points[k]) }
+    let most = total * std.num.clamp<f32>(t, 0.0, 1.0)
+    let at: f32 = 0.0
+    for k in 1..points.len() {
+        let (p, q) = (points[k - 1], points[k])
+        let n = long(p, q)
+        if n <= 0.0 { continue }
+        let end = std.num.min<f32>(at + n, most)
+        let from = at
+        while from < end {
+            // Un trait de 2,5 points, puis 3 points de vide.
+            let place = from - std.f32.floor(from / 5.5) * 5.5
+            let to = if dashed { std.num.min<f32>(end, from + (if place < 2.5 { 2.5 - place } else { 5.5 - place })) } else { end }
+            if to - from < 0.001 { to = from + 0.01 }
+            if !dashed || place < 2.5 {
+                let u = (from - at) / n
+                let v = (std.num.min<f32>(to, end) - at) / n
+                // Les bouts sont ronds : un pointillé se raccourcit d'autant pour garder sa longueur.
+                if dashed && place < 0.001 && to - from >= 2.4 { u += 0.75 / n; v -= 0.75 / n }
+                b.line(x + p.0 + (q.0 - p.0) * u, y + p.1 + (q.1 - p.1) * u, x + p.0 + (q.0 - p.0) * v, y + p.1 + (q.1 - p.1) * v, 1.5, rgba)
+            }
+            from = to
+        }
+        at += n
+        if at >= most { return }
+    }
+}
+priv fn long(a: (f32, f32), b: (f32, f32)) -> f32 { std.f32.sqrt((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)) }
+
+priv fn seat(mut k: toile.Keep, key: str, i: u64) -> f32 { k.spring(toile.name("pr-rang $key"), i.to_f32() * ROW) }
+
+/// Le graphe, à gauche des titres.
+pub fn paint(m: Motion, at: ui.Rect, mut k: toile.Keep, mut b: toile.Brush) {
+    let old = b.enclose(at)
+    let ys: Vec<f32> = []
+    for i in 0..m.lines.len() { ys.push(seat(mut k, m.lines[i].key, i) + ROW * 0.5) }
+    for t in m.traits {
+        let (ax, bx) = (lane_x(m.lines[t.a].lane), lane_x(m.lines[t.b].lane))
+        // Du commit le plus ancien vers le plus récent.
+        let points: Vec<(f32, f32)> = []
+        if t.up {
+            // La même courbe que les autres, à l'envers.
+            for p in trace((bx, 0.0 - ys[t.b]), (ax, 0.0 - ys[t.a])) { points.push((p.0, 0.0 - p.1)) }
+        } else {
+            let down = trace((ax, ys[t.a]), (bx, ys[t.b]))
+            let n = down.len()
+            while n > 0 { n -= 1; points.push(down[n]) }
+        }
+        let part = if k.still { 1.0 } else { toile.ease(since(t.born, k.now, if t.up { 520.0 } else { 620.0 })) }
+        stroke(points, part, t.dashed, thin(t.ink, if t.up { 0.85 } else { 0.42 }), at.x, at.y, mut b)
+    }
+    for i in 0..m.lines.len() {
+        let l: view Line = m.lines[i]
+        let (x, y) = (at.x + lane_x(l.lane), at.y + ys[i])
+        match l.node {
+            .Dot => b.plate(x - 3.5, y - 3.5, 7.0, 7.0, l.ink, 3.5)
+            .Ring => { b.plate(x - 4.5, y - 4.5, 9.0, 9.0, l.ink, 4.5); b.plate(x - 3.0, y - 3.0, 6.0, 6.0, BACK, 3.0) }
+            .Check => { b.plate(x - 7.0, y - 7.0, 14.0, 14.0, l.ink, 7.0); b.icon(icones.CHECK, x - 4.5, y - 4.5, 9.0, 0x17171aff) }
+            .Alert => { b.plate(x - 7.0, y - 7.0, 14.0, 14.0, l.ink, 7.0); b.word("!", x - 1.8, y - 9.0, 18.0, 10.0, 11.0, ui.FACE_SEMIBOLD, 0x17171aff) }
+        }
+        if l.spin { let turn = k.pulse() * 1.1; b.arc(x, y, if l.node == .Check || l.node == .Alert { 9.5 } else { 7.0 }, 1.4, turn - std.f32.floor(turn), 0.62, look.SOFT) }
+    }
+    b.clip = old
+}
+
+// ------------------------------------------------------------------------------------------- Vue
+
+priv fn small(mut t: toile.Tree, text: str, ink: u32 = 0x909091ff, b: toile.Box = toile.Box {}, size: f32 = 12.0) { t.text(text, toile.Type { size, ink }, b) }
+priv fn code(mut t: toile.Tree, text: str, ink: u32 = 0x909091ff, b: toile.Box = toile.Box {}, cut: bool = false) { t.text(text, toile.Type { size: 11.0, face: look.FACE_MENLO, ink, cut }, b) }
+priv fn chip(mut t: toile.Tree, name: str, tone: u32) {
+    let short = prose.take(name, 28)
+    if short.len() < name.len() { short.push("…") }
+    t.text(short, toile.Type { size: 11.0, face: look.FACE_MENLO, ink: tone, line: 17.0 }, toile.Box { px: 5.0, radius: 5.0, bg: (tone & 0xffffff00) | 33 })
+}
+priv fn button(mut t: toile.Tree, text: str, main: bool, a: demande.Act, fade: f32 = 1.0) {
+    t.row(toile.Box { h: 28.0, px: 11.0, gap: 6.0, radius: 8.0, bg: if main { 0xf6f6f7ff } else { 0xffffff12 }, fade, fade_hover: 0.86 * fade }) { mut t => t.on(.Pull(a)); t.text(text, toile.Type { size: 12.5, ink: if main { 0x161617ff } else { look.TEXT } }) }
+}
+priv fn web(mut t: toile.Tree, url: str) {
+    t.row(toile.Box { h: 28.0, px: 11.0, radius: 8.0, bg: 0xffffff12, fade_hover: 0.86 }) { mut t => t.on(.Browse(url.clone())); t.text("GitHub", toile.Type { size: 12.5 }) }
+}
+
+const POOL: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+/// Le début du texte, puis quelques lettres qui se cherchent encore.
+priv fn spell(mut t: toile.Tree, text: str, part: f32, ink: u32) {
+    let ty = toile.Type { size: 13.0, ink }
+    if part >= 1.0 { t.text(text, ty); return }
+    let count = prose.count(text)
+    let done = ((count + 6).to_f32() * part).to_u64()
+    let tick = (part * 40.0).to_u64()
+    let sure = prose.take(text, if done > 6 { std.num.min<u64>(done - 6, count) } else { 0 })
+    t.row(toile.Box {}) { mut t =>
+        if sure != "" { t.text(sure, ty) }
+        let i = prose.count(sure)
+        for c in text[sure.len()..].chars() {
+            if i >= done { break }
+            let near = done - i
+            let one = ""
+            if c == ' ' { one = " " } else { let k = (i * 31 + tick * 17 + c.to_u64()) % 36; one = POOL[k..k + 1].clone() }
+            t.text(one, toile.Type { ink: toile.over((ink & 0xffffff00) | (near.to_f32() / 7.0 * 255.0).to_u32(), BACK), ..ty })
+            i += 1
+        }
+    }
+}
+
+priv fn graph(s: demande.State, width: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let m: view Motion = s.motion
+    let wide = width > 490.0
+    let now = t.keep.now
+    let h = t.keep.spring(toile.name("pr-haut"), m.lines.len().to_f32() * ROW)
+    t.col(toile.Box { h: std.num.max<f32>(h, ROW), clip: true, mt: 4.0 }) { mut t =>
+        for i in 0..m.lines.len() {
+            let l: view Line = m.lines[i]
+            let y = seat(mut t.keep, l.key, i)
+            let born = m.opened
+            let changed: u64 = 0
+            for r in m.rows { if r.key == l.key { born = std.num.max<u64>(r.born, m.opened); changed = r.changed } }
+            let alpha = if t.keep.still { 1.0 } else if born > now { 0.0 } else { toile.ease(since(born, now, 260.0)) }
+            let glow = if l.tint != 0 && changed > 0 && !t.keep.still { 1.0 - since(born, now, 1500.0) } else { 0.0 }
+            let part = if changed > 0 && !t.keep.still { since(changed, now, 640.0) } else { 1.0 }
+            let hot = l.held is .Some(n) && n > 0
+            let ink = if hot { AMBER } else if l.strong { look.TEXT } else { MUTED }
+            // Ce qui est à droite garde sa place : le titre cède.
+            let side = (if l.branch != "" { std.num.min<u64>(prose.count(l.branch), 30).to_f32() * 6.7 + 18.0 } else { 0.0 }) + (if l.held is .Some(_) { 24.0 } else { 0.0 }) + (if wide && l.id != "" { 52.0 } else { 0.0 }) + prose.count(l.right).to_f32() * 6.4 + 20.0
+            t.row(toile.Box { abs: true, left: 0.0, right: 0.0, top: y, h: ROW, pl: WIDE, gap: 8.0, fade: alpha }) { mut t =>
+                if glow > 0.0 { t.rect(toile.Box { abs: true, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, radius: 6.0, bg: (l.tint & 0xffffff00) | (33.0 * glow).to_u32() }) }
+                spell(mut t, prose.fit(l.title, 13.0, 0, std.num.max<f32>(width - WIDE - side, 18.0)), part, ink)
+                if l.branch != "" { chip(mut t, l.branch, l.branch_ink) }
+                if l.held is .Some(n) {
+                    if n == 0 { t.icon(icones.CHECK, 13.0, GREEN) } else { t.row(toile.Box { w: 16.0, h: 16.0, justify: .Center, radius: 5.0, bg: (AMBER & 0xffffff00) | 41 }) { mut t => small(mut t, "$n", AMBER, toile.Box {}, 11.0) } }
+                }
+                t.space()
+                if wide && l.id != "" { code(mut t, l.id, 0x67676dff) }
+                small(mut t, l.right, l.right_ink)
+            }
+        }
+        t.hole(GRAPH, toile.Box { abs: true, left: 0.0, top: 0.0, w: WIDE, h: toile.FULL })
+    }
+}
+
+/// Les deux versions de chaque conflit, au survol.
+pub fn versions(s: demande.State, x: f32, y: f32, h: f32, mut t: toile.Tree) {
+    let who = if s.conflicts.len() > 0 { s.conflicts[0].author.clone() } else { "" }
+    let alone = s.conflicts.all({ c => c.author == who })
+    let base = if s.local is .Some(l) { l.base.clone() } else { "" }
+    t.col(toile.Box { abs: true, left: std.num.max<f32>(x - 8.0, 10.0), bottom: h - y + 8.0, w: 430.0, px: 12.0, py: 12.0, gap: 9.0, radius: 14.0, rim: 0xffffff1c, bg: BACK, shadow: 2, rise: 4.0, rise_ms: 150.0, id: toile.name("pr-versions") }) { mut t =>
+        small(mut t, if alone && who != "" { "$who a changé les mêmes lignes sur $base" } else { "Les mêmes lignes ont changé sur $base" }, look.SOFT)
+        for k in 0..std.num.min<u64>(s.conflicts.len(), 5) {
+            let c = s.conflicts[k].clone()
+            t.col(toile.Box { gap: 3.0 }) { mut t =>
+                t.row(toile.Box { gap: 6.0 }) { mut t => small(mut t, std.path.file_name(c.file) ?? c.file, look.TEXT); if c.line > 0 { small(mut t, "ligne ${c.line}") } }
+                version(mut t, c.author, c.theirs, AMBER)
+                version(mut t, "Toi", c.ours, BLUE)
+            }
+        }
+        if s.conflicts.len() > 5 { small(mut t, "et ${s.conflicts.len() - 5} autres") }
+    }
+}
+priv fn version(mut t: toile.Tree, name: str, lines: Vec<str>, tone: u32) {
+    let first = if lines.len() == 0 { "(supprimé)" } else { lines[0].trim() }
+    let text = prose.take(first, 42)
+    if text.len() < first.len() { text.push("…") }
+    t.row(toile.Box { gap: 9.0, pl: 8.0, rim_l: (tone & 0xffffff00) | 178, rim_w: 2.0 }) { mut t =>
+        small(mut t, prose.take(name.split(" ")[0], 10), 0x909091ff, toile.Box { w: 62.0 })
+        code(mut t, text, look.TEXT)
+        if lines.len() > 1 { small(mut t, "+${lines.len() - 1}") }
+    }
+}
+
+priv fn checks(s: demande.State, width: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let .Some(p) = s.current() else { return }
+    if p.checks.len() == 0 || p.fate != .Open || (s.conflicts.len() > 0 && p.count(.Failed) == 0) { return }
+    // Ce qui demande de l'attention passe d'abord.
+    let list: Vec<github.Check> = []
+    for v in [github.Verdict.Failed, github.Verdict.Waiting, github.Verdict.Passed, github.Verdict.Skipped] { for c in p.checks { if c.verdict == v && list.len() < 5 { list.push(c.clone()) } } }
+    let names: Vec<str> = []
+    let widths: Vec<f32> = []
+    for c in list { let n = prose.take(c.name, 24); if n.len() < c.name.len() { n = "${n.trim()}…" }; widths.push(t.keep.width(n, 12.0, 0) + 27.0); names.push(n) }
+    t.col(toile.Box { ml: -3.0, mt: 6.0, gap: 6.0 }) { mut t =>
+        let k: u64 = 0
+        while k < list.len() {
+            let from = k
+            let used: f32 = 0.0
+            while k < list.len() && (k == from || used + widths[k] <= width + 3.0) { used += widths[k] + 6.0; k += 1 }
+            let end = k
+            t.row(toile.Box { gap: 6.0 }) { mut t =>
+                for n in from..end {
+                    let c = list[n].clone()
+                    let (sign, tone, word) = match c.verdict { .Passed => (icones.CHECK, GREEN, "réussie"), .Failed => (icones.ALERT, RED, "en échec"), .Waiting => (icones.CLOCK, look.DIM, "en cours"), .Skipped => (icones.RIGHT, look.DIM, "ignorée") }
+                    t.row(toile.Box { gap: 5.0, px: 5.0, h: 23.0, radius: 6.0, hover: if c.url != "" { 0xffffff0d } else { 0 } }) { mut t =>
+                        if c.url != "" { t.on(.Browse(c.url.clone())) }
+                        t.tip("${c.name} : $word${if c.timed { " · ${pastille.brief(c.seconds * 1000000000)}" } else { "" }}")
+                        t.icon(sign, 12.0, tone)
+                        small(mut t, names[n], look.SOFT)
+                    }
+                }
+                if end == list.len() && p.checks.len() > 5 { small(mut t, "+${p.checks.len() - 5}") }
+            }
+        }
+    }
+}
+
+/// Ce qui quitterait l'ordinateur, avant que cela arrive.
+priv fn preview(s: demande.State, mut t: toile.Tree) {
+    let .Some(l) = s.local else { return }
+    let body = if s.text is .Some(x) && s.current() is .None { x.body.clone() } else { "" }
+    let n = l.files.len()
+    let files = if n == 1 { "1 fichier" } else { "$n fichiers" }
+    t.col(toile.Box { mt: 8.0, gap: 5.0 }) { mut t =>
+        if n > 0 || body != "" {
+            t.row(toile.Box { gap: 6.0 }) { mut t =>
+                t.on(.Pull(.Unfold))
+                t.chevron(s.unfolded, false, 11.0)
+                small(mut t, if n == 0 { "Description" } else if body != "" { "$files et la description" } else { files }, look.SOFT)
+            }
+        }
+        if s.unfolded {
+            t.col(toile.Box { pl: 17.0, gap: 2.0 }) { mut t =>
+                for k in 0..std.num.min<u64>(n, 40) { t.row(toile.Box { gap: 7.0 }) { mut t => small(mut t, if l.files[k].new { "+" } else { "·" }, if l.files[k].new { GREEN } else { look.DIM }, toile.Box { w: 8.0 }); code(mut t, l.files[k].path, 0x909091ff, toile.Box { soft: true }, true) } }
+            }
+            if n > 40 { small(mut t, "et ${n - 40} autres") }
+            if body != "" { t.text(body, toile.Type { size: 12.5, line: 18.0, ink: look.SOFT, wrap: true }, toile.Box { pl: 17.0, pt: 4.0 }) }
+        }
+        if l.aside.len() > 0 {
+            let names: Vec<str> = []
+            for k in 0..std.num.min<u64>(l.aside.len(), 3) { names.push(l.aside[k].clone()) }
+            t.row(toile.Box { gap: 6.0 }) { mut t =>
+                t.icon(icones.SHIELD, 13.0, AMBER)
+                small(mut t, "${if l.aside.len() > 1 { "Laissés de côté" } else { "Laissé de côté" }} : ${std.text.join(names, ", ")}${if l.aside.len() > 3 { " et ${l.aside.len() - 3} autres" } else { "" }}", AMBER)
+            }
+        }
+    }
+}
+
+/// Une icône, puis ce qu'il en est.
+priv fn say(mut t: toile.Tree, icon: u32, tone: u32, text: str, live: bool = false) {
+    t.row(toile.Box { w: 18.0, h: 18.0, justify: .Center }) { mut t => if icon == 0 { t.orb(orbe.still(.Think), look.ICE, 20.0) } else { t.icon(icon, 14.0, tone) } }
+    if live { t.sheen(text, 13.0, 0, toile.Box { flex: 1.0 }) } else { t.text(text, toile.Type { size: 13.0, cut: true }, toile.Box { flex: 1.0 }) }
+}
+
+/// Le lien « 2 conflits », dont le survol montre les deux versions.
+pub fn link() -> u64 { toile.name("pr-conflits") }
+
+priv fn foot(s: demande.State, mut t: toile.Tree) {
+    t.row(toile.Box { mt: 11.0, min_h: 28.0, gap: 8.0 }) { mut t =>
+        if s.phase == .Busy {
+            let text = s.step.text()
+            if s.step.kind == "settle" {
+                let all = s.conflicts.len()
+                let done = all - std.num.min<u64>(s.open_conflicts(), all)
+                text = if done < all { "L’agent résout le conflit ${done + 1} sur $all" } else { "L’agent vérifie le résultat" }
+            }
+            say(mut t, 0, 0, text, true)
+            return
+        }
+        if s.phase == .Preview {
+            let ready = s.text is .Some(_)
+            let base = if s.local is .Some(l) { l.base.clone() } else { "" }
+            let new = if s.local is .Some(l) { l.on_base() } else { true }
+            let name = if !new { if s.local is .Some(l) { l.branch.clone() } else { "" } } else if s.text is .Some(x) { x.branch.clone() } else { "une nouvelle branche" }
+            let update = s.current() is .Some(_)
+            say(mut t, if ready { icones.BRANCH6 } else { 0 }, look.SOFT, if !ready { "Rédaction du titre…" } else if update { "Envoi sur $name" } else { "$name → $base" }, !ready)
+            button(mut t, "Annuler", false, .Cancel)
+            button(mut t, if update { "Envoyer" } else { "Créer la PR" }, true, .Send, if ready { 1.0 } else { 0.4 })
+            return
+        }
+        let .Some(p) = s.current() else {
+            let worth = if s.local is .Some(l) { l.worth() } else { false }
+            say(mut t, icones.PULL, look.DIM, if worth { "Prêt à devenir une pull request" } else { "Rien à envoyer pour le moment" })
+            if s.offers() { button(mut t, "Créer la PR", true, .Start) }
+            return
+        }
+        if s.local is .Some(l) && l.merging {
+            say(mut t, icones.ALERT, AMBER, "Une fusion est en cours dans ce dossier")
+            button(mut t, "Abandonner", false, .GiveUp)
+            button(mut t, "Reprendre", true, .Resolve)
+            return
+        }
+        let (text, tone) = s.standing() ?? { ("", demande.Tone.Quiet) }
+        if tone == .Warn && (s.conflicts.len() > 0 || p.dirty) {
+            t.row(toile.Box { w: 18.0, h: 18.0, justify: .Center }) { mut t => t.icon(icones.ALERT, 14.0, AMBER) }
+            t.row(toile.Box { gap: 5.0, id: link(), cursor: if s.conflicts.len() > 0 { .Pointer } else { .Default } }) { mut t =>
+                t.on(.Nothing)
+                t.text(text, toile.Type { size: 13.0, ink: AMBER }, toile.Box { rim_b: if s.conflicts.len() > 0 { (AMBER & 0xffffff00) | 128 } else { 0 } })
+                t.text("avec ${p.base}", toile.Type { size: 13.0 })
+            }
+            t.space()
+            web(mut t, p.url)
+            button(mut t, "Résoudre les conflits", true, .Resolve)
+        } else if tone == .Warn {
+            let n = s.unsent()
+            say(mut t, icones.REFRESH6, AMBER, if n == 1 { "1 changement pas encore envoyé" } else { "$n changements pas encore envoyés" })
+            web(mut t, p.url)
+            button(mut t, "Envoyer", true, .Start)
+        } else if tone == .Done {
+            say(mut t, icones.BRANCH6, VIOLET, "Fusionnée dans ${p.base}")
+            web(mut t, p.url)
+        } else {
+            let good = tone == .Good
+            let method = if s.repo is .Some(r) { r.method.text() } else { "" }
+            say(mut t, if good { icones.CHECK } else if tone == .Bad { icones.ALERT } else { icones.CLOCK }, if good { GREEN } else if tone == .Bad { RED } else { look.DIM }, if s.sure { "Fusionner #${p.number} dans ${p.base}, $method ?" } else if good { "Prête à fusionner" } else { text })
+            if s.sure { button(mut t, "Annuler", false, .Keep); button(mut t, "Fusionner", true, .Merge); return }
+            web(mut t, p.url)
+            if good && s.repo is .Some(r) && r.writes { button(mut t, "Fusionner", true, .Merge) }
+        }
+    }
+}
+
+priv fn field(mut t: toile.Tree, m: f32) { t.row(toile.Box { flex: 1.0, ml: m, mr: m, px: 5.0, h: 30.0, radius: 7.0, bg: 0xffffff0a }) { mut t => t.hole(TITLE, toile.Box { id: TITLE.to_u64(), flex: 1.0, h: 30.0, cursor: .Text, clip: true }) } }
+
+/// La ligne `i` du fil : la carte, ou un renvoi vers elle.
+pub fn view(s: demande.State, i: u64, width: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    if s.card != .Some(i) { t.row(toile.Box { gap: 7.0 }) { mut t => t.icon(icones.PULL, 13.0, look.DIM); small(mut t, "La carte de la pull request est plus bas") }; return }
+    let pull = s.current()
+    let preview_new = s.phase == .Preview && pull is .None
+    let title = ""
+    if pull is .Some(p) { title = p.title.clone() } else if preview_new { if !s.named { title = "Nouvelle pull request" } } else if s.phase == .Busy && s.text is .Some(x) { title = x.title.clone() } else if s.local is .Some(l) { title = l.branch.clone() }
+    t.col(toile.Box { px: 15.0, pt: 8.0, pb: 12.0, radius: 14.0, rim: 0xffffff17, bg: BACK, block: true }) { mut t =>
+        t.row(toile.Box { h: 34.0, gap: 7.0 }) { mut t =>
+            if preview_new && s.named { field(mut t, -6.0) } else {
+                t.text(title, toile.Type { size: 14.5, face: ui.FACE_SEMIBOLD, cut: true }, toile.Box { soft: true })
+                if pull is .Some(p) { small(mut t, "#${p.number}", 0x909091ff, toile.Box {}, 14.0) }
+                t.space()
+            }
+            if pull is .Some(p) {
+                let (text, tone) = match p.fate { .Merged => ("Fusionnée", VIOLET), .Closed => ("Fermée", RED), .Open => if p.draft { ("Brouillon", look.DIM) } else { ("Ouverte", GREEN) } }
+                t.rect(toile.Box { w: 6.0, h: 6.0, radius: 3.0, bg: tone })
+                small(mut t, text, tone)
+            }
+        }
+        // Plus de travail pour la même pull request : seul son commit a un nouveau nom.
+        if s.phase == .Preview && pull is .Some(_) && s.named && s.local is .Some(l) && l.files.len() > 0 { t.row(toile.Box { h: 30.0, gap: 9.0 }) { mut t => small(mut t, "Message du commit"); field(mut t, 0.0) } }
+        graph(s, width - 32.0, mut t)
+        if s.phase == .Preview { preview(s, mut t) }
+        checks(s, width - 32.0, mut t)
+        foot(s, mut t)
+        if s.note != "" { t.text(s.note, toile.Type { size: 12.5, line: 17.0, ink: AMBER, wrap: true }, toile.Box { mt: 6.0 }) }
+    }
+}
+
+// ------------------------------------------------------------------ Au-dessus de la rédaction
+
+/// Ce que la zone de rédaction en dit : le numéro, l'état et son ton.
+priv fn face(s: demande.State) -> Option<(str, str, demande.Tone)> {
+    if s.local is .None || !s.shown() { return .None }
+    let number = if s.current() is .Some(p) { "#${p.number}" } else { "" }
+    if s.phase == .Busy {
+        let k = s.step.kind.clone()
+        return .Some((number, if k == "settle" || k == "seal" || k == "join" { "Résolution" } else if k == "merge" { "Fusion" } else if s.standing() is .None { "Création de la PR" } else { "Mise à jour" }, demande.Tone.Quiet))
+    }
+    if s.standing() is .Some(a) { return .Some((number, a.0.clone(), a.1)) }
+    .Some((number, "Créer la PR", demande.Tone.Quiet))
+}
+priv fn sized(s: demande.State, tone: demande.Tone) -> bool { if s.local is .Some(l) { tone != .Done && l.plus + l.minus > 0 } else { false } }
+
+/// Ce que l'étiquette garde à côté de l'avis du fil, et sa largeur. La taille des changements part
+/// d'abord, puis les mots ; le numéro reste toujours.
+pub fn room(s: demande.State, column: f32, notice: bool, mut k: toile.Keep) -> (bool, bool, f32) needs { prose.Ruler } {
+    let .Some(f) = face(s) else { return (false, false, 0.0) }
+    let words = std.f32.ceil(k.width(f.1, 12.5, 0)) + 6.0
+    let base = if f.0 != "" { 48.0 + std.f32.ceil(k.width(f.0, 12.5, 0)) } else { 42.0 + words }
+    if f.0 == "" { words = 0.0 }
+    let size: f32 = 0.0
+    if sized(s, f.2) && s.local is .Some(l) { size = std.f32.ceil(k.width("+${l.plus}−${l.minus}", 12.5, 0)) + 75.0 }
+    let most = column - (if notice { 430.0 } else { 0.0 })
+    let spoken = base + words <= most
+    let whole = base + words + size <= most
+    (spoken, whole, base + (if spoken { words } else { 0.0 }) + (if whole { size } else { 0.0 }))
+}
+
+/// Elle flotte sur la fin du fil, comme l'avis à côté d'elle.
+priv fn shell(fade: f32) -> toile.Box { toile.Box { h: pastille.FOOT, px: 12.0, gap: 6.0, radius: pastille.FOOT * 0.5, rim: 0xffffff1f, bg: 0x212123ff, hover: 0x2a2a2dff, shadow: 2, block: true, fade } }
+
+pub fn tag(s: demande.State, busy: bool, words: bool, whole: bool, mut t: toile.Tree) {
+    let .Some(f) = face(s) else { return }
+    let .Some(l) = s.local else { return }
+    let at_work = s.phase == .Busy
+    let tone = if f.2 == .Quiet { look.SOFT } else { ink(f.2) }
+    t.row(toile.Box { gap: 6.0 }) { mut t =>
+        t.row(shell(if busy && !at_work && f.0 == "" { 0.45 } else { 1.0 })) { mut t =>
+            t.on(.Pull(.Open))
+            t.tip(f.1)
+            // Sa couleur est l'état, comme sur GitHub.
+            if at_work { t.row(toile.Box { w: 15.0, h: 15.0, justify: .Center }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0) } } else { t.icon(icones.PULL, 14.0, tone) }
+            if f.0 != "" { small(mut t, f.0, look.TEXT, toile.Box {}, 12.5) }
+            if words || f.0 == "" { small(mut t, f.1, tone, toile.Box {}, 12.5) }
+        }
+        if whole && sized(s, f.2) {
+            let green = (l.plus.to_f32() / (l.plus + l.minus).to_f32() * 5.0 + 0.5).to_u64()
+            t.row(shell(1.0)) { mut t =>
+                t.on(.Review)
+                t.tip("Voir les changements")
+                small(mut t, "+${l.plus}", GREEN)
+                small(mut t, "−${l.minus}", RED)
+                t.row(toile.Box { gap: 1.5 }) { mut t => for k in 0..5u64 { t.rect(toile.Box { w: 5.0, h: 5.0, radius: 1.0, bg: if k < green { GREEN } else { RED } }) } }
+            }
+        }
+    }
+}
+
+test "un trait rejoint l'autre voie à la fin, et le travail à venir garde sa place" {
+    let p = trace((9.0, 0.0), (21.0, 100.0))
+    assert p[1].0 == 9.0 && p[p.len() - 1].0 == 21.0 && p[p.len() - 1].1 == 100.0 && trace((9.0, 0.0), (9.0, 5.0)).len() == 2
+    let g = graphe.weave([graphe.Commit { id: "aaaaaaaa", title: "Un", at: 50, lane: 1 }], [], [], [graphe.Commit { id: "bbbbbbbb", title: "Zéro", at: 10 }], 0, "")
+    let s = demande.State { local: .Some(depot.Local { branch: "x", base: "main", ahead: 1, files: [depot.Change { path: "a" }] }), graph: g }
+    let l = lines(s, 100)
+    assert l.len() == 3 && l[0].key == "own-2" && l[1].key == "own-1" && l[1].branch == "" && l[0].branch == "x" && l[2].branch == "main"
+    assert prepare(mut s, 1, 100) && s.motion.traits.len() == 2
+}

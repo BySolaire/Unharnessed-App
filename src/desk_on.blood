@@ -1,0 +1,811 @@
+/// Ce que chaque message change. Un geste ne fait que désigner un message ; tout passe ici.
+namespace desk
+
+pub fn Desk.on(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World } {
+    d.now = tick()
+    provide { prose.Ruler.Host(d.host) } {
+        handle(mut d, move m, mut cmds)
+        if d.leaving { d.leaving = false; exit_prefs(mut d) }
+        // Le premier lancement revient de lui-même une fois un compte connecté.
+        if d.tour is .Some(_) && d.prefs is .Some(p) && p.linked { exit_prefs(mut d) }
+        for i in 0..d.chats.len() { tend(mut d, i) }
+        serveur.tend(mut d)
+        // Arrêté depuis sa fenêtre, un serveur n'a plus rien à y montrer.
+        if d.over is .Some(o) && o.kind == .Server && serveur.of(d, o.path) is .None { let _ = lift(mut d) }
+        advance(mut d)
+        tend_prefs(mut d)
+        hover(mut d)
+        quotas.hover(mut d)
+        d.arrange()
+        if liens.fetch(mut d) { d.arrange() }
+        // Le terminal prend la taille que la mise en page vient de lui donner.
+        if d.docked() && d.at() is .Some(i) && d.chats[i].panel.term && d.tree.keep.rect(volet.TERM.to_u64()) is .Some(z) {
+            let changed = false
+            on_shell(mut d) { mut s => changed = s.fit(z.w, z.h) }
+            if changed { d.arrange() }
+        }
+        if d.over is .Some(o) && o.kind == .Server && d.tree.keep.rect(palette.SCREEN.to_u64()) is .Some(z) {
+            let changed = false
+            for s in mut d.servers { if s.path == o.path { changed = s.shell.fit(z.w, z.h) } }
+            if changed { d.arrange() }
+        }
+    }
+}
+
+/// Ce qui arrive à son heure : la file, la fin d'une limite, un accès changé.
+priv fn tend(mut d: Desk, i: u64) needs { World } {
+    if d.chats[i].asleep() { return }
+    agent.step(mut d, i)
+    suite.watch(mut d, i)
+    demande.tick(mut d, i)
+    if d.chats[i].access_due && !d.chats[i].busy() {
+        d.chats[i].access_due = false
+        relaunch(mut d, i)
+    }
+    if d.chats[i].reload_auth && d.chats[i].ready() && !d.chats[i].queue.waiting() { d.chats[i].reload_auth = false; d.chats[i].session.prefs("reload", "providers/reload", "{}"); agent.flush(mut d, i) }
+    if d.chats[i].limit is .Some(l) && l.resume && (l.resets is .Some(at) && d.clock > at + 5) && d.chats[i].ready() { retry(mut d, i) }
+    if d.chats[i].thread.copied is .Some(c) && d.now > c.at + 1_300_000_000 { d.chats[i].thread.copied = .None }
+    if d.chats[i].thread.located is .Some(l) && d.now > l.1 + 3_000_000_000 { d.chats[i].thread.located = .None }
+    if d.index == i && d.info.focused && !d.chats[i].held { d.chats[i].unread = false }
+    let (shape, _) = if d.chats[i].phase == .Ready { d.chats[i].live() } else { (orbe.Orb.Wake, "") }
+    let now = d.now
+    d.chats[i].thread.orb.towards(shape, now)
+    if d.chats[i].heir is .Some(r) && !d.chats[i].busy() && (d.chats[i].phase == .Ready || d.chats[i].phase == .Lost) { let role = r.clone(); d.chats[i].heir = .None; relais.choose(mut d, i, role) }
+    // Le nom d'un nouveau modèle sert aussi aux réglages, hors de tout fil.
+    if d.chats[i].setting_of("model") is .Some(s) && s.choices.len() > 0 && d.library.catalog.len() != s.choices.len() {
+        d.library.catalog = s.choices.clone()
+        modeles.save(d.dir, d.library)
+    }
+}
+
+/// Relance l'agent sur la même session, en gardant le fil à l'écran.
+pub fn relaunch(mut d: Desk, i: u64) needs { World } {
+    agent.relaunch(mut d, i)
+}
+
+priv fn retry(mut d: Desk, i: u64) {
+    d.chats[i].limit = .None
+    d.chats[i].queue.first("Reprends là où tu t’es arrêté.", [])
+    d.chats[i].queue.paused = false
+    d.chats[i].queue.next = .Some(d.now)
+}
+
+priv fn point(mut d: Desk, x: f32, y: f32) needs { prose.Ruler } {
+    let _ = d.tree.point(x, y)
+    d.tree.hand = !d.tree.held && in_field(d) is .Some(f) && f.0 == redac.EDITOR && d.shown().address(f.1, f.2 + d.shown().scroll, false) != ""
+    if d.tree.reach(.Over) is .Some(o) {
+        if o.1 is .Aim(k) { d.choice = k }
+        if o.1 is .AimWord(k) && d.at() is .Some(i) { d.chats[i].choice = k }
+    }
+}
+
+/// Une bulle attend une demi-seconde de calme, puis reste à sa place jusqu'à la sortie de sa zone.
+priv fn hover(mut d: Desk) {
+    let over = d.tree.hint()
+    let .Some(h) = over else { d.tip = .None; return }
+    if d.tree.held || d.dragged is .Some(_) { d.tip = .Some(Tip { id: h.0, at: d.now, muted: true }); return }
+    if d.tip is .Some(p) && p.id == h.0 {
+        if !p.muted && !p.shown && d.now >= p.at { d.tip = .Some(Tip { id: h.0, at: p.at, shown: true, x: d.tree.px, y: d.tree.py, text: raccourcis.live(h.1, d.keys) }) }
+        return
+    }
+    d.tip = .Some(Tip { id: h.0, at: d.now + 500_000_000 })
+}
+
+/// Applique `f` au texte qui a le clavier.
+priv fn edit(mut d: Desk, f: (mut draft.Draft) -> ()) {
+    if d.focus == .None || d.focus == .Code || d.focus == .Shell { return }
+    if d.focus == .Over { if d.over is .Some(o) { let q = o.clone(); f(mut q.query); d.over = .Some(move q) }; return }
+    if d.focus == .Models { if d.models is .Some(p) { let q = p.clone(); f(mut q.query); d.models = .Some(q) }; return }
+    if d.focus is .Prefs(n) { pref_field(mut d, n, f); return }
+    if d.focus == .Pull { if d.at() is .Some(i) { f(mut d.chats[i].thread.pull.title) }; return }
+    if d.focus == .Name || d.focus == .Note {
+        let .Some(i) = d.at() else { return }
+        if d.focus == .Name { f(mut d.chats[i].review.name); return }
+        for k in 0..d.chats[i].review.notes.len() { if d.chats[i].review.editing == .Some(d.chats[i].review.notes[k].at) { f(mut d.chats[i].review.notes[k].text) } }
+        return
+    }
+    if d.at() is .Some(i) { f(mut d.chats[i].draft) } else { f(mut d.welcome) }
+}
+priv fn active(d: Desk) -> draft.Draft {
+    if d.focus == .None || d.focus == .Code || d.focus == .Shell { return draft.Draft.from("") }
+    if d.focus == .Over && d.over is .Some(o) { return o.query.clone() }
+    if d.focus is .Prefs(n) { return pref_text(d, n) }
+    if d.focus == .Pull && d.at() is .Some(i) { return d.chats[i].thread.pull.title.clone() }
+    if d.focus == .Name && d.at() is .Some(i) { return d.chats[i].review.name.clone() }
+    if d.focus == .Note && d.at() is .Some(i) { for n in d.chats[i].review.notes { if d.chats[i].review.editing == .Some(n.at) { return n.text.clone() } } }
+    if d.focus == .Models && d.models is .Some(p) { return p.query.clone() }
+    if d.at() is .Some(i) { d.chats[i].draft.clone() } else { d.welcome.clone() }
+}
+/// Une confirmation du système. Pendant un essai, personne ne répond : c'est non, sauf accord donné
+/// d'avance (`UH_BLOOD_OUI`, pour des projets jetables).
+priv fn sure(d: Desk, title: str, text: str, no: str, yes: str) -> bool needs { World } { if d.free { natif.ask(title, text, no, yes) } else { std.sys.Env.var("UH_BLOOD_OUI") is .Some(_) } }
+/// Un essai sans fenêtre ne touche ni au presse-papiers, ni au navigateur, ni aux boîtes du système.
+priv fn clipboard(d: Desk) -> str needs { ui.WindowHost } { if d.free { ui.engine.host_clipboard_read(d.host) ?? "" } else { "" } }
+priv fn copy(d: Desk, text: str) needs { ui.WindowHost } { if text != "" && d.free { let _ = ui.WindowHost.clipboard_write(d.host, text) } }
+
+/// Le texte a changé : les suggestions et la recherche repartent du début.
+priv fn touched(mut d: Desk) needs { World } {
+    if d.focus == .None { return }
+    if d.focus == .Over { refine(mut d); return }
+    if d.focus == .Name || d.focus == .Note || d.focus == .Pull { return }
+    if d.focus is .Prefs(n) { if n == 1 { d.tree.keep.scroll_to(reglages.LIST, 0.0) }; return }
+    if d.focus == .Models { if d.models is .Some(p) { d.models = .Some(modeles.Panel { index: 0, efforts: false, ..p.clone() }) }; d.tree.keep.scroll_to(modeles.LIST, 0.0); return }
+    if d.at() is .Some(i) {
+        d.chats[i].choice = 0
+        d.chats[i].dismissed = ""
+        // La liste des fichiers ne se lit qu'au premier @.
+        if d.chats[i].paths.len() == 0 && !d.chats[i].asleep() && choix.token(d.chats[i].draft) is .Some(t) && t.1.starts_with("@") { git.ask_files(mut d, i) }
+    }
+    stir(mut d)
+}
+priv fn typed(mut d: Desk, text: str) needs { World } { edit(mut d) { mut e => e.insert(text) }; touched(mut d) }
+
+priv fn asleep(d: Desk) -> bool { if d.at() is .Some(i) { d.chats[i].asleep() } else { false } }
+
+/// Le point d'un geste dans le champ, ou rien s'il est ailleurs.
+priv fn in_field(d: Desk) -> Option<(u32, f32, f32)> {
+    let s = d.tree.surface()?
+    if s.0 == redac.EDITOR { return .Some((s.0, d.tree.px - s.1.x - 8.0, d.tree.py - s.1.y - (d.page.line() - draft.LEAD) * 0.5)) }
+    if s.0 == modeles.FIELD || s.0 == palette.FIELD || s.0 == revue.NAME || s.0 == revue.NOTE || s.0 == carte.TITLE || (s.0 >= reglages.QUERY && s.0 <= reglages.TEXT) { return .Some((s.0, d.tree.px - s.1.x - 4.0, d.tree.py - s.1.y - 4.0)) }
+    .None
+}
+
+priv fn close_menus(mut d: Desk) -> bool {
+    let any = d.models is .Some(_) || d.access_open || d.recents_open || d.voices
+    d.models = .None
+    d.access_open = false
+    d.recents_open = false
+    d.voices = false
+    if d.focus == .Models { d.focus = .Draft }
+    any
+}
+
+priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    match m {
+        .Nothing | .Frame => {}
+        .Resized(info) => d.info = info
+        .Tick => { d.clock = unix(); due(mut d); quotas.watch(mut d) }
+        .Save => d.save()
+        .Quit => quit(mut d, mut cmds)
+        .Shut(w) => rejoin(mut d, w)
+        .Recovered => d.recovered = false
+        .PickCli => pick_cli(mut d)
+        .Awake => cmds.focus(ui.Id.root().child("racine"))
+        .Tour(a) => tour(mut d, a.clone(), mut cmds)
+        .Rehearse => { let line = d.script.remove(0) catch { NotFound {} => return }; if !line.starts_with("wait") { scene.play(mut d, line, mut cmds) } }
+        .Focused(on) => { d.focused = on; if d.live { d.tree.keep.still = (natif.Mac.wishes() & 1) != 0 }; if !on { edit(mut d) { mut e => e.mark = "" } } }
+        .Moved { x, y } => {
+            point(mut d, x, y)
+            if d.tree.held && d.writing && in_field(d) is .Some(f) { let (_, fx, fy) = f; edit(mut d) { mut e => e.point(fx, fy + e.scroll, true, 1) } }
+            if d.edge is .Some(_) { pull(mut d); return }
+            if d.tree.held && d.writing && d.focus == .Code { drag_code(mut d) }
+            if d.held is .Some(h) && ((h.1 - x).abs() + (h.2 - y).abs() > 4.0) && d.tree.reach(.Drag) is .Some(g) {
+                d.held = .None
+                handle(mut d, g.1.clone(), mut cmds)
+            }
+        }
+        .Left => { let _ = d.tree.point(-1.0, -1.0) }
+        .Pressed { x, y, right, clicks, mods } => press(mut d, x, y, right, clicks, mods, mut cmds)
+        .Released { x, y } => {
+            point(mut d, x, y)
+            d.tree.held = false
+            d.writing = false
+            d.edge = .None
+            if d.doc_drag is .Some(_) { drop_doc(mut d, mut cmds); return }
+            if d.dragged is .Some(from) {
+                d.dragged = .None
+                if d.tree.reach(.Click) is .Some(c) && c.1 is .Go(to) { swap(mut d, from, to) }
+                return
+            }
+            let held = d.held
+            d.held = .None
+            if held is .Some(h) && d.tree.reach(.Click) is .Some(c) && c.0 == h.0 { handle(mut d, c.1.clone(), mut cmds) }
+        }
+        .Wheeled { dx, dy } => {
+            if d.tree.wheel(dx, dy) { return }
+            if d.over is .Some(o) && o.kind == .Server { for s in mut d.servers { if s.path == o.path { s.shell.wheel(dy) } }; return }
+            if d.tree.surface() is .Some(s) && wheel_dock(mut d, s.0, dy) { return }
+            if d.tree.surface() is .Some(s) && s.0 == redac.EDITOR { edit(mut d) { mut e => e.scroll += dy }; return }
+            if d.at() is .Some(i) && d.tree.px > d.page.x && d.tree.py < d.info.h - d.page.tray { let room = d.page.view; d.chats[i].thread.wheel(dy, room) }
+        }
+        .Key { key: k, mods } => key(mut d, k, mods, mut cmds)
+        .Typed(text) => if d.focus == .Shell && d.over is .None { on_shell(mut d) { mut s => s.typed(text) } } else if d.focus == .Code && d.over is .None { on_doc(mut d) { mut b => b.d.insert(text) } } else if d.focus == .None { surface_key(mut d, text, mut cmds) } else if !answered(mut d, text, mut cmds) { typed(mut d, text) }
+        .Marked(text) => if d.focus == .Code { on_doc(mut d) { mut b => b.d.mark = text.clone() } } else { edit(mut d) { mut e => e.mark = text.clone() } }
+        .Grab => natif.Mac.grab(d.clicks.to_i32())
+        // La navigation
+        .Home => show(mut d, .None)
+        .Go(i) => if i < d.chats.len() { if d.elsewhere(i) is .Some(w) { raise(d, w); return }; show(mut d, .Some(i)) }
+        .Wake(i) => if i < d.chats.len() {
+            if d.elsewhere(i) is .Some(w) { raise(d, w); return }
+            show(mut d, .Some(i))
+            if d.chats[i].asleep() { agent.wake(mut d, i); if !d.chats[i].asleep() { restore_docs(mut d, i); if d.chats[i].dock { reload_panel(mut d, i) } } }
+        }
+        .Hide(i) => hide(mut d, i)
+        .CloseView => if !close_menus(mut d) && d.at() is .Some(i) { hide(mut d, i) }
+        .Reopen => {
+            let last = d.closed.pop() catch { NotFound {} => return }
+            d.tabs.insert(std.num.min<u64>(last.1, d.tabs.len()), last.0) ?? ()
+            show(mut d, .Some(last.0))
+        }
+        .Travel(back) => travel(mut d, back)
+        .Settings => toggle_prefs(mut d)
+        .Prefs(act) => prefs(mut d, act.clone(), mut cmds)
+        .PrefsHeard => heard_prefs(mut d)
+        .Quota(.Top(n)) => if quotas.top(d, n) is .Some(x) {
+            quotas.close(mut d)
+            for i in 0..d.chats.len() { if d.chats[i].id == x.session { handle(mut d, .Wake(i), mut cmds); return } }
+            d.chats.push(chat.open(vault.Entry { path: x.folder.clone(), id: x.session.clone(), meta: vault.Meta { preview: x.title.clone(), file: .Some(x.file.clone()), has_messages: true, access: d.access.clone() } }))
+            handle(mut d, .Wake(d.chats.len() - 1), mut cmds)
+        }
+        .Quota(a) => quotas.act(mut d, a)
+        .Quieten(key) => if d.at() is .Some(i) { d.chats[i].quiet = key.clone() }
+        .Relay { model, again } => if d.at() is .Some(i) { agent.wish(mut d, i, "model", model); if again { retry(mut d, i) } }
+        .Providers => { quotas.close(mut d); if d.prefs is .None { toggle_prefs(mut d) }; go_page(mut d, .Providers) }
+        .Dock => toggle_dock(mut d)
+        .Terminal => toggle_term(mut d)
+        .Panel(act) => panel(mut d, act.clone(), mut cmds)
+        .Revue(act) => review(mut d, act.clone(), mut cmds)
+        .Review => open_review(mut d, .None)
+        .Branches => open_review(mut d, .Some(.Branches))
+        .Peek => if d.over is .None && d.at() is .Some(i) {
+            if d.chats[i].inspecting() { d.chats[i].peek = loupe.Peek {}; d.focus = .Draft } else if loupe.source(d.chats[i]) is .Some(s) {
+                let talk: Vec<(bool, str)> = []
+                for x in d.chats[i].talk() { talk.push((x.0, prose.take(x.1, 1700))) }
+                while talk.len() > 6 { let _ = try talk.remove(0) }
+                d.chats[i].peek = loupe.open(s, talk)
+                d.tree.keep.scroll_to(loupe.LIST, 0.0)
+                d.focus = .None
+            }
+        }
+        .PeekMode(k) => if d.at() is .Some(i) { d.chats[i].peek.view = k; d.tree.keep.scroll_to(loupe.LIST, 0.0); d.focus = .None }
+        .SaveCode => save_code(mut d)
+        .Console(i) => if i < d.chats.len() && d.chats[i].panel.shell is .Some(s) && s.running() { console(mut d, i) }
+        .Details => { let on = !d.card; d.details = on; d.details_over = on }
+        .Compact => if d.at() is .Some(i) && d.chats[i].ready() { d.chats[i].queue.first("/compact", []); d.chats[i].queue.paused = false; d.chats[i].queue.next = .Some(d.now) }
+        .Reveal => if d.free && d.at() is .Some(i) { natif.reveal(d.chats[i].path) }
+        .InstallGit => if d.free { taches.start(mut d, .Quiet(""), "/usr/bin/xcode-select", ["--install"], d.home) }
+        .New => {
+            // Dans le dossier du fil affiché, sinon sans projet.
+            let path = if d.at() is .Some(i) { d.chats[i].path.clone() } else { "" }
+            if path != "" && (std.sys.Fs.exists(path) ?? false) { launch(mut d, path) } else { launch(mut d, d.talks()) }
+        }
+        .NewIn(path) => launch(mut d, path)
+        // Au-dessus de tout
+        .Palette => flip(mut d, .Search)
+        .Missions => flip(mut d, .Control)
+        .Guide => flip(mut d, .Guide)
+        .Find(star) => find(mut d, star)
+        .QuickFile => seek(mut d, false)
+        .FindProject => seek(mut d, true)
+        .CloseOverlay => { let _ = lift(mut d) }
+        .ClearQuery => { edit(mut d) { mut e => { e.all(); e.insert("") } }; refine(mut d); d.focus = .Over }
+        .AimLine(k) => aim(mut d, k)
+        .PickLine(k) => pick_over(mut d, k, mut cmds)
+        .PinFound(i) => pin_found(mut d, i)
+        .OpenHit(k) => pick_over(mut d, k, mut cmds)
+        .Rename(i) => { let _ = lift(mut d); lay(mut d, .Rename(i)) }
+        .Archive(i) => archive(mut d, i)
+        .NewTree(i) => { let _ = lift(mut d); handle(mut d, .Wake(i), mut cmds); open_review(mut d, .Some(.Branches)); d.chats[i].review.tree = true; d.focus = .Name }
+        .Notify => d.notify = !d.notify
+        .DetectCli => { d.notice = ""; engine.forget(d.dir); d.picked = false; d.cli = engine.find(d.dir); if d.cli is .None { d.notice = "Aucun CLI trouvé dans les dossiers habituels." } }
+        .Context { chat, tab } => if chat < d.chats.len() { let (lines, acts) = menus.thread(d, chat, tab); context(mut d, .Thread(chat), lines, acts) }
+        .Folder(path) => { let (lines, acts) = menus.project(d, path, std.sys.Fs.exists(path) ?? false, serveur.declared(path, d.home) != ""); context(mut d, .Project(path.clone()), lines, acts) }
+        .Project { path, act } => perform_in(mut d, path, act)
+        // Mort avant d'avoir répondu : sa sortie dit pourquoi.
+        .Served(id) => if serveur.heard(mut d, id) && d.over is .None && d.tour is .None { for s in d.servers { if s.id == id { lay(mut d, .Server, s.path.clone()); break } } }
+        .MenuTick => heard(mut d, mut cmds)
+        .Work(id) => if taches.pump(mut d, id) is .Some(r) { let (task, out, code) = r; d.finished(task, out, code) }
+        .Errands(id) => run_errand(mut d, id)
+        .Sweep => { taches.sweep(mut d); for k in 0..d.errands.len() { if d.errands[k].again > 0 && d.now > d.errands[k].again { d.errands[k].again = 0; retry_errand(mut d, k) } } }
+        .Discuss => launch(mut d, d.talks())
+        .OpenProject => {
+            d.recents_open = false
+            if !d.free { return }
+            let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Ouvrir le projet"), can_choose_files: false, can_choose_directories: true })
+            if got is .Ok(.Some(paths)) && paths.len() > 0 { launch(mut d, paths[0].clone()) }
+        }
+        .Fold(path) => { if d.collapsed.contains(path) { d.collapsed.retain { p => p != path } } else { d.collapsed.push(path.clone()) }; stir(mut d) }
+        .Side => { d.sidebar = !d.sidebar; stir(mut d) }
+        .Sort => { d.by_status = !d.by_status; d.tree.keep.scroll_to(cote.LIST, 0.0); stir(mut d) }
+        .ReadAll => { for c in mut d.chats { c.unread = false }; stir(mut d) }
+        .Archives => { if d.archived && d.sidebar { d.archived = false } else { d.sidebar = true; d.archived = true }; d.tree.keep.scroll_to(cote.LIST, 0.0) }
+        .PauseField => { d.field_paused = !d.field_paused; stir(mut d) }
+        .Mat => { d.mat = !d.mat; stir(mut d) }
+        .Recents => { d.recents_open = !d.recents_open; d.choice = 0 }
+        .Recent(k) => recent(mut d, k, mut cmds)
+        .Aim(k) => d.choice = k
+        .Write => { let _ = close_menus(mut d); if d.at() is .Some(i) { d.chats[i].browsing = false }; d.focus = .Draft }
+        .Lift(i) => d.dragged = .Some(i)
+        .ClearRecents => { d.recent.clear(); d.recents_open = false; vault.keep_recents(d.dir, d.recent) }
+        .CopyQueue => if d.at() is .Some(i) { let all: Vec<str> = []; for q in d.chats[i].queue.items { all.push(q.text.clone()) }; copy(d, std.text.join(all, "\n\n")) }
+        .Look { entry, index } => if d.at() is .Some(i) {
+            let list: Vec<vault.File> = []
+            let at: u64 = 0
+            let from = if entry is .Some(e) { d.chats[i].thread.entries[e].files.clone() } else { d.chats[i].files.clone() }
+            for k in 0..from.len() { if from[k].size is .Some(_) { if entry is .None && k == index { at = list.len() }; list.push(from[k].clone()) } }
+            if entry is .Some(_) { at = index }
+            if at < list.len() { d.viewer = .Some(images.Viewer { list, index: at }); d.focus = .None }
+        }
+        .StepLook(next) => if d.viewer is .Some(v) { let n = v.list.len(); d.viewer = .Some(images.Viewer { list: v.list.clone(), index: if next { (v.index + 1) % n } else { (v.index + n - 1) % n } }) }
+        .CloseLook => { d.viewer = .None; d.focus = .Draft }
+        .Voice => voix.toggle(mut d)
+        .Pull(a) => demande.act(mut d, a)
+        .PullNews(i) => demande.heard(mut d, i)
+        .Listen => voix.poll(mut d)
+        .TakeNext => { let _ = take_next(mut d) }
+        .Unattach(k) => if d.at() is .Some(i) { let _ = try d.chats[i].files.remove(k); d.chats[i].error = "" }
+        .CopyDraft => if d.at() is .Some(i) { copy(d, d.chats[i].draft.text) }
+        // La rédaction
+        .Send => submit(mut d, false, mut cmds)
+        .Later => submit(mut d, true, mut cmds)
+        .Stop => if d.at() is .Some(i) { agent.cancel(mut d, i) }
+        .Attach => if d.free && d.at() is .Some(i) {
+            let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Joindre"), can_choose_files: true, can_choose_directories: false, allows_multiple: true })
+            if got is .Ok(.Some(paths)) { attach(mut d, i, paths) }
+        }
+        .Models | .Efforts => {
+            let open = d.models is .Some(_)
+            let _ = close_menus(mut d)
+            if !open && d.at() is .Some(i) && modeles.can_configure(d.chats[i]) {
+                let now = d.chats[i].value("model")
+                let starred = d.library.favorites.contains(now)
+                let p = modeles.Panel { shelf: if starred { 0 } else { d.chats[i].brand().icon }, query: draft.Draft.from(""), efforts: m is .Efforts }
+                let rows = modeles.found(d.library, p, p.shelf)
+                for k in 0..rows.len() { if rows[k].id == now { p.index = k } }
+                d.tree.keep.scroll_to(modeles.LIST, p.index.saturating_sub(3).to_f32() * 36.0)
+                d.models = .Some(p)
+                d.focus = .Models
+            }
+        }
+        .Shelf(k) => { d.models = .Some(modeles.Panel { shelf: k, query: draft.Draft.from("") }); d.tree.keep.scroll_to(modeles.LIST, 0.0); d.focus = .Models }
+        .TakeModel(k) => take_model(mut d, k)
+        .Star(id) => {
+            if d.library.favorites.contains(id) { d.library.favorites.retain { f => f != id } } else { d.library.favorites.push(id.clone()) }
+            modeles.save(d.dir, d.library)
+        }
+        .SetEffort(v) => if d.at() is .Some(i) { agent.wish(mut d, i, "thought_level", v) }
+        .Access => { let open = d.access_open; let _ = close_menus(mut d); d.access_open = !open }
+        .Voices => { let open = d.voices; let _ = close_menus(mut d); d.voices = !open }
+        .Voice_(id) => { d.voices = false; if d.at() is .Some(i) && equipe.find(d.roles, id) is .Some(r) { relais.choose(mut d, i, r) } }
+        .SetAccess(a) => {
+            d.access_open = false
+            d.access = a.clone()
+            if d.at() is .Some(i) && d.chats[i].meta.access != a {
+                d.chats[i].meta.access = a.clone()
+                d.chats[i].access_due = !d.chats[i].asleep()
+            }
+            stir(mut d)
+        }
+        .Complete(k) => complete(mut d, k)
+        .AimWord(k) => if d.at() is .Some(i) { d.chats[i].choice = k }
+        // Le fil
+        .Copy { entry, block } => if d.at() is .Some(i) {
+            copy(d, d.chats[i].thread.source(entry, block))
+            d.chats[i].thread.copied = .Some(fil.Copied { entry, block, at: d.now })
+        }
+        .Plan(e) => if d.at() is .Some(i) { d.chats[i].thread.entries[e].plan_open = !d.chats[i].thread.entries[e].plan_open }
+        .Group { entry, open } => if d.at() is .Some(i) { d.chats[i].thread.entries[entry].group = .Some(open) }
+        .Step(e) => if d.at() is .Some(i) { d.chats[i].thread.entries[e].open = !d.chats[i].thread.entries[e].open }
+        .Tab { entry, output } => if d.at() is .Some(i) { d.chats[i].thread.entries[entry].output_tab = output }
+        .Whole(e) => if d.at() is .Some(i) { d.chats[i].thread.entries[e].wide = !d.chats[i].thread.entries[e].wide }
+        .Browse(url) => if d.free { let _ = try ui.desktop.open_url(url) }
+        .Bottom => if d.at() is .Some(i) { d.chats[i].thread.bottom() }
+        .Favorite => if d.over is .Some(o) { if o.kind == .Finder && o.index < o.job.rows.len() { let i = o.job.rows[o.index].index; pin_found(mut d, i) } } else if d.at() is .Some(i) { d.chats[i].meta.pinned = !d.chats[i].meta.pinned; stir(mut d) }
+        .Retry => if d.at() is .Some(i) { retry(mut d, i) }
+        // La pastille
+        .Turn(k) => if d.at() is .Some(i) { d.chats[i].turned = if d.chats[i].turned == .Some(k) { .None } else { .Some(k) } }
+        .Decide { chat, yes } => { d.consent = .None; agent.decide(mut d, chat, yes) }
+        .AimGate => if d.at() is .Some(i) && d.chats[i].gate is .Some(_) { d.consent = .Some(!(d.consent ?? true)) }
+        .Answer(k) => if d.at() is .Some(i) { answer(mut d, i, k) }
+        .Resume => if d.at() is .Some(i) && d.chats[i].limit is .Some(l) { if l.resets is .Some(_) { d.chats[i].limit = .Some(chat.Limit { resume: !l.resume, ..l }) } else { retry(mut d, i) } }
+        .ClearLimit => if d.at() is .Some(i) { d.chats[i].limit = .None }
+        .ClearError => if d.at() is .Some(i) { d.chats[i].error = "" }
+        .Relaunch => if d.at() is .Some(i) { relaunch(mut d, i) }
+        .KeepDraft => if d.at() is .Some(i) { d.chats[i].queue.edit = .None }
+        .Hurry(id) => if d.at() is .Some(i) { agent.hurry(mut d, i, id) }
+        .Raise(id) => if d.at() is .Some(i) {
+            for k in 1..d.chats[i].queue.items.len() { if d.chats[i].queue.items[k].id == id { d.chats[i].queue.items.swap(k, k - 1); break } }
+        }
+        .EditQueued(id) => if d.at() is .Some(i) {
+            if d.chats[i].draft.text != "" || d.chats[i].files.len() > 0 { d.chats[i].error = "Vide le brouillon avant de modifier ce message."; d.chats[i].queue.pause(); return }
+            let place: u64 = 0
+            for k in 0..d.chats[i].queue.items.len() { if d.chats[i].queue.items[k].id == id { place = k } }
+            if d.chats[i].queue.take(id) is .Some(q) {
+                d.chats[i].queue.pause()
+                d.chats[i].queue.edit = .Some(place)
+                d.chats[i].draft = draft.Draft.linked(q.text)
+                d.chats[i].files = q.files.clone()
+            }
+        }
+        .DropQueued(id) => if d.at() is .Some(i) { let _ = d.chats[i].queue.take(id) }
+        .HoldQueue => if d.at() is .Some(i) {
+            if d.chats[i].queue.paused { d.chats[i].queue.paused = false; if d.chats[i].ready() { d.chats[i].queue.next = .Some(d.now) } } else { d.chats[i].queue.pause() }
+        }
+        .History => if d.at() is .Some(i) {
+            if d.chats[i].browsing { d.chats[i].browsing = false; d.focus = .Draft; return }
+            if d.chats[i].phase != .Ready || d.chats[i].gate is .Some(_) { return }
+            d.chats[i].browsing = true
+            d.focus = .None
+            d.tree.keep.scroll_to(histoire.LIST, 0.0)
+            agent.ask_history(mut d, i)
+        }
+        .AskHistory => if d.at() is .Some(i) { agent.ask_history(mut d, i) }
+        .Past(k) => if d.at() is .Some(i) && d.chats[i].history is .Some(.Ok(rows)) && k < rows.len() {
+            let r = rows[k].clone()
+            let path = d.chats[i].path.clone()
+            d.chats[i].browsing = false
+            for n in 0..d.chats.len() {
+                if d.chats[n].path != path || d.chats[n].id != r.id || d.chats[n].meta.deleted { continue }
+                if d.chats[n].asleep() { d.chats[n].meta.file = .Some(r.file.clone()) }
+                handle(mut d, .Wake(n), mut cmds)
+                return
+            }
+            d.chats.push(chat.open(vault.Entry { path, id: r.id.clone(), meta: vault.Meta { preview: r.title.clone(), file: .Some(r.file.clone()), has_messages: true, access: d.access.clone() } }))
+            handle(mut d, .Wake(d.chats.len() - 1), mut cmds)
+        }
+        // Les agents
+        .Arrived(i) => agent.arrived(mut d, i)
+        .Flush => for c in mut d.chats { c.link.flush() }
+        .Shell => {
+            let open = d.shell.pump()
+            let answer = engine.shell_answer(d.shell.rest())
+            if answer is .Some(path) { shell_ready(mut d, path) } else if !open { shell_ready(mut d, "") }
+        }
+        .ShellLate => if d.shell_path is .None { shell_ready(mut d, "") }
+        _ => {}
+    }
+}
+
+priv fn press(mut d: Desk, x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    point(mut d, x, y)
+    d.clicks = clicks
+    if right || mods.ctrl {
+        if d.tree.reach(.Alt) is .Some(a) { handle(mut d, a.1.clone(), mut cmds) }
+        return
+    }
+    d.tree.held = true
+    if in_field(d) is .Some(f) && (d.over is .None || f.0 == palette.FIELD) {
+        let (code, fx, fy) = f
+        d.writing = true
+        if code == redac.EDITOR {
+            let _ = close_menus(mut d)
+            d.focus = .Draft
+            let url = if clicks == 1 && !mods.shift { d.shown().address(fx, fy + d.shown().scroll, mods.cmd) } else { "" }
+            if url != "" { d.writing = false; handle(mut d, .Browse(url), mut cmds); return }
+        }
+        if code == revue.NAME { d.focus = .Name }
+        if code == carte.TITLE { d.focus = .Pull }
+        if code >= reglages.QUERY && code <= reglages.TEXT { d.focus = .Prefs((code - reglages.QUERY + 1).to_u8()) }
+        if code == revue.NOTE { d.focus = .Note }
+        edit(mut d) { mut e => e.point(fx, fy + e.scroll, mods.shift, clicks) }
+        return
+    }
+    if d.over is .None && d.tree.surface() is .Some(s) && press_dock(mut d, s, mods.shift, clicks) { return }
+    let click = d.tree.reach(.Click)
+    if click is .Some(c) { d.held = .Some((c.0, x, y)); return }
+    d.held = .None
+    // Un appui hors d'un menu le referme.
+    if !d.tree.inside(toile.name("modeles")) { let _ = close_menus(mut d) }
+    if d.tree.reach(.Down) is .Some(a) { handle(mut d, a.1.clone(), mut cmds) }
+}
+
+priv fn key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    if record_key(mut d, k, mods) { return }
+    if d.tour is .Some(t) && d.prefs is .None {
+        let page = t.page
+        if k is .Escape { tour(mut d, .Leave, mut cmds) } else if k is .Enter { tour(mut d, .Next, mut cmds) } else if k is .Right { visite.step(mut d, page + 1) } else if k is .Left { visite.step(mut d, page.saturating_sub(1)) } else if raccourcis.name(k, mods) == "cmd-q" { quit(mut d, mut cmds) }
+        return
+    }
+    if d.viewer is .Some(_) { if k is .Escape | .Enter { handle(mut d, .CloseLook, mut cmds) } else if k is .Left | .Right { handle(mut d, .StepLook(k is .Right), mut cmds) }; return }
+    if d.prefs is .Some(p) && d.over is .None && mods.cmd && !mods.shift && !mods.opt && k is .Char { ch } {
+        if raccourcis.digit(ch) is .Some(n) && n < 8 { if p.confirm is .None && p.skill is .None { go_page(mut d, reglages.PAGES[n]) }; return }
+        if ch == 'f' { if p.index || p.data is .Some(_) { d.focus = .Prefs(1) }; return }
+        if ch == 'w' { exit_prefs(mut d); return }
+    }
+    if d.focus == .Shell && d.over is .None && key_shell(mut d, k, mods) { return }
+    let id = raccourcis.name(k, mods)
+    let act = raccourcis.action(id, d.keys)
+    if act != "" { handle(mut d, raccourcis.command(act), mut cmds); return }
+    if id == "cmd-q" { quit(mut d, mut cmds); return }
+    if id == "cmd-shift-]" || id == "cmd-shift-[" { cycle(mut d, id == "cmd-shift-]", mut cmds); return }
+    if id == "ctrl-tab" || id == "ctrl-shift-tab" { roll(mut d, id == "ctrl-tab"); return }
+    if mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && k is .Char { ch } && raccourcis.digit(ch) is .Some(n) {
+        if d.over is .Some(_) { return }
+        if d.models is .Some(_) { take_model(mut d, n) } else if n < d.tabs.len() { show(mut d, .Some(d.tabs[n])) }
+        return
+    }
+    if k is .Escape { dismiss(mut d); return }
+    if mods.cmd && mods.opt && (k is .Up | .Down) { step_change(mut d, k is .Down); return }
+    if (k is .Left | .Right) && d.at() is .Some(i) && d.chats[i].inspecting() && d.focus == .None { d.chats[i].peek.shift(k is .Right); d.tree.keep.scroll_to(loupe.LIST, 0.0); return }
+    if arrows(mut d, k, mods) { return }
+    if key_code(mut d, k, mods) { return }
+    match ui.edit_key(k, mods) {
+        .Move { unit, right, extend } => edit(mut d) { mut e => e.go(unit, right, extend) }
+        .Delete { unit, right } => { edit(mut d) { mut e => e.erase(unit, right) }; touched(mut d) }
+        .SelectAll => edit(mut d) { mut e => e.all() }
+        .Undo => { edit(mut d) { mut e => { let _ = e.undo() } }; touched(mut d) }
+        .Redo => { edit(mut d) { mut e => { let _ = e.redo() } }; touched(mut d) }
+        .Copy => copy(d, active(d).selected())
+        .Cut => { let text = active(d).selected(); copy(d, text); if text != "" { edit(mut d) { mut e => e.erase(.Grapheme, false) }; touched(mut d) } }
+        .Paste => {
+            if d.focus == .Draft && d.free && d.at() is .Some(i) && !d.chats[i].asleep() { let got = natif.pasted(d.dir); if got.len() > 0 { attach(mut d, i, got); return } }
+            let text = clipboard(d)
+            typed(mut d, if d.focus == .Draft || d.focus == .Prefs(4) { text } else { text.replace("\n", " ") })
+        }
+        .Pass => match k {
+            .Enter => if mods.shift || mods.opt { if d.focus == .Draft || d.focus == .Prefs(4) { typed(mut d, "\n") } } else { submit(mut d, false, mut cmds) }
+            .Space => if !mods.cmd && !mods.ctrl { typed(mut d, " ") }
+            .Up | .Down => { let down = k is .Down; if mods.cmd { edit(mut d) { mut e => e.edge(down, mods.shift) } } else { edit(mut d) { mut e => e.vertical(down, mods.shift) } } }
+            _ => {}
+        }
+    }
+}
+
+/// Les flèches et la tabulation parcourent d'abord le menu ouvert.
+priv fn arrows(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) -> bool needs { World } {
+    let step: u64 = if k is .Up { 1 } else if k is .Down { 2 } else { 0 }
+    if d.over is .Some(_) {
+        if step > 0 { step_over(mut d, step == 2) }
+        return step > 0 || k is .Tab
+    }
+    if d.recents_open && d.at() is .None && step > 0 {
+        let n = d.recent.len() + 2
+        d.choice = if step == 2 { (d.choice + 1) % n } else { (d.choice + n - 1) % n }
+        return true
+    }
+    if d.models is .Some(p) && d.at() is .Some(i) {
+        let q = p.clone()
+        let levels: Vec<str> = []
+        if d.chats[i].setting_of("thought_level") is .Some(s) { for o in s.choices { levels.push(o.value.clone()) } }
+        if k is .Tab { q.efforts = !q.efforts && levels.len() > 0; d.models = .Some(q); return true }
+        if step == 0 { return false }
+        if q.efforts {
+            let now = d.chats[i].value("thought_level")
+            let n = levels.len()
+            if n == 0 { return true }
+            let at: u64 = 0
+            for k in 0..n { if levels[k] == now { at = k } }
+            let value = levels[if step == 2 { (at + 1) % n } else { (at + n - 1) % n }].clone()
+            agent.wish(mut d, i, "thought_level", value)
+            return true
+        }
+        let rows = modeles.found(d.library, q, d.chats[i].brand().icon)
+        let n = rows.len()
+        if n == 0 { return true }
+        q.index = if step == 2 { (q.index + 1) % n } else { (q.index + n - 1) % n }
+        let plain = q.shelf == 0 || q.query.text.trim() != ""
+        let extra: f32 = 0.0
+        for k in 0..=q.index { if modeles.heading(rows, k, plain) { extra += 36.0 } }
+        d.tree.keep.reveal(modeles.LIST, q.index.to_f32() * 36.0 + extra, 36.0)
+        d.models = .Some(q)
+        return true
+    }
+    if d.at() is .Some(i) {
+        if k is .Tab && d.chats[i].gate is .Some(_) { d.consent = .Some(if mods.shift { !(d.consent ?? false) } else { !(d.consent ?? true) }); return true }
+        let n = choix.rows(d, d.chats[i]).len()
+        if n > 0 && step > 0 {
+            let at = std.num.min<u64>(d.chats[i].choice, n - 1)
+            d.chats[i].choice = if step == 2 { (at + 1) % n } else { (at + n - 1) % n }
+            d.tree.keep.reveal(choix.LIST, d.chats[i].choice.to_f32() * 36.0, 36.0)
+            return true
+        }
+        if n > 0 && k is .Tab { let c = d.chats[i].choice; complete(mut d, c); return true }
+        if k is .Tab && !mods.shift && d.focus != .Code && d.focus != .Name && d.focus != .Note && d.focus != .Pull && take_next(mut d) { return true }
+    }
+    k is .Tab
+}
+
+priv fn dismiss(mut d: Desk) needs { World } {
+    if lift(mut d) { return }
+    if d.prefs is .Some(_) { leave_prefs(mut d); return }
+    if close_menus(mut d) { return }
+    if d.consent is .Some(_) { d.consent = .None; return }
+    if d.at() is .Some(i) {
+        if d.chats[i].inspecting() { d.chats[i].peek = loupe.Peek {}; d.focus = .Draft; return }
+        if d.chats[i].review.confirm { d.chats[i].review.confirm = false; d.focus = .Draft; return }
+        if d.chats[i].review.editing is .Some(_) { d.chats[i].review.editing = .None; d.focus = .Draft; return }
+        if d.focus != .Draft { d.focus = .Draft; if !d.chats[i].browsing { return } }
+        if d.chats[i].browsing { d.chats[i].browsing = false; return }
+        if choix.token(d.chats[i].draft) is .Some(t) { d.chats[i].dismissed = t.1.clone() }
+    }
+}
+
+priv fn submit(mut d: Desk, later: bool, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    voix.end(mut d)
+    if d.over is .Some(o) { pick_over(mut d, o.index, mut cmds); return }
+    if d.prefs is .Some(p) { if p.skill is .Some(_) { prefs(mut d, .MakeSkill, mut cmds) } else if p.role is .Some(_) { prefs(mut d, .SaveRole, mut cmds) } else if p.index { prefs(mut d, .Go(reglages.first(p)), mut cmds) }; return }
+    if d.models is .Some(p) {
+        // Entrée prend le modèle visé et revient au brouillon.
+        if !p.efforts { take_model(mut d, p.index) }
+        let _ = close_menus(mut d)
+        return
+    }
+    let .Some(i) = d.at() else {
+        if d.recents_open { let k = d.choice; recent(mut d, k, mut cmds) } else { d.recents_open = true; d.choice = 0 }
+        return
+    }
+    if d.consent is .Some(yes) { d.consent = .None; agent.decide(mut d, i, yes); return }
+    if d.focus == .Note { end_note(mut d, i, false); return }
+    if d.focus == .Pull { d.focus = .Draft; return }
+    if d.focus == .Name || (d.focus == .None && d.chats[i].inspecting()) { return }
+    // Des commentaires oubliés dans la revue passent avant l'envoi.
+    if d.chats[i].review.said() > 0 { open_review(mut d, .Some(.Turn)); return }
+    if d.chats[i].review.busy { return }
+    if d.chats[i].asleep() { agent.wake(mut d, i); return }
+    if !later && choix.rows(d, d.chats[i]).len() > 0 { let c = d.chats[i].choice; complete(mut d, c); return }
+    d.chats[i].browsing = false
+    // Le message reste dans le brouillon tant qu'aucun modèle ne peut le recevoir.
+    if d.chats[i].draft.text.trim() != "" && quotas.useless(d, d.chats[i]) {
+        if quotas.missing(d) { tour(mut d, .Accounts, mut cmds); return }
+        if d.chats[i].ready() { handle(mut d, .Models, mut cmds); return }
+    }
+    agent.submit(mut d, i, later)
+    stir(mut d)
+}
+
+/// La réponse suggérée devient un brouillon ordinaire, à modifier ou à envoyer.
+priv fn take_next(mut d: Desk) -> bool {
+    let .Some(i) = d.at() else { return false }
+    let text = suite.shown(d, d.chats[i])
+    if text == "" || d.over is .Some(_) || d.chats[i].asleep() || d.chats[i].browsing { return false }
+    d.focus = .Draft
+    d.chats[i].draft.insert(text)
+    stir(mut d)
+    true
+}
+
+priv fn complete(mut d: Desk, k: u64) {
+    let .Some(i) = d.at() else { return }
+    let all = choix.rows(d, d.chats[i])
+    let .Some(t) = choix.token(d.chats[i].draft) else { return }
+    if all.len() == 0 { return }
+    let one = all[std.num.min<u64>(k, all.len() - 1)].key.clone()
+    d.chats[i].draft.anchor = t.0
+    d.chats[i].draft.insert("$one ")
+    d.chats[i].choice = 0
+}
+
+/// Un chiffre répond à une question tant que le brouillon est vide.
+priv fn answered(mut d: Desk, text: str, mut _cmds: ui.Cmds<Post>) -> bool {
+    if d.focus != .Draft || text.len() != 1 || text.byte(0) < '1' || text.byte(0) > '6' { return false }
+    let .Some(i) = d.at() else { return false }
+    let .Some(q) = d.chats[i].asks() else { return false }
+    let n = (text.byte(0) - '1').to_u64()
+    if d.chats[i].draft.text != "" || n >= q.1.len() { return false }
+    answer(mut d, i, n)
+    true
+}
+
+priv fn answer(mut d: Desk, i: u64, k: u64) {
+    let .Some(q) = d.chats[i].asks() else { return }
+    if k >= q.1.len() { return }
+    d.chats[i].answered = .Some(d.chats[i].thread.entries.len())
+    d.chats[i].queue.first(q.1[k], [])
+    d.chats[i].queue.paused = false
+    d.chats[i].queue.next = .Some(d.now)
+    d.chats[i].thread.bottom()
+}
+
+priv fn take_model(mut d: Desk, k: u64) needs { World } {
+    let .Some(p) = d.models else { return }
+    let .Some(i) = d.at() else { return }
+    let rows = modeles.found(d.library, p, d.chats[i].brand().icon)
+    if k >= rows.len() { return }
+    let id = rows[k].id.clone()
+    d.models = .Some(modeles.Panel { index: k, ..p.clone() })
+    agent.wish(mut d, i, "model", id)
+}
+
+pub fn attach(mut d: Desk, i: u64, paths: Vec<str>) needs { std.sys.Fs } {
+    d.chats[i].error = ""
+    for p in paths {
+        if d.chats[i].files.any({ f => f.path == p }) { continue }
+        if d.chats[i].files.len() >= 6 { d.chats[i].error = "6 fichiers maximum"; break }
+        d.chats[i].files.push(images.file(p))
+    }
+}
+
+/// Un nouveau fil. Le brouillon de l'accueil l'accompagne, sans jamais partir tout seul.
+priv fn launch(mut d: Desk, path: str) needs { World } {
+    let text = if d.at() is .None { d.welcome.text.clone() } else { "" }
+    if text != "" { d.welcome = draft.Draft.linked("") }
+    if !chat.loose(path) {
+        d.recent.retain { p => p != path }
+        d.recent.insert(0, path.clone()) ?? ()
+        d.recent.truncate(6)
+        vault.keep_recents(d.dir, d.recent)
+    }
+    let c = chat.open(vault.Entry { path: path.clone(), draft: text, meta: vault.Meta { access: d.access.clone() } })
+    d.chats.push(move c)
+    let i = d.chats.len() - 1
+    show(mut d, .Some(i))
+    agent.wake(mut d, i)
+}
+
+/// Un choix de l'accueil : un projet récent, un autre dossier, ou aucun projet.
+priv fn recent(mut d: Desk, k: u64, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    d.recents_open = false
+    if k == d.recent.len() + 1 { launch(mut d, d.talks()); return }
+    if k >= d.recent.len() || !(std.sys.Fs.exists(d.recent[k]) ?? false) { handle(mut d, .OpenProject, mut cmds); return }
+    let path = d.recent[k].clone()
+    if d.at() is .None && d.welcome.text == "" {
+        let n = d.chats.len()
+        while n > 0 { n -= 1; if d.chats[n].path == path && !d.chats[n].meta.archived { handle(mut d, .Wake(n), mut cmds); return } }
+    }
+    launch(mut d, path)
+}
+
+priv fn travel(mut d: Desk, back: bool) {
+    let to: Option<Option<u64>> = .None
+    loop {
+        let got = if back { try d.route.past.pop() } else { try d.route.future.pop() }
+        let .Ok(p) = got else { break }
+        if p == d.at() { continue }
+        if p is .Some(i) && (i >= d.chats.len() || d.chats[i].meta.archived) { continue }
+        to = .Some(p)
+        break
+    }
+    let .Some(p) = to else { return }
+    let now = d.at()
+    if back { trail(mut d.route.future, now) } else { trail(mut d.route.past, now) }
+    d.route.moving = true
+    show(mut d, p)
+    d.route.moving = false
+}
+
+/// Le fil suivant ou précédent de toute la liste.
+priv fn cycle(mut d: Desk, next: bool, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let ids: Vec<u64> = []
+    for i in 0..d.chats.len() { if !d.chats[i].meta.archived { ids.push(i) } }
+    if ids.len() == 0 { return }
+    let at: u64 = 0
+    for k in 0..ids.len() { if ids[k] == d.index { at = if next { (k + 1) % ids.len() } else { (k + ids.len() - 1) % ids.len() } } }
+    handle(mut d, .Wake(ids[at]), mut cmds)
+}
+
+/// L'onglet suivant ou précédent.
+priv fn roll(mut d: Desk, next: bool) {
+    let n = d.tabs.len()
+    if n == 0 { return }
+    let at = if next { 0 } else { n - 1 }
+    for k in 0..n { if d.tabs[k] == d.index { at = if next { (k + 1) % n } else { (k + n - 1) % n } } }
+    show(mut d, .Some(d.tabs[at]))
+}
+
+/// Déplace un onglet à la place d'un autre.
+priv fn swap(mut d: Desk, from: u64, to: u64) {
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    for k in 0..d.tabs.len() { if d.tabs[k] == from { a = .Some(k) }; if d.tabs[k] == to { b = .Some(k) } }
+    if a is .Some(x) && b is .Some(y) && x != y {
+        let one = d.tabs.remove(x) ?? from
+        d.tabs.insert(y, one) ?? ()
+        stir(mut d)
+    }
+}
+
+/// Des fichiers déposés sur la fenêtre.
+pub fn Desk.dropped(mut d: Desk, paths: Vec<str>) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].asleep() || paths.len() == 0 { return }
+    let files: Vec<str> = []
+    for p in paths { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(p); if st is .Some(s) && s.kind is .File { files.push(p.clone()) } }
+    if files.len() == 0 { d.chats[i].error = "Dépose des fichiers, pas des dossiers."; return }
+    attach(mut d, i, files)
+    d.focus = .Draft
+}
+
+/// Un autre CLI que celui de l'application, choisi à la main. Le chemin est vérifié, jamais lancé.
+priv fn pick_cli(mut d: Desk) needs { World } {
+    if !d.free { return }
+    if std.sys.Env.var("UNHARNESSED_BIN") is .Some(_) || !d.writable { d.notice = "UNHARNESSED_BIN prioritaire ou espace en lecture seule."; return }
+    let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choisir le CLI"), can_choose_files: true, can_choose_directories: false })
+    let .Ok(.Some(paths)) = got else { return }
+    if paths.len() == 0 { return }
+    let path = paths[0].clone()
+    if !engine.named(path) { d.notice = "Sélectionne le fichier exécutable unharnessed."; return }
+    if !natif.ask("Utiliser cet exécutable de confiance ?", "$path\nLe CLI pourra lire et modifier les projets ouverts. Les sessions déjà lancées ne changent pas.", "Annuler", "Utiliser") { return }
+    d.notice = if engine.remember(d.dir, path) { "CLI enregistré pour les prochaines sessions." } else { "Dossier indisponible" }
+    d.cli = engine.find(d.dir)
+    d.picked = engine.chosen(d.dir)
+}

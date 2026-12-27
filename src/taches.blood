@@ -1,0 +1,122 @@
+/// Les commandes lancées à côté de l'interface : Git, GitHub, curl... La fenêtre surveille leur
+/// sortie ; rien n'attend.
+namespace taches
+
+/// Ce que l'on fera du résultat. Le numéro est celui du fil.
+@derive(Eq)
+pub enum Task {
+    /// Où se trouve Git.
+    Tools
+    /// Les fichiers du projet, pour `@` et l'ouverture rapide.
+    Files(u64)
+    /// Branche, dépôt et changements.
+    Facts(u64)
+    /// Un nouvel arbre de travail : pour un fil neuf, ou pour la copie du fil.
+    Tree { chat: u64, copy: bool }
+    /// La revue : état, diff, historique, vérification puis écriture dans l'index, retour en arrière.
+    Status(u64)
+    Patch(u64)
+    Meta(u64)
+    Check { chat: u64, block: Option<u64> }
+    Apply(u64)
+    Restore(u64)
+    Make { chat: u64, tree: bool, old: bool }
+    /// Les fichiers du projet, avant l'envoi ou après le tour.
+    Shot { chat: u64, after: bool }
+    /// Un compte chez son fournisseur, et les jetons utilisés ici.
+    Quota { who: u64, round: u64, step: u8 }
+    Tally
+    /// Le message que l'utilisateur va sans doute écrire, après cette réponse.
+    Next { chat: u64, row: u64, long: u64, model: str }
+    /// Le titre et le texte d'une pull request.
+    Words { chat: u64, round: u64 }
+    /// Le logo d'un site : sa page, puis une de ses icônes.
+    Logo { host: str, icons: bool }
+    /// Les logos de ces projets.
+    Logos(Vec<str>)
+    /// Rien à lire : seule une erreur compte, et ce texte la raconte.
+    Quiet(str)
+}
+
+pub struct Job { pub id: u64, pub task: Task, pub link: pipe.Link, pub since: u64, pub limit: u64 }
+
+/// L'environnement d'une commande : celui du terminal, sans le dépôt d'une autre commande Git.
+pub fn environment(d: desk.Desk) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (k, v) in d.vars { if k != "PATH" && !k.starts_with("GIT_") { env.push("$k=$v") } }
+    env.push("PATH=${engine.paths(d.home, d.shell_path ?? "", std.sys.Env.var("PATH") ?? "")}")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env
+}
+
+/// Lance une commande. `said` part sur son entrée, qui se ferme ensuite. `limit` : sa durée au plus.
+pub fn start(mut d: desk.Desk, task: Task, program: str, args: Vec<str>, dir: str, said: str = "", limit: u64 = 20_000_000_000) needs { desk.World } {
+    let link = try pipe.Link.open(program, args, dir, environment(d), d.floor)
+    d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
+    d.serial += 1
+    match move link {
+        .Ok(l) => {
+            if said != "" { let b = std.bytes.Bytes.new(); b.push_str(said); l.send(b.view_of()) }
+            l.end()
+            d.jobs.push(Job { id: d.serial, task: task.clone(), link: move l, since: d.now, limit })
+        }
+        .Err(_) => d.finished(task, [], 127)
+    }
+}
+
+/// Une question à un modèle de l'utilisateur, sans fil et sans outil. Le texte passe par l'entrée : il
+/// ne doit pas apparaître dans la liste des processus.
+pub fn oneshot(mut d: desk.Desk, task: Task, model: str, guide: str, story: str, limit: u64) needs { desk.World } {
+    let pair = std.json.decode<Vec<str>>(model) ?? []
+    let .Some(cli) = d.cli else { d.finished(task, [], 127); return }
+    if pair.len() != 2 { d.finished(task, [], 127); return }
+    let args: Vec<str> = ["-p", "--no-session", "--no-tools", "--no-skills", "--no-context-files", "--no-prompt-templates", "--provider", pair[0].clone(), "--model", pair[1].clone(), "--thinking", "off", "--system-prompt", guide.clone()]
+    let link = try pipe.Link.open(cli.path, args, std.sys.Env.var("TMPDIR") ?? "/tmp", engine.environment(d.vars, cli, d.shell_path ?? ""), d.floor)
+    d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
+    d.serial += 1
+    match move link {
+        .Ok(l) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(story)
+            l.send(b.view_of())
+            l.end()
+            d.jobs.push(Job { id: d.serial, task: task.clone(), link: move l, since: d.now, limit })
+        }
+        .Err(_) => d.finished(task, [], 127)
+    }
+}
+
+/// Un petit script, avec ses arguments à part : aucun nom de fichier n'est jamais relu par le shell.
+/// Git y est toujours appelé par son vrai chemin, sans crochets ni réglages qui changent sa sortie.
+pub fn script(mut d: desk.Desk, task: Task, dir: str, text: str, args: Vec<str> = [], said: str = "") needs { desk.World } {
+    let all: Vec<str> = ["-c", "git() { ${d.git} --literal-pathspecs -c core.fsmonitor=false -c core.hooksPath=/dev/null -c color.ui=false -c core.quotepath=off \"$$@\"; }\n$text", "uh"]
+    for a in args { all.push(a.clone()) }
+    start(mut d, task, "/bin/sh", all, dir, said)
+}
+
+/// Lit la sortie d'une tâche. Quand elle est finie : son but, ce qu'elle a écrit et son code.
+pub fn pump(mut d: desk.Desk, id: u64) -> Option<(Task, Vec<u8>, i32)> needs { desk.World } {
+    for k in 0..d.jobs.len() {
+        if d.jobs[k].id != id { continue }
+        d.jobs[k].link.flush()
+        if d.jobs[k].link.pump() { return .None }
+        let job = d.jobs.remove(k) catch { NotFound {} => return .None }
+        let (out, code) = job.link.finish()
+        return .Some((job.task.clone(), move out, code))
+    }
+    .None
+}
+
+/// Arrête ce qui dure trop, comme une commande qui attend une réponse.
+pub fn sweep(mut d: desk.Desk) needs { desk.World } {
+    for k in 0..d.jobs.len() {
+        if d.now < d.jobs[k].since + d.jobs[k].limit { continue }
+        let job = d.jobs.remove(k) catch { NotFound {} => return }
+        job.link.close()
+        d.finished(job.task, [], 124)
+        return
+    }
+}
+
+pub fn running(d: desk.Desk, task: Task) -> bool { d.jobs.any({ j => j.task == task }) }

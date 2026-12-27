@@ -1,0 +1,136 @@
+/// La zone de rédaction, sur deux étages : ce que l'on écrit, puis les réglages de l'envoi.
+namespace redac
+
+/// La surface où se dessine le champ actif.
+pub const EDITOR: u32 = 3
+
+/// Le cadre commun à l'accueil et aux fils. `over` flotte au-dessus, sans être coupé.
+pub fn tray(d: desk.Desk, m: cadre.Page, mut t: toile.Tree, top: |mut toile.Tree| -> (), strip: |mut toile.Tree| -> (), over: |mut toile.Tree| -> ()) {
+    t.col(toile.Box { ml: m.gap(), mr: m.gap(), mb: m.foot, w: m.column, h: m.tray }) { mut t =>
+        t.col(toile.Box { w: m.column, h: m.tray, radius: cadre.RADIUS, rim: 0xffffff00 | (20.0 + 18.0 * m.glow).to_u32(), bg: look.STRIP, shadow: 1 }) { mut t =>
+            // Un fond arrondi en haut seulement : la seconde plaque remet les coins du bas.
+            t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h: m.tray - 36.0, radius: cadre.RADIUS - 1.0, bg: look.FIELD })
+            t.rect(toile.Box { abs: true, left: 0.0, top: m.tray - 36.0 - 18.0, w: toile.FULL, h: 18.0, bg: look.FIELD })
+            t.rect(toile.Box { abs: true, left: 0.0, top: m.tray - 36.0, w: toile.FULL, h: 1.0, bg: 0xffffff0d })
+            t.row(toile.Box { flex: 1.0, px: 8.0, align: .End }) { mut t => top(mut t) }
+            t.row(toile.Box { h: 33.0, px: 10.0, gap: 8.0 }) { mut t => strip(mut t) }
+        }
+        over(mut t)
+    }
+}
+
+/// La rédaction d'un fil : joindre, écrire, dicter, envoyer ; puis le dossier, le modèle et l'accès.
+pub fn view(d: desk.Desk, i: u64, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    tray(d, m, mut t, { mut t =>
+        t.row(toile.Box { w: 34.0 }) { mut t => bouts.square(mut t, icones.PLUS, "Joindre des fichiers ou des images", .Attach, toile.Box { mb: 9.0 }) }
+        t.hole(EDITOR, toile.Box { id: EDITOR.to_u64(), w: m.field(), h: toile.FULL, clip: true, cursor: .Text })
+        t.space()
+        controls(d, c, mut t)
+        suite.ghost(d, c, m, mut t)
+    }, { mut t => settings(d, c, m, mut t) }, { mut t => choix.view(d, c, m, mut t) })
+}
+
+/// Dicter, puis l'action d'Entrée. L'arrêt devient rouge à la même place, et s'écarte dès qu'il y a
+/// quelque chose à envoyer.
+priv fn controls(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
+    let busy = c.busy()
+    let text = c.draft.text.trim() != ""
+    let steer = busy && !c.stopping && c.queue.edit is .None
+    let queue = !steer && (busy || c.queue.waiting() || c.queue.edit is .Some(_))
+    let speaking = d.voice is .Some(_)
+    t.row(toile.Box { mb: 7.0, px: 2.0, py: 2.0, gap: 2.0, radius: 11.0, bg: 0xffffff0d }) { mut t =>
+        if busy && text { bouts.press(mut t, "arret-cote", 0, .Quiet, "Arrêter l’agent", .Stop) }
+        if steer && text { bouts.square(mut t, icones.QUEUE, "Envoyer après ce tour  ⌘ ↵", .Later) } else if !(busy && text) {
+            bouts.press(mut t, "voix", icones.MIC, if speaking { .Quiet } else { .Plain }, if speaking { "Terminer la dictée" } else { "Dicter le message" }, .Voice)
+        }
+        if busy && !text { bouts.press(mut t, "action", 0, .Stop, "Arrêter l’agent", .Stop) } else {
+            bouts.press(mut t, "action", if queue { icones.QUEUE } else { icones.UP }, if text && !c.stopping { .Ready } else { .Off }, if steer { "Envoyer maintenant à l’agent  ↵" } else if queue { "Envoyer après ce tour  ↵" } else { "Envoyer  ↵" }, .Send)
+        }
+    }
+}
+
+/// Où travaille le fil, puis ce qui répond. Les textes sont mesurés : rien ne déborde.
+priv fn settings(d: desk.Desk, c: chat.Chat, m: cadre.Page, mut t: toile.Tree) needs { prose.Ruler } {
+    let compact = m.width < 565.0
+    let git = c.facts.repository
+    let place = if git && c.facts.branch != "" { c.facts.branch.clone() } else { projets.name(d, c.path) }
+    let access = if compact { 0.0 } else { t.keep.width(acces.label(c.meta.access), 12.5, 0) + 6.0 }
+    let who = relais.speaker(c)
+    let voice: f32 = if !c.shared() { 0.0 } else if compact { 48.0 } else { 48.0 + std.num.min<f32>(t.keep.width(who.name, 13.0, 0), 112.0) }
+    let left = m.column - 14.0 - 64.0 - 8.0 - modeles.width(d, c, compact, mut t) - voice
+    let most = std.num.min<f32>(t.keep.width(place, 12.5, 0), if compact { 110.0 } else { 220.0 }) + 1.0
+    // Le nom du dossier rétrécit d'abord, puis l'accès n'est plus qu'une icône.
+    let short = compact || left - access < std.num.min<f32>(most, 92.0)
+    let room = std.num.clamp<f32>(if short { left } else { left - access }, 24.0, std.num.max<f32>(most, 24.0))
+    t.row(toile.Box { flex: 1.0, gap: 4.0 }) { mut t =>
+        t.row(toile.Box { h: 25.0, px: 6.0, ml: -4.0, gap: 6.0, radius: 7.0, hover: 0xffffff0f }) { mut t =>
+            t.on(if git { desk.Msg.Branches } else { desk.Msg.Palette })
+            t.tip(c.path)
+            if git || !blason.paint(d, c.path, 14.0, mut t) { t.icon(if git { icones.BRANCH6 } else { icones.FOLDER }, 14.0, look.DIM) }
+            t.text(prose.fit(place, 12.5, 0, room), toile.Type { size: 12.5, ink: look.DIM })
+        }
+        if c.shared() {
+            t.row(toile.Box {}) { mut t =>
+                t.row(toile.Box { gap: 6.0, px: 8.0, h: 29.0, radius: 8.0, group: true, bg: if d.voices { look.RAISED_2 } else { 0 }, glide: 0x262a30ff }) { mut t =>
+                    t.on(.Voices)
+                    t.tip("Interlocuteur · ${who.name} · ${equipe.caption(d.library, who.model)}")
+                    bouts.small(mut t, equipe.mark(d.library, who.model), 15.0)
+                    if !compact { t.text(prose.fit(who.name, 13.0, 0, 112.0), toile.Type { size: 13.0, ink: if d.voices { look.ICE } else { look.TEXT } }) }
+                    t.icon(icones.DOWN, 11.0, 0xb5c1ceff)
+                }
+                if d.voices { choix.voices(d, c, mut t) }
+            }
+        }
+        t.space()
+        modeles.button(d, c, compact, mut t)
+        acces.button(d, c, short, mut t)
+    }
+}
+
+/// Peint le texte, la sélection et le curseur d'un brouillon dans `at`.
+pub fn paint_draft(e: draft.Draft, hint: str, at: ui.Rect, inset: f32, top: f32, focused: bool, mut k: toile.Keep, mut b: toile.Brush) needs { prose.Ruler } {
+    let old = b.enclose(at)
+    let x = at.x + inset
+    let y = at.y + top - e.scroll
+    for r in e.shade { b.plate(x + r.x, y + r.y, r.w, r.h, 0x86defc4d) }
+    if e.is_empty() { b.word(prose.first(hint, draft.SIZE, at.w - inset * 2.0), x, y, draft.LEAD, at.w, draft.SIZE, 0, look.HINT) } else {
+        let text = e.shown()
+        for i in 0..e.rows.len() {
+            let r = e.rows[i]
+            let ry = y + i.to_f32() * draft.LEAD
+            if r.to <= r.from || !b.sees(ry, draft.LEAD) { continue }
+            // Une ligne se coupe aux bords des adresses, et là où la dictée hésite encore.
+            let cuts: Vec<u64> = [r.from, r.to]
+            for (from, to) in e.links { for c in [from, from + liens.scheme(e.text[from..to]), to] { cuts.push(c) } }
+            if e.tentative is .Some(c) { cuts.push(c) }
+            cuts.retain { c => c >= r.from && c <= r.to }
+            cuts.sort()
+            for n in 0..cuts.len() - 1 {
+                let (a, z) = (cuts[n], cuts[n + 1])
+                if a >= z { continue }
+                let left = x + draft.pen(text, r, a, draft.SIZE, 0)
+                let ink = look.TEXT
+                let hidden = false
+                for (from, to) in e.links {
+                    if a < from || a >= to { continue }
+                    ink = look.ICE
+                    if a < from + liens.scheme(e.text[from..to]) { hidden = true; if a == from { liens.paint(e.text[from..to], liens.settled(e.text, from, to), left, ry, draft.LEAD, mut k, mut b) } }
+                }
+                if hidden { continue }
+                if e.tentative is .Some(c) && a >= c { ink = (ink & 0xffffff00) | 0x80 }
+                b.word(text[a..z], left, ry, draft.LEAD, at.w - inset, draft.SIZE, 0, ink)
+            }
+        }
+        if e.mark != "" { for r in e.shade { b.plate(x + r.x, y + r.y + draft.LEAD - 1.0, r.w, 1.0, look.ICE) } }
+    }
+    if focused && (e.anchor == e.caret || e.mark != "") {
+        // Entre deux lettres, pas sur l'une d'elles.
+        let back: f32 = if e.bar.x <= 0.0 { 1.5 } else { 0.5 }
+        b.plate(x + e.bar.x - back, y + e.bar.y + 1.0, 1.5, draft.LEAD - 2.0, look.ICE, 0.75)
+    }
+    let long = e.rows.len().to_f32() * draft.LEAD
+    let room = at.h - top
+    if long > room + 1.0 { b.plate(at.x + at.w - 2.0, at.y + top + room * e.scroll / long, 2.0, room * room / long, 0xffffff44) }
+    b.clip = old
+}

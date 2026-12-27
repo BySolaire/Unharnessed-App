@@ -1,0 +1,345 @@
+/// La zone de rédaction : un texte sur plusieurs lignes, sa sélection, son historique et la
+/// composition en cours (touches mortes, chinois, japonais...).
+namespace draft
+
+priv struct Snap { text: str, caret: u64, anchor: u64 }
+
+@derive(Copy, Eq)
+priv enum Last { None, Typing, Erasing }
+
+/// Une ligne à l'écran : ses octets dans le texte montré.
+@derive(Copy, Eq, Show)
+pub struct Row { pub from: u64, pub to: u64 }
+
+pub struct Draft {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// Composition en cours, affichée au curseur mais pas encore écrite.
+    pub mark: str = ""
+    pub rows: Vec<Row> = []
+    pub shade: Vec<ui.Rect> = []
+    /// Le curseur, dans le repère du texte.
+    pub bar: ui.Rect = ui.Rect.new(0.0, 0.0, 1.5, LEAD)
+    /// Première ligne visible, en points.
+    pub scroll: f32 = 0.0
+    pub size: f32 = SIZE
+    pub face: u8 = 0
+    /// Les adresses web y sont montrées avec leur logo.
+    pub linked: bool = false
+    pub links: Vec<(u64, u64)> = []
+    /// Ce qui suit est encore en train d'être reconnu par la dictée.
+    pub tentative: Option<u64> = .None
+    /// Change à chaque modification du texte.
+    pub rev: u64 = 0
+    priv past: Vec<Snap> = []
+    priv future: Vec<Snap> = []
+    priv last: Last = .None
+    priv goal: Option<f32> = .None
+}
+
+pub const SIZE: f32 = 14.5
+pub const LEAD: f32 = 22.0
+const HISTORY: u64 = 200
+
+pub fn Draft.from(text: str) -> Draft {
+    Draft { text: text.clone(), caret: text.len(), anchor: text.len(), rows: [Row { from: 0, to: 0 }] }
+}
+
+pub fn Draft.is_empty(d: Draft) -> bool { d.text == "" && d.mark == "" }
+
+pub fn Draft.range(d: Draft) -> (u64, u64) {
+    if d.anchor < d.caret { (d.anchor, d.caret) } else { (d.caret, d.anchor) }
+}
+
+pub fn Draft.selected(d: Draft) -> str {
+    let (a, b) = d.range()
+    d.text[a..b].clone()
+}
+
+/// Un brouillon où les adresses montrent le logo de leur site.
+pub fn Draft.linked(text: str) -> Draft { let d = Draft.from(text); d.linked = true; d }
+
+priv fn addresses(d: Draft) -> Vec<(u64, u64)> { if d.linked && d.mark == "" { liens.find(d.text) } else { [] } }
+
+/// Remplace tout le texte par ce que la dictée vient d'entendre, en une seule étape de l'historique.
+pub fn Draft.dictate(mut d: Draft, text: str) {
+    if d.tentative is .None { d.last = .None; remember(mut d, .None) }
+    d.text = text.clone()
+    d.caret = text.len()
+    d.anchor = d.caret
+    d.mark = ""
+    d.goal = .None
+    d.rev += 1
+}
+
+/// Le texte affiché : la composition s'insère au curseur, et le début des adresses se cache.
+pub fn Draft.shown(d: Draft) -> str {
+    if d.mark == "" { return if d.linked { liens.hide(d.text, addresses(d)) } else { d.text.clone() } }
+    let (a, b) = d.range()
+    "${d.text[..a]}${d.mark}${d.text[b..]}"
+}
+
+priv fn remember(mut d: Draft, kind: Last) {
+    // Une frappe continue s'annule d'un coup.
+    if kind != .None && kind == d.last { return }
+    d.last = kind
+    if d.past.len() >= HISTORY { let _ = try d.past.remove(0) }
+    d.past.push(Snap { text: d.text.clone(), caret: d.caret, anchor: d.anchor })
+    d.future.clear()
+}
+
+priv fn replace(mut d: Draft, from: u64, to: u64, with: str) {
+    d.text = "${d.text[..from]}$with${d.text[to..]}"
+    d.caret = from + with.len()
+    d.anchor = d.caret
+    d.goal = .None
+    d.rev += 1
+}
+
+/// Écrit au curseur, à la place de la sélection.
+pub fn Draft.insert(mut d: Draft, text: str) {
+    d.mark = ""
+    if text == "" { return }
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let (a, b) = d.range()
+    // Un mot, un collage et une ligne sont des étapes distinctes de l'historique.
+    let word = a == b && clean.len() < 5 && clean != "\n" && clean != " "
+    remember(mut d, if word { .Typing } else { .None })
+    replace(mut d, a, b, clean)
+    if !word { d.last = .None }
+}
+
+pub fn Draft.clear(mut d: Draft) {
+    remember(mut d, .None)
+    let n = d.text.len()
+    replace(mut d, 0, n, "")
+    d.mark = ""
+    d.scroll = 0.0
+}
+
+/// Où mène un pas : une lettre, un mot, ou le bord de la ligne du texte.
+priv fn step(d: Draft, unit: ui.CaretUnit, right: bool) -> u64 {
+    let base: u64 = 0
+    let len = d.text.len()
+    if d.linked && !(unit is .Line) {
+        // Le début caché d'une adresse se franchit d'un coup.
+        return liens.beside(d.text, addresses(d), ui.edit_step(d.text, 0, len, d.caret, right, unit), !right)
+    }
+    if unit is .Line {
+        base = d.caret
+        while base > 0 && d.text.byte(base - 1) != '\n' { base -= 1 }
+        let end = std.bytes.find_byte(d.text, d.caret, len, '\n')
+        len = end - base
+    }
+    base + ui.edit_step(d.text, base, len, d.caret - base, right, unit)
+}
+
+pub fn Draft.erase(mut d: Draft, unit: ui.CaretUnit, right: bool) {
+    let (a, b) = d.range()
+    if a == b {
+        let to = step(d, unit, right)
+        // Au bord de la ligne, on efface le retour qui la sépare de la voisine.
+        if to == d.caret && !right && d.caret > 0 { to = d.caret - 1 }
+        if to == d.caret { return }
+        remember(mut d, .Erasing)
+        if to < d.caret { let c = d.caret; replace(mut d, to, c, "") } else { let c = d.caret; replace(mut d, c, to, "") }
+        return
+    }
+    remember(mut d, .None)
+    replace(mut d, a, b, "")
+}
+
+priv fn put(mut d: Draft, at: u64, extend: bool) {
+    d.caret = if d.linked { liens.beside(d.text, addresses(d), at, false) } else { at }
+    if !extend { d.anchor = d.caret }
+    d.last = .None
+}
+
+pub fn Draft.go(mut d: Draft, unit: ui.CaretUnit, right: bool, extend: bool) {
+    let (a, b) = d.range()
+    d.goal = .None
+    // Une flèche sans majuscule ferme d'abord la sélection.
+    if !extend && a != b && unit is .Grapheme { put(mut d, if right { b } else { a }, false); return }
+    let to = step(d, unit, right)
+    put(mut d, to, extend)
+}
+
+/// Écrit sans passer par l'historique d'une frappe : un fichier relu, un brouillon retrouvé.
+pub fn Draft.reset(mut d: Draft, text: str) {
+    d.text = text.clone()
+    d.caret = 0
+    d.anchor = 0
+    d.mark = ""
+    d.past.clear()
+    d.future.clear()
+    d.last = .None
+    d.goal = .None
+    d.scroll = 0.0
+    d.rev += 1
+}
+
+/// Place le curseur sans sélection.
+pub fn Draft.jump(mut d: Draft, at: u64) { d.goal = .None; put(mut d, std.num.min<u64>(at, d.text.len()), false) }
+
+pub fn Draft.edge(mut d: Draft, end: bool, extend: bool) {
+    d.goal = .None
+    let to = if end { d.text.len() } else { 0 }
+    put(mut d, to, extend)
+}
+
+pub fn Draft.all(mut d: Draft) {
+    d.anchor = 0
+    d.caret = d.text.len()
+    d.last = .None
+}
+
+priv fn swap(mut d: Draft, undo: bool) -> bool {
+    let from = if undo { try d.past.pop() } else { try d.future.pop() }
+    let .Ok(s) = from else { return false }
+    let now = Snap { text: d.text.clone(), caret: d.caret, anchor: d.anchor }
+    if undo { d.future.push(move now) } else { d.past.push(move now) }
+    d.caret = s.caret
+    d.anchor = s.anchor
+    d.text = s.text.clone()
+    d.last = .None
+    d.goal = .None
+    d.rev += 1
+    true
+}
+
+pub fn Draft.undo(mut d: Draft) -> bool { swap(mut d, true) }
+pub fn Draft.redo(mut d: Draft) -> bool { swap(mut d, false) }
+
+/// La ligne à l'écran qui porte `at`. Au point de coupure, c'est la suivante.
+pub fn row_of(d: Draft, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..d.rows.len() { if d.rows[i].from <= at { found = i } }
+    found
+}
+
+pub fn pen(text: str, r: Row, at: u64, size: f32, face: u8) -> f32 needs { prose.Ruler } {
+    if at <= r.from { return 0.0 }
+    let line: view str = text[r.from..r.to]
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(line, size, face, [std.num.min<u64>(at, r.to) - r.from], mut pens)
+    pens[0]
+}
+
+/// Recalcule les lignes, la sélection et le curseur pour une largeur donnée.
+pub fn Draft.layout(mut d: Draft, width: f32) needs { prose.Ruler } {
+    d.links = addresses(d)
+    let text = d.shown()
+    let frags: Vec<prose.Frag> = []
+    let n = prose.flow(text, [prose.Mark { to: text.len() }], SIZE, width, mut frags)
+    d.rows.clear()
+    let at: u64 = 0
+    let k: u64 = 0
+    for line in 0..n {
+        let r = Row { from: at, to: at }
+        while k < frags.len() && frags[k].line == line { r.to = frags[k].to; k += 1 }
+        d.rows.push(r)
+        at = if r.to < text.len() && text.byte(r.to) == '\n' { r.to + 1 } else { r.to }
+    }
+    let (a, b) = d.range()
+    let caret = if d.mark == "" { d.caret } else { a + d.mark.len() }
+    let row = row_of(d, caret)
+    d.bar = ui.Rect.new(pen(text, d.rows[row], caret, d.size, d.face), row.to_f32() * LEAD, 1.5, LEAD)
+    d.shade.clear()
+    let (from, to) = if d.mark == "" { (a, b) } else { (a, a + d.mark.len()) }
+    if from == to { return }
+    for i in 0..d.rows.len() {
+        let r = d.rows[i]
+        if r.to < from || r.from >= to { continue }
+        let x0 = pen(text, r, from, d.size, d.face)
+        let x1 = pen(text, r, to, d.size, d.face)
+        // Un retour à la ligne sélectionné se voit : un petit bloc au bout.
+        if to > r.to && r.to < text.len() && text.byte(r.to) == '\n' { x1 += 5.0 }
+        if x1 > x0 { d.shade.push(ui.Rect.new(x0, i.to_f32() * LEAD, x1 - x0, LEAD)) }
+    }
+}
+
+/// Monte ou descend d'une ligne à l'écran, en gardant la même colonne.
+pub fn Draft.vertical(mut d: Draft, down: bool, extend: bool) needs { prose.Ruler } {
+    let row = row_of(d, d.caret)
+    if down && row + 1 >= d.rows.len() { d.edge(true, extend); return }
+    if !down && row == 0 { d.edge(false, extend); return }
+    let x = d.goal ?? pen(d.shown(), d.rows[row], d.caret, d.size, d.face)
+    let to = d.near(x, (if down { row + 1 } else { row - 1 }).to_f32() * LEAD + LEAD * 0.5)
+    put(mut d, to, extend)
+    d.goal = .Some(x)
+}
+
+/// La position du texte la plus proche d'un point.
+pub fn Draft.near(d: Draft, x: f32, y: f32) -> u64 needs { prose.Ruler } {
+    if d.rows.len() == 0 { return 0 }
+    let i = if y <= 0.0 { 0 } else { std.num.min<u64>((y / LEAD).to_u64(), d.rows.len() - 1) }
+    let r = d.rows[i]
+    let all = d.shown()
+    let line: view str = all[r.from..std.num.min<u64>(r.to, all.len())]
+    let stops: Vec<u64> = [0]
+    for k in 1..line.len() { if ui.utf8_is_lead(line.byte(k)) { stops.push(k) } }
+    if line.len() > 0 { stops.push(line.len()) }
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(line, d.size, d.face, stops, mut pens)
+    let at: u64 = 0
+    for k in 1..stops.len() { if x > (pens[k - 1] + pens[k]) * 0.5 { at = stops[k] } }
+    // Au bout d'une ligne coupée, rester sur cette ligne plutôt qu'au début de la suivante.
+    if at == line.len() && at > 0 && i + 1 < d.rows.len() && d.rows[i + 1].from == r.to { at = stops[stops.len() - 2] }
+    ui.edit_snap(d.text, 0, d.text.len(), r.from + at)
+}
+
+/// L'adresse dont le logo est sous ce point ; avec `all`, celle dont n'importe quelle lettre y est.
+pub fn Draft.address(d: Draft, x: f32, y: f32, all: bool) -> str needs { prose.Ruler } {
+    if y < 0.0 || d.links.len() == 0 { return "" }
+    let k = (y / LEAD).to_u64()
+    if k >= d.rows.len() { return "" }
+    let r = d.rows[k]
+    let text = d.shown()
+    for (a, b) in d.links {
+        if a >= r.to || b <= r.from { continue }
+        let from = pen(text, r, std.num.max<u64>(a, r.from), SIZE, 0)
+        let to = if all { pen(text, r, std.num.min<u64>(b, r.to), SIZE, 0) } else if a >= r.from { from + 17.0 } else { from }
+        if x >= from && x < to { return d.text[a..b].clone() }
+    }
+    ""
+}
+
+pub fn Draft.point(mut d: Draft, x: f32, y: f32, extend: bool, clicks: u32) needs { prose.Ruler } {
+    d.goal = .None
+    let at = d.near(x, y)
+    if clicks == 2 {
+        let (a, b) = ui.edit_run(d.text, 0, d.text.len(), at)
+        d.anchor = a
+        d.caret = b
+    } else if clicks >= 3 {
+        put(mut d, at, false)
+        d.anchor = step(d, .Line, false)
+        d.caret = step(d, .Line, true)
+    } else {
+        put(mut d, at, extend)
+    }
+}
+
+/// Fait défiler juste assez pour garder le curseur visible dans `height` points.
+pub fn Draft.follow(mut d: Draft, height: f32) {
+    let most = d.rows.len().to_f32() * LEAD - height
+    if d.bar.y < d.scroll { d.scroll = d.bar.y }
+    if d.bar.y + LEAD > d.scroll + height { d.scroll = d.bar.y + LEAD - height }
+    if d.scroll > most { d.scroll = most }
+    if d.scroll < 0.0 { d.scroll = 0.0 }
+}
+
+test "le début d'une adresse se traverse et s'efface comme une lettre" {
+    let d = Draft.linked("a https://b.fr c")
+    assert d.shown() == "a ŧŧŧŧb.fr c"
+    d.jump(11)
+    d.go(.Grapheme, false, false)
+    assert d.caret == 10
+    d.go(.Grapheme, false, false)
+    assert d.caret == 2
+    d.go(.Grapheme, true, false)
+    assert d.caret == 10
+    d.erase(.Grapheme, false)
+    assert d.text == "a b.fr c" && d.caret == 2
+}

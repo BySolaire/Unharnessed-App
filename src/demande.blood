@@ -1,0 +1,457 @@
+/// Une pull request, du travail non commité jusqu'à la fusion, sur une seule carte dans le fil.
+/// L'application lance Git et `gh` elle-même, une étape visible après l'autre ; l'agent ne fait qu'écrire
+/// le texte et régler les conflits. Rien ne quitte l'ordinateur, et rien n'est fusionné, sans un clic sur
+/// ce qui est montré.
+namespace demande
+
+const GUIDE: str = """
+    You write the text of a pull request from its diff. Reply with one JSON object and nothing else:
+    {"title":"...","branch":"...","commit":"...","body":"..."}
+    - title: at most 70 characters, in the language and the convention of the recent titles you are given (same prefixes, same case). It says what changes for the user of the project.
+    - branch: short kebab-case name in English or in the language of the titles, with a prefix such as feat/ or fix/, only a-z 0-9 / and -.
+    - commit: one line for the uncommitted changes alone, same convention. If there are none, repeat the title.
+    - body: short Markdown in the same language. One sentence on the purpose, then two to five bullets on what changes. Only what the diff shows: never claim a test, a check or a result. No heading, no signature.
+    """
+const SECOND: u64 = 1_000_000_000
+
+/// `Preview` : tout ce qui partirait est montré, et attend un clic.
+@derive(Copy, Eq) pub enum Phase { Rest, Preview, Busy }
+@derive(Copy, Eq) pub enum Tone { Quiet, Good, Warn, Bad, Done }
+
+@derive(Copy) pub enum Act { Open, Start, Cancel, Send, Resolve, GiveUp, Merge, Keep, Unfold }
+
+pub struct State {
+    pub local: Option<depot.Local> = .None
+    pub repo: Option<github.Repo> = .None
+    pub pull: Option<github.Pull> = .None
+    pub graph: graphe.Graph = graphe.Graph {}
+    pub conflicts: Vec<depot.Conflict> = []
+    /// Les conflits encore dans les fichiers pendant que l'agent travaille, par fichier.
+    pub left: Option<Vec<(str, u64)>> = .None
+    /// Ils sont tous réglés, et la fusion est en route.
+    pub settled: bool = false
+    /// GitHub commence ses vérifications un moment après un envoi.
+    pushed: u64 = 0
+    pub phase: Phase = .Rest
+    pub step: ouvrier.Step = ouvrier.Step {}
+    pub text: Option<ouvrier.Text> = .None
+    /// Le titre proposé, à corriger avant l'envoi.
+    pub title: draft.Draft = draft.Draft.from("")
+    pub named: bool = false
+    /// La ligne de la carte active. Les anciennes ne sont plus qu'une ligne.
+    pub card: Option<u64> = .None
+    pub note: str = ""
+    /// Le premier clic sur le bouton de fusion.
+    pub sure: bool = false
+    pub unfolded: bool = false
+    pub looking: bool = false
+    pub next: u64 = 0
+    asked: u64 = 0
+    pub counted: u64 = 0
+    /// L'heure de la dernière mise à jour, pour ce qui dépend du temps.
+    now: u64 = 0
+    pub link: pipe.Link = pipe.Link.none()
+    round: u64 = 0
+    pub motion: carte.Motion = carte.Motion {}
+}
+
+/// La pull request du travail qui est dans le dossier maintenant.
+pub fn State.current(s: State) -> Option<view github.Pull> {
+    let .Some(l) = s.local else { return .None }
+    let .Some(p) = s.pull else { return .None }
+    if p.branch != l.branch { return .None }
+    // Du travail après une fusion est pour une autre pull request.
+    if p.fate == .Open || (l.files.len() == 0 && l.head == p.head) { .Some(p) } else { .None }
+}
+priv fn fresh(s: State, seconds: u64) -> bool { s.pushed > 0 && s.now < s.pushed + seconds * SECOND }
+/// Trop tôt pour la dire prête : GitHub n'a pas rattrapé le dernier envoi.
+priv fn early(s: State, p: github.Pull) -> bool {
+    let sent = if s.local is .Some(l) { l.unsent == 0 && l.head != p.head } else { false }
+    (p.checks.len() == 0 && fresh(s, 25)) || ((p.unsure || sent) && fresh(s, 120))
+}
+priv fn waiting(s: State) -> bool { if s.current() is .Some(p) { p.fate == .Open && (p.count(.Waiting) > 0 || early(s, p)) } else { false } }
+/// Le travail de ce dossier que la pull request n'a pas encore.
+pub fn State.unsent(s: State) -> u64 { if s.local is .Some(l) { l.files.len() + l.unsent } else { 0 } }
+pub fn State.open_conflicts(s: State) -> u64 {
+    if s.settled { return 0 }
+    if s.left is .Some(left) { let n: u64 = 0; for x in left { n += x.1 }; return n }
+    s.conflicts.len()
+}
+
+/// Où en est la pull request, en quelques mots.
+pub fn State.standing(s: State) -> Option<(str, Tone)> {
+    let .Some(p) = s.current() else { return .None }
+    let n = s.conflicts.len()
+    if p.fate == .Merged { return .Some(("Fusionnée", Tone.Done)) }
+    if p.fate == .Closed { return .Some(("Fermée", Tone.Quiet)) }
+    if n == 1 { return .Some(("1 conflit", Tone.Warn)) }
+    if n > 1 { return .Some(("$n conflits", Tone.Warn)) }
+    if p.dirty { return .Some(("Conflits", Tone.Warn)) }
+    if s.unsent() > 0 { return .Some(("À compléter", Tone.Warn)) }
+    if early(s, p) { return .Some(("Vérification", Tone.Quiet)) }
+    let (bad, wait) = (p.count(.Failed), p.count(.Waiting))
+    if bad == 1 { return .Some(("1 échec", Tone.Bad)) }
+    if bad > 1 { return .Some(("$bad échecs", Tone.Bad)) }
+    if wait > 0 { return .Some(("Vérifications ${p.checks.len() - wait}/${p.checks.len()}", Tone.Quiet)) }
+    if p.draft { return .Some(("Brouillon", Tone.Quiet)) }
+    if p.blocked != "" { return .Some((p.blocked.clone(), Tone.Quiet)) }
+    .Some(("Prête", Tone.Good))
+}
+
+/// Une nouvelle pull request peut être proposée.
+pub fn State.offers(s: State) -> bool {
+    let .Some(r) = s.repo else { return false }
+    let .Some(l) = s.local else { return false }
+    r.writes && l.worth() && !l.merging && s.current() is .None
+}
+/// La zone de rédaction en montre-t-elle quelque chose ?
+pub fn State.shown(s: State) -> bool { s.phase != .Rest || s.current() is .Some(_) || s.offers() }
+
+/// Une branche que Git accepte, quoi qu'il ait été proposé.
+pub fn slug(text: str) -> str {
+    let out = ""
+    for c in prose.take(cherche.fold(text), 60).chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { std.text.push_scalar(mut out, c); continue }
+        if out == "" { continue }
+        if c == '/' && !out.contains("/") { while out.ends_with("-") { out = out[..out.len() - 1].clone() }; out.push("/"); continue }
+        if !out.ends_with("-") && !out.ends_with("/") { out.push("-") }
+    }
+    while out.ends_with("-") || out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    if revue.valid(out) { out } else { "changements" }
+}
+
+/// Le texte écrit par le modèle, remis dans des limites raisonnables.
+priv fn plan(raw: str) -> Option<ouvrier.Text> {
+    let from = raw.find("{") catch { NotFound {} => return .None }
+    let to = raw.len()
+    while to > from && raw.byte(to - 1) != '}' { to -= 1 }
+    let v = std.json.decode<std.json.Value>(raw[from..to]) catch { std.json.Bad { .. } => return .None }
+    let title = prose.take(acp.text_at(v, ["title"]).trim().split("\n")[0], 100)
+    if title == "" { return .None }
+    let commit = prose.take(acp.text_at(v, ["commit"]).trim().split("\n")[0], 100)
+    .Some(ouvrier.Text { branch: slug(acp.text_at(v, ["branch"])), commit: if commit == "" { title.clone() } else { commit }, body: prose.take(acp.text_at(v, ["body"]).trim(), 8000), title })
+}
+
+// --------------------------------------------------------------------------------- L'assistant
+
+priv fn send(mut d: desk.Desk, i: u64, j: ouvrier.Job) needs { desk.World } {
+    d.chats[i].thread.pull.link.close()
+    let env = taches.environment(d)
+    env.retain { e => !e.starts_with("LC_ALL=") && !e.starts_with("NO_COLOR=") }
+    for e in ["UH_GIT=${d.git}", "UH_GH=${d.gh}", "GIT_EDITOR=true", "LC_ALL=C", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1"] { env.push(e.clone()) }
+    let link = try pipe.Link.open(std.sys.Process.self_path() ?? "", ["--pr"], d.home, env, d.floor)
+    d.floor = if d.floor > 220 { 40 } else { d.floor + 1 }
+    match move link {
+        .Ok(l) => { l.send(std.bytes.of_str(std.json.encode(j))); l.end(); d.chats[i].thread.pull.link = move l }
+        .Err(_) => if d.chats[i].thread.pull.phase == .Busy { finished(mut d, i, "L’assistant ne démarre pas") }
+    }
+}
+
+/// Commence un travail qui change le dépôt, étape par étape.
+priv fn work(mut d: desk.Desk, i: u64, step: ouvrier.Step, move j: ouvrier.Job) needs { desk.World } {
+    turn_page(mut d, i)
+    d.chats[i].thread.pull.phase = .Busy
+    d.chats[i].thread.pull.step = step.clone()
+    d.chats[i].thread.pull.note = ""
+    d.chats[i].thread.pull.sure = false
+    send(mut d, i, j)
+}
+/// Ce qui est encore en route parle du passé.
+priv fn turn_page(mut d: desk.Desk, i: u64) needs { desk.World } {
+    d.chats[i].thread.pull.round += 1
+    d.chats[i].thread.pull.looking = false
+    d.chats[i].thread.pull.link.close()
+}
+/// Regarder à nouveau bientôt : les fichiers ou la branche ont pu changer.
+pub fn stir(mut d: desk.Desk, i: u64) { d.chats[i].thread.pull.next = 0 }
+
+priv fn watch(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let s: view State = d.chats[i].thread.pull
+    let due = s.asked == 0 || d.now > s.asked + (if waiting(s) { 9 } else { 55 }) * SECOND
+    let j = ouvrier.Job { what: "look", path: d.chats[i].path.clone(), base: if s.repo is .Some(r) { r.base.clone() } else { "" }, due, pull: s.pull.clone() }
+    // Demandé une fois par projet ; de nouveau après un moment si cela a échoué.
+    for k in d.repos { if d.clock < k.at + (if k.repo is .Some(_) { 3600 } else { 600 }) { j.known.push(k.clone()) } }
+    if due { d.chats[i].thread.pull.asked = d.now }
+    d.chats[i].thread.pull.looking = true
+    send(mut d, i, j)
+}
+
+pub fn tick(mut d: desk.Desk, i: u64) needs { desk.World } {
+    d.chats[i].thread.pull.now = d.now
+    let s: view State = d.chats[i].thread.pull
+    if s.phase == .Busy {
+        if s.step.kind == "settle" && d.now > s.counted + 700_000_000 && s.local is .Some(l) {
+            let files: Vec<str> = []
+            for c in s.conflicts { if !files.contains(c.file) { files.push(c.file.clone()) } }
+            let left = depot.remaining(l.root, files)
+            d.chats[i].thread.pull.counted = d.now
+            d.chats[i].thread.pull.left = .Some(left)
+        }
+        return
+    }
+    let shown = d.index == i && d.info.focused && d.prefs is .None && d.tour is .None && d.viewer is .None && !d.chats[i].browsing && !d.chats[i].asleep()
+    if !shown || s.looking || d.chats[i].busy() || s.next > d.now || d.gh == "" || !git.has(d) { return }
+    d.chats[i].thread.pull.next = d.now + (if waiting(s) { 10 } else { 40 }) * SECOND
+    watch(mut d, i)
+}
+
+/// Le prochain réveil dont la carte a besoin.
+pub fn due(d: desk.Desk) -> Option<u64> {
+    let i = d.at()?
+    let s: view State = d.chats[i].thread.pull
+    if s.phase == .Busy { return if s.step.kind == "settle" { .Some(s.counted + 700_000_000) } else { .None } }
+    if d.gh == "" || !d.info.focused || d.prefs is .Some(_) || d.tour is .Some(_) || d.viewer is .Some(_) || d.chats[i].browsing || d.chats[i].busy() || s.looking || d.chats[i].asleep() { return .None }
+    .Some(std.num.max<u64>(s.next, d.now))
+}
+
+/// L'assistant a écrit quelque chose.
+pub fn heard(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if i >= d.chats.len() || !d.chats[i].thread.pull.link.is_open() { return }
+    d.chats[i].thread.pull.link.flush()
+    let open = d.chats[i].thread.pull.link.pump()
+    let lines: Vec<str> = []
+    d.chats[i].thread.pull.link.each { line => lines.push(std.text.from_utf8_lossy(line)) }
+    let round = d.chats[i].thread.pull.round
+    for line in lines {
+        let n = std.json.decode<ouvrier.News>(line) catch { std.json.Bad { .. } => continue }
+        news(mut d, i, n)
+        // La nouvelle a pu lancer un autre travail : le reste parle du passé.
+        if d.chats[i].thread.pull.round != round { return }
+    }
+    if open { return }
+    d.chats[i].thread.pull.link.close()
+    d.chats[i].thread.pull.looking = false
+    if d.chats[i].thread.pull.phase == .Busy && d.chats[i].thread.pull.step.kind != "settle" { finished(mut d, i, "L’assistant s’est arrêté avant la fin") }
+}
+
+priv fn news(mut d: desk.Desk, i: u64, n: ouvrier.News) needs { desk.World } {
+    match n.kind {
+        "look" => {
+            if n.known is .Some(k) { let one = k.clone(); if one.at == 0 { one.at = d.clock }; d.repos.retain { r => r.slug != one.slug }; d.repos.push(one.clone()); d.chats[i].thread.pull.repo = one.repo.clone() }
+            let s = std.mem.take(mut d.chats[i].thread.pull.local)
+            d.chats[i].thread.pull.looking = false
+            if s is .Some(a) && n.local is .Some(b) && (a.branch != b.branch || a.root != b.root) && d.chats[i].thread.pull.phase != .Busy {
+                d.chats[i].thread.pull.phase = .Rest
+                d.chats[i].thread.pull.pull = .None
+                d.chats[i].thread.pull.conflicts.clear()
+                d.chats[i].thread.pull.graph = graphe.Graph {}
+                d.chats[i].thread.pull.asked = 0
+                d.chats[i].thread.pull.next = 0
+            }
+            d.chats[i].thread.pull.local = n.local.clone()
+        }
+        "pull" => d.chats[i].thread.pull.pull = n.pull.clone()
+        "graph" => if n.graph is .Some(g) {
+            // Une fois fusionnée, la branche n'a plus rien à elle : on la garde comme elle était.
+            if g.rows.any({ r => r.lane == graphe.OWN }) || d.chats[i].thread.pull.pull is .None { d.chats[i].thread.pull.graph = g.clone() }
+        }
+        "conflicts" => {
+            d.chats[i].thread.pull.conflicts = n.conflicts.clone()
+            d.chats[i].thread.pull.left = .None
+            d.chats[i].thread.pull.settled = false
+        }
+        "words" => {
+            let model = d.chats[i].value("model")
+            let round = d.chats[i].thread.pull.round
+            taches.oneshot(mut d, .Words { chat: i, round }, model, GUIDE, n.text, 45_000_000_000)
+        }
+        "step" => {
+            let push = n.step.kind == "push"
+            // Git a pris la fusion : aucun fichier ne contenait plus de conflit.
+            if push && d.chats[i].thread.pull.step.kind == "seal" { d.chats[i].thread.pull.settled = true }
+            if push { d.chats[i].thread.pull.pushed = d.now }
+            d.chats[i].thread.pull.phase = .Busy
+            d.chats[i].thread.pull.step = n.step.clone()
+        }
+        "joined" => settle(mut d, i, n.files)
+        "end" => finished(mut d, i, n.text)
+        _ => {}
+    }
+}
+
+priv fn finished(mut d: desk.Desk, i: u64, why: str) needs { desk.World } {
+    d.chats[i].thread.pull.phase = .Rest
+    d.chats[i].thread.pull.left = .None
+    d.chats[i].thread.pull.settled = false
+    d.chats[i].thread.pull.asked = 0
+    d.chats[i].thread.pull.next = 0
+    d.chats[i].thread.pull.looking = false
+    d.chats[i].thread.pull.note = why.clone()
+    let again = why != "" && d.chats[i].thread.pull.current() is .None && d.chats[i].thread.pull.text is .Some(_)
+    // Le travail qui reste est montré de nouveau : un clic continue.
+    if again { d.chats[i].thread.pull.phase = .Preview } else { d.chats[i].thread.pull.text = .None; d.chats[i].thread.pull.named = false }
+    d.read_repo(i)
+}
+
+/// Les mots du modèle sont arrivés, ou pas : on prend alors ceux qui sont déjà là.
+pub fn worded(mut d: desk.Desk, i: u64, round: u64, said: str, ok: bool) {
+    if i >= d.chats.len() || d.chats[i].thread.pull.round != round || d.chats[i].thread.pull.phase != .Preview { return }
+    let t = if ok { plan(said) } else { Option<ouvrier.Text>.None }
+    if t is .None {
+        let title = d.chats[i].title()
+        if d.chats[i].thread.pull.local is .Some(l) && l.files.len() == 0 { for r in d.chats[i].thread.pull.graph.rows { if r.lane == graphe.OWN { title = r.title.clone(); break } } }
+        title = prose.take(title, 70)
+        t = .Some(ouvrier.Text { branch: slug(title), commit: title.clone(), body: "", title })
+    }
+    if t is .Some(x) {
+        d.chats[i].thread.pull.title = draft.Draft.from(if d.chats[i].thread.pull.current() is .Some(_) { x.commit } else { x.title })
+        d.chats[i].thread.pull.named = true
+    }
+    d.chats[i].thread.pull.text = t.clone()
+}
+
+/// La fusion a commencé : l'agent prend la suite.
+priv fn settle(mut d: desk.Desk, i: u64, files: Vec<str>) {
+    d.chats[i].thread.pull.phase = .Busy
+    d.chats[i].thread.pull.step = ouvrier.Step { kind: "settle" }
+    d.chats[i].thread.pull.counted = 0
+    let base = if d.chats[i].thread.pull.local is .Some(l) { l.base.clone() } else { "main" }
+    let number = if d.chats[i].thread.pull.pull is .Some(p) { p.number } else { 0 }
+    let list = "le projet"
+    if files.len() == 1 { list = files[0].clone() } else if files.len() > 1 { let most = files.clone(); let last = most.pop() ?? ""; list = "${std.text.join(most, ", ")} et $last" }
+    d.chats[i].queue.first("Résous les conflits de la PR #$number avec $base.\n\nLa fusion est déjà commencée ici, avec les marqueurs dans $list. Garde l’intention des deux côtés et lance les vérifications utiles du projet. Ne fais ni commit, ni push, et n’abandonne pas la fusion : l’app s’en charge ensuite. Termine en disant en une ou deux phrases ce que tu as gardé.", [])
+    d.chats[i].queue.paused = false
+    d.chats[i].queue.next = .Some(d.now)
+}
+
+/// L'agent s'est arrêté : la fusion se termine si tous les conflits ont disparu.
+pub fn turned(mut d: desk.Desk, i: u64) needs { desk.World } {
+    stir(mut d, i)
+    if d.chats[i].thread.pull.phase != .Busy || d.chats[i].thread.pull.step.kind != "settle" { return }
+    // La suite se passe sur la carte : sous la réponse, pas loin au-dessus.
+    let n = d.chats[i].thread.entries.len()
+    if d.chats[i].thread.pull.card is .Some(c) && c + 1 != n { d.chats[i].thread.pull.card = .Some(n); d.chats[i].thread.add(fil.Entry { role: .Pull }) }
+    seal(mut d, i)
+}
+priv fn seal(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let s: view State = d.chats[i].thread.pull
+    if s.local is .None || s.pull is .None { return }
+    let j = ouvrier.Job { what: "seal", local: s.local.clone(), pull: s.pull.clone() }
+    work(mut d, i, ouvrier.Step { kind: "seal" }, move j)
+}
+
+// --------------------------------------------------------------------------------- Les gestes
+
+/// Amène la carte devant, ou en pose une à la fin du fil.
+priv fn open(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let quiet = !d.chats[i].busy()
+    let s: view State = d.chats[i].thread.pull
+    if s.phase == .Rest && quiet && (s.current() is .None || s.unsent() > 0) { preview(mut d, i) }
+    let n = d.chats[i].thread.entries.len()
+    // Une ligne au milieu d'une réponse la couperait en deux.
+    if d.chats[i].thread.pull.card is .None && !quiet {
+        if d.free && d.chats[i].thread.pull.current() is .Some(p) { let _ = try ui.desktop.open_url(p.url) }
+        return
+    }
+    if quiet && !(d.chats[i].thread.pull.card is .Some(c) && c + 1 == n) {
+        // À la fin : la suite se lit à partir de là.
+        d.chats[i].thread.pull.card = .Some(n)
+        d.chats[i].thread.add(fil.Entry { role: .Pull })
+        d.chats[i].thread.pull.motion = carte.Motion {}
+    }
+    d.chats[i].thread.bottom()
+}
+
+priv fn preview(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let .Some(l) = d.chats[i].thread.pull.local else { return }
+    if l.merging { return }
+    let j = ouvrier.Job { what: "words", local: .Some(l.clone()) }
+    turn_page(mut d, i)
+    d.chats[i].thread.pull.phase = .Preview
+    d.chats[i].thread.pull.note = ""
+    d.chats[i].thread.pull.sure = false
+    d.chats[i].thread.pull.text = .None
+    d.chats[i].thread.pull.named = false
+    send(mut d, i, j)
+}
+
+/// Un autre agent change peut-être les mêmes fichiers.
+priv fn free(d: desk.Desk, i: u64) -> bool { for c in d.chats { if c.path == d.chats[i].path && (c.busy() || c.queue.next is .Some(_)) { return false } }; true }
+const OTHERS: str = "Un agent travaille dans ce dossier : attends la fin de son tour"
+
+priv fn confirm(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if d.chats[i].thread.pull.phase != .Preview { return }
+    if !free(d, i) { d.chats[i].thread.pull.note = OTHERS; return }
+    let s: view State = d.chats[i].thread.pull
+    let .Some(l) = s.local else { return }
+    let .Some(words) = s.text else { return }
+    let text = words.clone()
+    let typed = s.title.text.trim()
+    let pull: Option<github.Pull> = if s.current() is .Some(p) { .Some(p.to_owned()) } else { .None }
+    if typed != "" {
+        if pull is .Some(_) { text.commit = typed } else {
+            // Un seul commit dit la même chose que sa pull request.
+            if text.commit == text.title { text.commit = typed.clone() }
+            text.title = typed
+        }
+    }
+    let first = if l.files.len() == 0 { ouvrier.Step { kind: "push", n: l.unsent } } else { ouvrier.Step { kind: "commit", n: l.files.len() } }
+    let j = ouvrier.Job { what: "publish", path: d.chats[i].path.clone(), local: .Some(l.clone()), pull, text }
+    work(mut d, i, first, move j)
+}
+
+priv fn resolve(mut d: desk.Desk, i: u64) needs { desk.World } {
+    let why = if !free(d, i) { OTHERS } else if !d.chats[i].ready() { "L’agent n’est pas prêt" } else if d.chats[i].meta.access == "read" { "Accès en lecture seule : l’agent ne peut pas modifier les fichiers" } else { "" }
+    if why != "" { d.chats[i].thread.pull.note = why; return }
+    let s: view State = d.chats[i].thread.pull
+    let .Some(l) = s.local else { return }
+    if s.pull is .None { return }
+    // `resume` : la fusion a commencé plus tôt, on repart de ce qui reste dans les fichiers.
+    let j = ouvrier.Job { what: if l.merging { "resume" } else { "join" }, local: .Some(l.clone()), pull: s.pull.clone() }
+    let step = if l.merging { ouvrier.Step { kind: "check" } } else { ouvrier.Step { kind: "fetch", name: l.base.clone() } }
+    work(mut d, i, step, move j)
+}
+
+priv fn merge(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if !d.chats[i].thread.pull.sure { d.chats[i].thread.pull.sure = true; return }
+    let s: view State = d.chats[i].thread.pull
+    let .Some(l) = s.local else { return }
+    let .Some(p) = s.current() else { return }
+    let .Some(r) = s.repo else { return }
+    let j = ouvrier.Job { what: "merge", local: .Some(l.clone()), pull: .Some(p.to_owned()), method: r.method }
+    let step = ouvrier.Step { kind: "merge", name: p.base.clone() }
+    work(mut d, i, step, move j)
+}
+
+pub fn act(mut d: desk.Desk, a: Act) needs { desk.World } {
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].asleep() { return }
+    match a {
+        .Open => open(mut d, i)
+        .Start => preview(mut d, i)
+        .Cancel => {
+            turn_page(mut d, i)
+            d.chats[i].thread.pull.phase = .Rest
+            d.chats[i].thread.pull.note = ""
+            d.chats[i].thread.pull.text = .None
+            d.chats[i].thread.pull.named = false
+            stir(mut d, i)
+        }
+        .Send => confirm(mut d, i)
+        .Resolve => resolve(mut d, i)
+        .GiveUp => { let j = ouvrier.Job { what: "abort", local: d.chats[i].thread.pull.local.clone() }; work(mut d, i, ouvrier.Step { kind: "check" }, move j) }
+        .Merge => merge(mut d, i)
+        .Keep => d.chats[i].thread.pull.sure = false
+        .Unfold => d.chats[i].thread.pull.unfolded = !d.chats[i].thread.pull.unfolded
+    }
+    if d.focus == .Pull && !(a is .Unfold) { d.focus = .Draft }
+}
+
+test "le texte du modèle est remis dans des limites, et la branche reste valide" {
+    assert plan("Voici :\n{\"title\":\"Trie la liste\\nsuite\",\"branch\":\"Feat/Trié la Liste!!\",\"commit\":\"\",\"body\":\" a \"} fin") is .Some(t) && t.title == "Trie la liste" && t.branch == "feat/trie-la-liste" && t.commit == "Trie la liste" && t.body == "a"
+    assert plan("rien") is .None && plan("{\"title\":\"\"}") is .None
+    assert slug("--") == "changements" && slug("feat/a/b") == "feat/a-b" && slug("Été 2026") == "ete-2026"
+}
+
+test "l'état d'une pull request se lit en quelques mots" {
+    let s = State { local: .Some(depot.Local { branch: "x", base: "main", head: "h", published: true }), pull: .Some(github.Pull { number: 1, branch: "x", head: "h" }) }
+    assert s.standing() is .Some(a) && a.0 == "Prête" && a.1 == .Good
+    s.pull = .Some(github.Pull { number: 1, branch: "x", head: "h", checks: [github.Check { name: "a", verdict: .Passed }, github.Check { name: "b" }] })
+    assert s.standing() is .Some(b) && b.0 == "Vérifications 1/2" && waiting(s)
+    s.conflicts = [depot.Conflict { file: "a" }, depot.Conflict { file: "a" }]
+    assert s.standing() is .Some(c) && c.0 == "2 conflits" && s.open_conflicts() == 2
+    s.left = .Some([("a", 1)])
+    assert s.open_conflicts() == 1
+    s.local = .Some(depot.Local { branch: "autre" })
+    assert s.current() is .None && !s.offers()
+}

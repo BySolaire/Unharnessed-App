@@ -1,0 +1,231 @@
+/// L'écran entier, recomposé à chaque message à partir de l'état.
+namespace desk
+
+/// Hauteur ajoutée par les lignes du brouillon, de une à six (quatre dans une petite fenêtre).
+priv fn grown(rows: u64, short: bool) -> f32 { (std.num.clamp<u64>(rows, 1, if short { 4 } else { 6 }) - 1).to_f32() * draft.LEAD }
+
+pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
+    // Des pixels entiers : le fond natif remplit les coins.
+    let pane = if d.glass { d.pane() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    let glassy = pane.w > 0.0
+    let t = std.mem.replace(mut d.tree, toile.Tree {})
+    t.brush.accent = d.accent
+    t.brush.base = d.base
+    t.keep.photos.writing = d.at() is .Some(w) && d.chats[w].busy()
+    t.begin(d.now, d.info.w, d.info.h)
+    t.brush.gap = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if glassy { let (x, y) = (std.f32.floor(pane.x), std.f32.floor(pane.y)); t.brush.gap = ui.Rect.new(x, y, std.f32.ceil(pane.x + pane.w) - x, std.f32.ceil(pane.y + pane.h) - y) }
+    let short = cadre.small(d.info.w, d.info.h)
+    let rail = cadre.rail(d)
+    let space = d.info.w - rail - 8.0
+    let left = if d.left == 204.0 && short { 179.0 } else { d.left }
+    let dock = d.docked()
+    // Un volet agrandi prend la place des projets.
+    let wide = dock && d.at() is .Some(k) && d.chats[k].panel.wide
+    let own: Option<f32> = if d.at() is .Some(k) { d.chats[k].panel.width } else { .None }
+    let (open, l, r) = if wide { cadre.columns(space, false, true, left, own ?? std.num.max<f32>(space * 0.55, d.right)) } else { cadre.columns(space, d.sidebar && !d.solo, dock, left, d.right) }
+    let nav = t.keep.slide(1001, if open { 1.0 } else { 0.0 }, 225.0)
+    let (side, tools) = cadre.share(space, l, nav, r, t.keep.slide(1002, if dock { 1.0 } else { 0.0 }, 225.0))
+    let glow = t.keep.slide(1003, if d.focus == .Draft && d.info.focused { 1.0 } else { 0.0 }, 185.0)
+    let m = cadre.page(rail + (l + 16.0) * side, space - (l + 16.0) * side - (r + 16.0) * tools, d.info.h, short, glow, d.column)
+    m.left = l
+    m.right = r
+    m.open = open
+    let at = d.at()
+    let bare = if at is .Some(i) { d.chats[i].asleep() || d.chats[i].browsing } else { false }
+    let asleep = if at is .Some(i) { d.chats[i].asleep() } else { false }
+    if bare { m.tray = 0.0 } else {
+        let room = m.field() - 16.0
+        let rows: u64 = 1
+        if at is .Some(i) { d.chats[i].draft.layout(room); rows = d.chats[i].draft.rows.len() } else { d.welcome.layout(room); rows = d.welcome.rows.len() }
+        // Le cadre grandit en douceur, sauf quand la page elle-même vient de changer.
+        let goal = grown(rows, short)
+        let key = d.index ^ (d.info.w * 8.0).to_u64() * 65536 ^ (d.info.h * 8.0).to_u64() * 4294967296
+        if d.sized != key { t.keep.snap(1005, goal); d.sized = key }
+        m.tray += std.f32.round(t.keep.slide(1005, goal, 160.0))
+        let view = (std.num.clamp<u64>(rows, 1, if short { 4 } else { 6 })).to_f32() * draft.LEAD
+        if at is .Some(i) { d.chats[i].draft.follow(view) } else { d.welcome.follow(view) }
+    }
+    m.stage = m.height - m.tray - m.foot - 10.0
+    let popup = d.recents_open || (at is .Some(i) && d.chats[i].is_empty() && choix.rows(d, d.chats[i]).len() > 0)
+    m.alpha = t.keep.slide(1004, if popup { 0.0 } else { 1.0 }, 145.0)
+    let joined: f32 = if at is .Some(i) && !bare { std.num.min<f32>(images.tall(d.chats[i].files, m.column, mut t), std.num.max<f32>(m.height - m.tray - m.foot - 106.0, 60.0)) } else { 0.0 }
+    m.files = joined
+    m.view = m.height - m.tray - m.foot - joined
+    d.page = m
+    if d.models is .Some(p) { let q = p.clone(); q.query.layout(2000.0); d.models = .Some(q) }
+    if d.over is .Some(p) { let q = p.clone(); q.query.layout(20000.0); d.over = .Some(move q) }
+    if d.prefs is .Some(_) {
+        // Les consignes d'un rôle reviennent à la ligne dans leur cadre.
+        let wide = std.num.min<f32>(d.info.w - rail - (if !d.solo && d.info.w > 980.0 { l + 16.0 } else { 0.0 }) - 56.0, 748.0) - 56.0
+        for n in [1u8, 2, 3, 4] { pref_field(mut d, n) { mut e => { e.layout(if n == 4 { wide } else { 20000.0 }); if n == 4 { e.follow(132.0) } } } }
+    }
+    if at is .Some(i) {
+        d.chats[i].review.name.layout(20000.0)
+        d.chats[i].thread.pull.title.layout(20000.0)
+        if d.chats[i].thread.pull.card is .Some(_) && carte.prepare(mut d.chats[i].thread.pull, d.now, d.clock) { t.keep.moving = true }
+        for n in mut d.chats[i].review.notes { n.text.layout(20000.0) }
+    }
+    let vista: f32 = if at is .Some(i) { t.keep.slide(2000 + i, if d.chats[i].is_empty() { 1.0 } else { 0.0 }, 460.0) } else { 0.0 }
+    let want = fil.Look { id: d.index, short, scale: apparence.scale(d.style), width: m.column, gutter: m.gap(), room: m.view }
+    let span = fil.Span {}
+    if at is .Some(i) {
+        want.pinned = d.chats[i].meta.pinned
+        want.ready = d.chats[i].phase == .Ready
+        let (_, _, _, wide) = beside(d, i, m, mut t.keep)
+        if pastille.rise(d.chats[i], wide, mut t.keep) is .Some(goal) {
+            let n = d.chats[i].thread.entries.len()
+            let from = goal
+            // La question passe du message à la carte, et ses boutons arrivent : le texte part de là où il est.
+            if goal > 0.0 && t.keep.rect(toile.name("question", n - 1)) is .Some(q) && t.keep.rect(toile.name("message", want.id * 1000000 + n - 1)) is .Some(z) {
+                from = std.num.clamp<f32>(m.top + m.view - z.y - (z.h - q.h + 32.0) - want.foot, 0.0, goal)
+            }
+            want.foot += t.keep.slide_from(toile.name("place", i * 1000000 + n), from, goal, 220.0)
+        }
+        span = fil.prepare(mut d.chats[i].thread, want)
+    }
+    // À côté du texte quand la marge le permet, sinon seulement à la demande.
+    d.card = at is .Some(_) && !bare && d.details && (m.gap() >= fiche.WIDTH + 18.0 || d.details_over) && vista < 1.0
+    let now = d.now
+    t.brush.under = 0x202021ff
+    t.brush.solid = false
+    if d.prefs is .None && d.tour is .Some(q) { visite.view(d, q, mut t) } else if d.prefs is .Some(p) {
+        // Les réglages prennent toute la fenêtre ; les fils restent à portée, à gauche.
+        let from = rail + (if !d.solo && d.info.w > 980.0 { l + 16.0 } else { 46.0 - rail })
+        d.page = cadre.Page { x: from, top: 48.0, width: d.info.w - from - 8.0, height: d.info.h - 56.0, left: l, right: r, open: true }
+        t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h, bg: look.RAISED })
+        reglages.view(d, p, rail, l, mut t)
+    } else {
+        t.hole(cadre.BACK, toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h })
+        cadre.title(d, m, open, mut t)
+        t.row(toile.Box { flex: 1.0, align: .Start }) { mut t =>
+            if !d.solo { cadre.strip(d, rail, mut t) }
+            if side > 0.0 {
+                // Le volet garde sa largeur : seuls le découpage et le décalage bougent.
+                t.col(toile.Box { w: (l + 16.0) * side, h: toile.FULL, clip: true }) { mut t =>
+                    t.col(toile.Box { abs: true, right: 0.0, top: 0.0, w: l + 16.0, h: toile.FULL, fade: side }) { mut t => cote.view(d, l, mut t); if side == 1.0 { cadre.handle(d, false, mut t) } }
+                }
+            }
+            t.col(toile.Box { w: m.width, h: m.height, radius: cadre.RADIUS, bg: look.BG, clip: true }) { mut t =>
+                if at is .Some(i) {
+                    if asleep { accueil.sleeping(d, i, m, mut t) } else if d.chats[i].browsing { histoire.view(d, i, m, mut t) } else { conversation(d, i, m, vista, span, want, now, mut t) }
+                } else { accueil.view(d, m, mut t) }
+            }
+            if tools > 0.0 && at is .Some(i) {
+                t.col(toile.Box { w: (r + 16.0) * tools, h: d.info.h - m.top, clip: true }) { mut t =>
+                    t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w: r + 16.0, h: toile.FULL, fade: tools }) { mut t => volet.view(d, i, r + 16.0, mut t); if tools == 1.0 { cadre.handle(d, true, mut t) } }
+                }
+            }
+        }
+    }
+    if at is .Some(i) && !bare && d.prefs is .None && d.over is .None && d.chats[i].thread.pull.conflicts.len() > 0 && t.hot(carte.link()) && t.keep.rect(carte.link()) is .Some(z) { carte.versions(d.chats[i].thread.pull, z.x, z.y, d.info.h, mut t) }
+    if !d.guest && d.tour is .None { quotas.hovering(d, mut t) }
+    if d.recovered && !d.guest && d.prefs is .None && d.tour is .None {
+        t.row(toile.Box { abs: true, left: 14.0, top: cadre.HEIGHT + 8.0, gap: 8.0, px: 12.0, py: 4.0, radius: 8.0, bg: 0x213341ff, shadow: 2, block: true }) { mut t =>
+            t.icon(icones.HISTORY, 16.0, look.ICE)
+            bouts.label(mut t, "Espace restauré depuis la copie de secours", 12.0, 0xd0f1ffff)
+            bouts.action(mut t, icones.CLOSE, "Fermer", .Recovered)
+        }
+    }
+    if d.over is .Some(o) { palette.view(d, o, mut t) }
+    if d.viewer is .Some(v) { images.viewer(v, d.info.w, d.info.h, mut t) }
+    if d.tip is .Some(p) && p.shown { bouts.tooltip(mut t, p.text, p.x, p.y) }
+    t.settle()
+    if at is .Some(i) && tools > 0.0 {
+        // La place des fichiers et du terminal n'est connue qu'ici.
+        if d.chats[i].panel.active is .Some(k) && t.keep.rect(volet.CODE.to_u64()) is .Some(z) { d.chats[i].panel.docs[k].buf.layout(z.w, z.h) }
+        if d.chats[i].panel.other is .Some(o) && d.chats[i].panel.find(o) is .Some(k) && t.keep.rect(volet.TWIN.to_u64()) is .Some(z) { d.chats[i].panel.docs[k].buf.layout(z.w, z.h) }
+    }
+    let (px, py) = (t.px, t.py)
+    let stage = d.stage
+    let focused = d.info.focused
+    t.paint() { code, z, mut k, mut b =>
+        if code == cadre.BACK { cadre.paint_back(d, z, mut k, mut b) }
+        if code == accueil.FIELD {
+            let center = if asleep { 0.5 } else { m.stage * 0.43 / m.height }
+            let hole: Option<champ.Hole> = if asleep { .None } else { .Some(champ.Hole { at: ui.Rect.new(m.gap(), m.height - m.foot - m.tray, m.column, m.tray), radius: cadre.RADIUS }) }
+            champ.paint(mut stage, z, center, hole, d.field_paused || d.over is .Some(_), focused, px, py, mut k, mut b)
+        }
+        if at is .Some(i) && code >= volet.CODE && code <= volet.MAP + 1 {
+            let p: view volet.Panel = d.chats[i].panel
+            let twin = code == volet.TWIN || code == volet.MAP + 1
+            if code == volet.TERM { if p.shell is .Some(s) { s.paint(z, focused && d.focus == .Shell, mut b) } } else {
+                let k: Option<u64> = if twin { if p.other is .Some(o) { p.find(o) } else { .None } } else { p.active }
+                if k is .Some(n) { if code >= volet.MAP { p.docs[n].buf.paint_map(z, mut b) } else { p.docs[n].buf.paint(z, focused && !twin && d.focus == .Code, mut b) } }
+            }
+        }
+        if code == visite.WAVES && d.tour is .Some(q) { visite.paint(q, z, mut k, mut b) }
+        if code == redac.EDITOR { redac.paint_draft(d.shown(), hint(d), z, 8.0, (m.line() - draft.LEAD) * 0.5, focused && d.focus == .Draft, mut k, mut b) }
+        if at is .Some(i) && code == revue.NAME { redac.paint_draft(d.chats[i].review.name, "feature/ma-branche", z, 4.0, 4.0, focused && d.focus == .Name, mut k, mut b) }
+        if at is .Some(i) && code == carte.GRAPH { carte.paint(d.chats[i].thread.pull.motion, z, mut k, mut b) }
+        if at is .Some(i) && code == carte.TITLE { redac.paint_draft(d.chats[i].thread.pull.title, "Titre", z, 4.0, 4.0, focused && d.focus == .Pull, mut k, mut b) }
+        if at is .Some(i) && code == revue.NOTE { for n in d.chats[i].review.notes { if d.chats[i].review.editing == .Some(n.at) { redac.paint_draft(n.text, "Commentaire · Entrée pour valider", z, 4.0, 4.0, focused && d.focus == .Note, mut k, mut b) } } }
+        if d.prefs is .Some(p) && code >= reglages.QUERY && code <= reglages.TEXT {
+            let n = (code - reglages.QUERY + 1).to_u8()
+            let words: str = match n { 1 => "Rechercher…", 2 => if p.skill is .Some(_) { "Nom · ex. revue-code" } else { "Nom du rôle" }, 3 => "Description", _ => "Ce que cet agent doit faire, et comment…" }
+            redac.paint_draft(pref_text(d, n), words, z, 4.0, 4.0, focused && d.focus == .Prefs(n) && d.over is .None, mut k, mut b)
+        }
+        if code == palette.SCREEN && d.over is .Some(o) && serveur.of(d, o.path) is .Some(s) { s.shell.paint(z, false, mut b) }
+        if code == palette.FIELD && d.over is .Some(o) { redac.paint_draft(o.query, palette.hint(o.kind), z, 4.0, 4.0, focused && d.focus == .Over, mut k, mut b) }
+        if code == modeles.FIELD && d.models is .Some(p) { redac.paint_draft(p.query, "Rechercher un modèle…", z, 4.0, 4.0, focused, mut k, mut b) }
+    }
+    d.stage = stage
+    if at is .Some(i) { d.chats[i].thread.learn(d.index, t.keep) }
+    d.tree = move t
+}
+
+/// Le brouillon de la page affichée.
+pub fn Desk.shown(d: Desk) -> view draft.Draft from { d } { if d.at() is .Some(i) { d.chats[i].draft } else { d.welcome } }
+
+/// Le curseur du brouillon dans la fenêtre : macOS y place ses touches mortes et ses propositions.
+pub fn Desk.caret(d: Desk) -> ui.Rect {
+    let .Some(at) = d.tree.keep.rect(redac.EDITOR.to_u64()) else { return ui.Rect.new(0.0, 0.0, 1.0, 20.0) }
+    let e = d.shown()
+    e.bar.offset(at.x + 8.0, at.y + (d.page.line() - draft.LEAD) * 0.5 - e.scroll)
+}
+
+/// L'aide d'un brouillon vide.
+priv fn hint(d: Desk) -> str {
+    if d.at() is .Some(i) {
+        if d.chats[i].gate is .Some(_) { return "Écris pour refuser et rediriger l’agent" }
+        if suite.shown(d, d.chats[i]) != "" { return "" }
+        let who = relais.speaker(d.chats[i])
+        if !who.is_plain() { return "Demander à ${who.name}…" }
+        return "Demande ce que tu veux. @ rôles et fichiers, / commandes"
+    }
+    "Écrire un brouillon…"
+}
+
+/// La pull request à côté de la pastille, puis la largeur qui reste à celle-ci.
+priv fn beside(d: Desk, i: u64, m: cadre.Page, mut k: toile.Keep) -> (bool, bool, f32, f32) needs { prose.Ruler } {
+    let notice = d.voice is .Some(_) || pastille.kind_of(d.chats[i]) is .Some(_)
+    let (words, whole, tag) = carte.room(d.chats[i].thread.pull, m.column, notice, mut k)
+    (words, whole, tag, std.num.min<f32>(m.column - (if tag > 0.0 { tag + 10.0 } else { 24.0 }), 620.0))
+}
+
+/// Un fil ouvert : ses messages, la pastille au-dessus du brouillon, puis la rédaction.
+priv fn conversation(d: Desk, i: u64, m: cadre.Page, vista: f32, span: fil.Span, o: fil.Look, now: u64, mut t: toile.Tree) needs { prose.Ruler } {
+    if vista > 0.0 { accueil.vista(mut t, vista) }
+    t.col(toile.Box { h: m.view, clip: true }) { mut t =>
+        if vista > 0.0 { accueil.headline(m, vista, mut t) }
+        if !d.chats[i].is_empty() { t.col(toile.Box { fade: 1.0 - vista, h: m.view }) { mut t => fil.view(d.chats[i].thread, span, o, now, mut t) } }
+    }
+    // Un avis qui va et vient ne doit pas pousser le texte que l'on lit. Une question, elle, attend.
+    let (words, whole, tag, wide) = beside(d, i, m, mut t.keep)
+    t.row(toile.Box { abs: true, left: m.gap(), w: m.column, bottom: m.tray + m.foot + m.files + 9.0, align: .End }) { mut t =>
+        pastille.view(d, i, wide, m.column, if tag > 0.0 { tag + 8.0 } else { 0.0 }, mut t)
+        if tag > 0.0 { t.row(toile.Box { abs: true, left: 0.0, bottom: 0.0 }) { mut t => carte.tag(d.chats[i].thread.pull, d.chats[i].busy(), words, whole, mut t) } }
+        if !d.chats[i].inspecting() && d.chats[i].thread.away() && d.chats[i].gate is .None && !d.chats[i].is_empty() {
+            t.row(toile.Box { abs: true, right: 0.0, bottom: 0.0, w: 30.0, h: 30.0, radius: 15.0, justify: .Center, rim: 0xffffff1f, bg: 0x212123ff, hover: 0x2e2e31ff, shadow: 2, block: true, rise: 5.0, rise_ms: 165.0 }) { mut t =>
+                t.on(.Bottom)
+                t.tip("Derniers messages  ⌥ ⌘ J")
+                t.icon(icones.JUMP, 17.0, look.SOFT)
+            }
+        }
+    }
+    if m.files > 0.0 { t.col(toile.Box { ml: m.gap(), w: m.column, h: m.files, id: toile.name("joints"), scroll: true }) { mut t => images.draft_files(d.chats[i].files, m.column, mut t) } }
+    redac.view(d, i, m, mut t)
+    let look_ = t.keep.slide(toile.name("loupe", i), if d.chats[i].inspecting() { 1.0 } else { 0.0 }, 155.0)
+    if d.chats[i].inspecting() { loupe.view(d.chats[i].peek, m, m.view, look_, mut t) }
+    if d.card && !d.chats[i].inspecting() { t.col(toile.Box { abs: true, top: 12.0, right: 10.0 }) { mut t => fiche.view(d, i, mut t) } }
+}

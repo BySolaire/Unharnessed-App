@@ -1,0 +1,260 @@
+/// Le logo d'un projet, trouvé dans ses propres fichiers et montré à la place de son dossier. La recherche
+/// tourne dans un processus à part (`atelier --logos`) : ni un disque lent ni une image abîmée ne retiennent
+/// l'interface, qui n'ouvre que de petites copies rangées dans `logos/`.
+namespace blason
+
+// ------------------------------------------------------------------------------------ Reconnaître
+
+/// Les dossiers où un logo se range d'ordinaire. Les autres sont trois fois plus loin.
+const USUAL: [str; 36] = [
+    "public", "static", "assets", "app", "apps", "packages", "crates", "src", "main", "web", "www", "site", "client", "frontend", "resources", "res", "images", "image", "img", "icons", "icon", "logo", "logos"
+    "brand", "branding", "media", "design", "docs", "packaging", "src-tauri", "ios", "android", "macos", "runner", ".github", ".idea",
+]
+/// Des copies, des essais ou le travail d'un autre : leurs logos ne sont pas ceux du projet.
+const FOREIGN: [str; 32] = [
+    "node_modules", "target", "dist", "out", "vendor", "third_party", "external", "deps", "pods", "carthage", "deriveddata", "venv", "coverage", "tmp", "temp", "cache", "logs", "test", "tests", "e2e"
+    "test-results", "fixtures", "example", "examples", "samples", "templates", "screenshots", "snapshots", "backup", "backups", "archives", "sauvegardes",
+]
+
+/// Les mots d'un nom : « AppIcon-512@2x » donne « app », « icon », « 512 », « 2 » et « x ».
+priv fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    // 0 : rien, 1 : chiffre, 2 : majuscule, 3 : autre lettre.
+    let last: u8 = 0
+    for i in 0..=name.len() {
+        let c: u8 = if i < name.len() { name.byte(i) } else { 0 }
+        let kind: u8 = if c >= '0' && c <= '9' { 1 } else if c >= 'A' && c <= 'Z' { 2 } else if (c >= 'a' && c <= 'z') || c >= 128 { 3 } else { 0 }
+        if kind == 0 || (kind == 1) != (last == 1) || (kind == 2 && last == 3) {
+            if last != 0 { out.push(cherche.fold(name[from..i])) }
+            from = if kind == 0 { i + 1 } else { i }
+        }
+        last = kind
+    }
+    out
+}
+
+priv fn number(word: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(word); n }
+
+/// Ce que vaut un fichier comme logo : le plus petit est le plus sûr. Un seul mot inconnu suffit à l'écarter,
+/// car « logo-google » ou « splash-icon » montrent autre chose. `own` : les mots du nom du projet. `set` : un
+/// jeu d'icônes d'Apple, où chaque fichier est le logo.
+priv fn rank(name: str, set: bool, own: Vec<str>) -> Option<u64> {
+    let dot = std.text.rfind(name, ".") catch { NotFound {} => return .None }
+    let ext = name[dot + 1..].lower()
+    let cost: u64 = match ext { "png" | "webp" | "icns" => 0, "svg" => 1, "ico" | "jpg" | "jpeg" => 2, _ => return .None }
+    // Un `.icns` ou un `.ico` ne sert qu'à ça.
+    let said = set || ext == "icns" || ext == "ico"
+    let size: u64 = 0
+    let all = words(name[..dot])
+    for k in 0..all.len() {
+        if set { size = std.num.max<u64>(size, number(all[k]) ?? 0); continue }
+        let next = if k + 1 < all.len() { all[k + 1].clone() } else { "" }
+        if number(all[k]) is .Some(n) {
+            // « logo-2 » est un logo parmi d'autres ; dans « @2x », ce n'est que l'échelle.
+            if n >= 16 { size = std.num.max<u64>(size, n) } else if next != "x" { return .None }
+            continue
+        }
+        match all[k] {
+            "logo" | "icon" | "icone" | "appicon" | "applogo" | "logomark" | "launcher" | "pwa" => said = true
+            "favicon" => { said = true; cost += 3 }
+            "app" | "ic" | "site" | "project" | "brand" | "extension" | "mark" | "symbol" | "main" | "master" | "default" | "primary" | "official" | "flat" | "color" | "square" | "round" | "rounded" | "circle" | "small" | "large" | "transparent" | "any" | "playstore" => {}
+            // Dessinés pour remplir tout un carré : le logo y est plus petit.
+            "maskable" => cost += 2
+            "apple" => if next != "touch" { return .None }
+            "touch" | "precomposed" => cost += 4
+            "android" => if next == "chrome" { said = true; cost += 4 } else { return .None }
+            "chrome" => if k == 0 || all[k - 1] != "android" { return .None }
+            "dark" | "light" | "white" | "black" | "mono" => cost += 5
+            "x" => if k == 0 || number(all[k - 1]) is .None { return .None }
+            _ => if !own.contains(all[k]) { return .None }
+        }
+    }
+    if !said { return .None }
+    // Sans taille dans son nom, c'est sans doute le fichier principal.
+    if size == 0 { size = 512 } else if size < 64 { cost += 3 }
+    .Some(cost * 4096 + 2048 - std.num.min<u64>(size, 2048))
+}
+
+/// La distance d'un dossier depuis celui qui le contient, ou rien s'il ne faut pas y entrer.
+priv fn step(name: str, own: Vec<str>) -> Option<u64> {
+    let n = name.lower()
+    for f in FOREIGN { if f == n { return .None } }
+    for u in USUAL { if u == n { return .Some(1) } }
+    // Un `.icon` d'Apple range chaque calque à part.
+    if n.starts_with(".") || n.ends_with(".icon") { return .None }
+    if n.starts_with("mipmap") || n.ends_with(".xcassets") || n.ends_with(".appiconset") || n.ends_with(".iconset") || words(name).all({ w => own.contains(w) }) { .Some(1) } else { .Some(3) }
+}
+
+/// Jusqu'où aller, et combien de dossiers lire au plus.
+const FAR: u64 = 6
+const MOST: u64 = 1500
+
+/// Parcourt un projet du plus proche au plus lointain, et s'arrête au premier fichier que `good` accepte.
+priv fn search(root: str, home: str, good: str -> bool) needs { std.sys.Fs } {
+    let own = words(std.path.file_name(root) ?? root)
+    // Un disque ou un dossier personnel n'est pas un projet : y descendre ferait demander des accès par macOS.
+    let deep = root != "/" && home != root && !home.starts_with("$root/")
+    let shelves: Vec<Vec<str>> = [[""]]
+    for _ in 0..FAR { shelves.push([]) }
+    let seen: u64 = 0
+    let bare = false
+    for far in 0..=FAR {
+        let found: Vec<(u64, str)> = []
+        for k in 0..shelves[far].len() {
+            seen += 1
+            if seen > MOST { return }
+            let at = shelves[far][k].clone()
+            let all = std.sys.Fs.list(if at == "" { root } else { "$root/$at" }) catch { std.sys.IoError { .. } => continue }
+            // Un autre dépôt rangé dans celui-ci est un autre projet. Et un dossier sans dépôt ni aucun fichier à lui
+            // ne fait que ranger des projets : il ne prend pas le logo de l'un d'eux.
+            let git = all.any({ e => e.name == ".git" })
+            if at == "" { bare = !git && !all.any({ e => e.kind is .File && !e.name.starts_with(".") }) } else if git { continue }
+            let set = at.ends_with(".appiconset") || at.ends_with(".iconset")
+            for e in all {
+                let path = if at == "" { e.name.clone() } else { "$at/${e.name}" }
+                if e.kind is .File && rank(e.name, set, own) is .Some(r) { found.push((r, path)); continue }
+                if deep && e.kind is .Dir && step(e.name, own) is .Some(n) && far + n <= FAR && (n == 1 || !bare) { shelves[far + n].push(path) }
+            }
+        }
+        found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for n in 0..std.num.min<u64>(found.len(), 12) { if good("$root/${found[n].1}") { return } }
+    }
+}
+
+// --------------------------------------------------------------------------------------- Redessiner
+
+/// Côté des copies, en pixels : le double de ce qui se voit.
+const SIDE: u64 = 64
+/// Côté du dessin d'où elles sont tirées.
+const DRAFT: u64 = 256
+
+/// Part d'un pixel dans un carré aux coins arrondis, sur 255.
+priv fn corner(x: u64, y: u64) -> u32 {
+    let r: f32 = 14.0
+    let far = SIDE.to_f32() - r
+    let (cx, cy) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+    let dx = std.num.max<f32>(std.num.max<f32>(r - cx, cx - far), 0.0)
+    let dy = std.num.max<f32>(std.num.max<f32>(r - cy, cy - far), 0.0)
+    (std.num.clamp<f32>(r + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+/// Un dessin de `side` pixels de côté, recadré sur ce qu'il montre et réduit. Rien s'il est vide, ou si
+/// c'est un mot : à cette taille, il ne serait qu'un trait.
+priv fn crop(px: [u8], side: u64) -> Option<image.Image> {
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = (side, side, 0, 0)
+    let seen: u64 = 0
+    let light: u64 = 0
+    for k in 0..side * side {
+        if px[k * 4 + 3] < 32 { continue }
+        let (x, y) = (k % side, k / side)
+        x0 = std.num.min<u64>(x0, x)
+        y0 = std.num.min<u64>(y0, y)
+        x1 = std.num.max<u64>(x1, x + 1)
+        y1 = std.num.max<u64>(y1, y + 1)
+        seen += 1
+        light += std.num.max<u8>(std.num.max<u8>(px[k * 4], px[k * 4 + 1]), px[k * 4 + 2]).to_u64()
+    }
+    if seen == 0 { return .None }
+    let (w, h) = (x1 - x0, y1 - y0)
+    let long = std.num.max<u64>(w, h)
+    if long > std.num.min<u64>(w, h) * 2 { return .None }
+    let cut: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in y0..y1 { for b in px[(y * side + x0) * 4..(y * side + x1) * 4] { cut.push(b) } }
+    // Un carré plein reçoit des coins ronds. Un dessin sombre sans fond se perdrait sur celui de l'app : il se
+    // pose sur une plaque claire, comme le logo d'un site.
+    let full = seen * 100 >= w * h * 98
+    let dim = seen * 100 < w * h * 90 && light / seen < 90
+    let room = if dim { 46 } else { SIDE }
+    let (nw, nh) = (std.num.max<u64>(w * room / long, 1), std.num.max<u64>(h * room / long, 1))
+    let made: Option<image.Image> = try image.resample(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move cut }, nw.to_u32(), nh.to_u32(), .Lanczos)
+    let .Some(small) = move made else { return .None }
+    let out: Vec<u8> = Vec.filled(SIDE * SIDE * 4, 0)
+    let (left, top) = ((SIDE - nw) / 2, (SIDE - nh) / 2)
+    for y in 0..SIDE { for x in 0..SIDE {
+        let at = (y * SIDE + x) * 4
+        let inside = x >= left && x < left + nw && y >= top && y < top + nh
+        let k = if inside { ((y - top) * nw + x - left) * 4 } else { 0 }
+        let a: u32 = if inside { small.pixels[k + 3].to_u32() } else { 0 }
+        for c in 0..3u64 {
+            let ink: u32 = if inside { small.pixels[k + c].to_u32() } else { 0 }
+            out[at + c] = (if dim { (ink * a + 0xf4 * (255 - a) + 127) / 255 } else { ink }).to_u8()
+        }
+        out[at + 3] = (if dim { corner(x, y) } else if full { (a * corner(x, y) + 127) / 255 } else { a }).to_u8()
+    } }
+    .Some(image.Image { w: SIDE.to_u32(), h: SIDE.to_u32(), pixels: move out })
+}
+
+/// La copie d'un fichier, en PNG, s'il fait un logo.
+priv fn draw(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, natif.Mac } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if info?.len > 8_388_608 { return .None }
+    let one = crop(natif.logo(path, DRAFT)?, DRAFT)?
+    let png: Option<Vec<u8>> = try image.png_encode(one)
+    move png
+}
+
+/// Le travail du processus à part : un petit logo par projet, dans `dir`. Le nom d'une copie commence par
+/// celui de son projet, et change avec l'image.
+pub fn run(dir: str, home: str, roots: Vec<str>) needs { std.sys.Fs, natif.Mac } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    for root in roots {
+        let key = "${toile.name(root)}-"
+        let name = ""
+        search(root, home) { path =>
+            if draw(path) is .Some(png) {
+                let copy = "$key${std.hash.xxh64(png, 0)}.png"
+                if (try std.sys.Fs.write_atomic("$dir/$copy", png)) is .Ok(_) { name = copy }
+            }
+            name != ""
+        }
+        for e in std.sys.Fs.list(dir) ?? [] { if e.name.starts_with(key) && e.name != name { let _ = try std.sys.Fs.remove("$dir/${e.name}") } }
+    }
+}
+
+// ------------------------------------------------------------------------------------- Dans l'app
+
+/// Au lancement : les copies de la dernière fois se montrent tout de suite, celles d'un projet parti
+/// s'effacent, et tous les logos sont cherchés à nouveau.
+pub fn start(mut d: desk.Desk) needs { desk.World } {
+    let all: Vec<str> = []
+    for c in d.chats { if !c.meta.deleted && !chat.loose(c.path) && !all.contains(c.path) { all.push(c.path.clone()) } }
+    for p in d.recent { if !chat.loose(p) && !all.contains(p) { all.push(p.clone()) } }
+    for e in std.sys.Fs.list("${d.dir}/logos") ?? [] { if !all.any({ p => e.name.starts_with("${toile.name(p)}-") }) { let _ = try std.sys.Fs.remove("${d.dir}/logos/${e.name}") } }
+    found(mut d, all)
+    // Un disque externe ou réseau peut ne jamais répondre : ses projets n'attendent qu'eux-mêmes.
+    let near: Vec<str> = []
+    for p in all { if p.starts_with("/Volumes/") { ask(mut d, [p.clone()]) } else { near.push(p.clone()) } }
+    if near.len() > 0 { ask(mut d, near) }
+}
+
+/// Un projet vient de s'ouvrir, ou un agent d'y travailler : son logo a pu changer.
+pub fn seek(mut d: desk.Desk, path: str) needs { desk.World } { if !chat.loose(path) && !taches.running(d, .Logos([path.clone()])) { ask(mut d, [path.clone()]) } }
+
+priv fn ask(mut d: desk.Desk, paths: Vec<str>) needs { desk.World } {
+    let args: Vec<str> = ["--logos", "${d.dir}/logos", d.home.clone()]
+    for p in paths { args.push(p.clone()) }
+    // macOS demande parfois un accès au dossier : la réponse peut tarder.
+    taches.start(mut d, .Logos(paths.clone()), std.sys.Process.self_path() ?? "", args, "/", "", 300_000_000_000)
+}
+
+/// Relit les copies de ces projets. Une recherche interrompue garde donc ce qu'elle a déjà trouvé.
+pub fn found(mut d: desk.Desk, paths: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list("${d.dir}/logos") ?? []
+    for p in paths {
+        let key = toile.name(p)
+        let _ = d.logos.remove(key)
+        for e in all { if e.name.starts_with("$key-") { d.logos.insert(key, e.name.clone()) } }
+    }
+}
+
+/// Montre le logo d'un projet. Faux quand on ne lui en connaît pas : la vue garde alors son dossier.
+pub fn paint(d: desk.Desk, path: str, size: f32, mut t: toile.Tree) -> bool {
+    let .Some(name) = d.logos.get_view(toile.name(path)) else { return false }
+    let want = photo.Want.File("${d.dir}/logos/$name")
+    let id = t.keep.art(want, size)
+    if id == 0 && t.keep.lost(want, size) { return false }
+    // Le temps de le lire, sa place reste vide.
+    t.picture(id, size, size)
+    true
+}

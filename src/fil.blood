@@ -1,0 +1,742 @@
+/// Un fil de conversation : ce qui a été dit et fait, puis sa mise en page. Une ligne est un
+/// message, ou un groupe d'étapes voisines. Seules les lignes visibles sont construites : leur
+/// hauteur se mesure en y arrivant, et le défilement s'accroche à une ligne, pas à une position.
+namespace fil
+
+@derive(Copy, Eq, Show)
+pub enum Role { You, Agent, Thought, Cell, Note, Error, Relay, Pull }
+
+/// La fin d'un tour, posée sur sa dernière entrée.
+@derive(Copy)
+pub struct Finish { pub end: acp.End, pub spent_ns: u64, pub actions: u64, pub failed: u64 }
+
+pub struct Entry {
+    pub role: Role
+    pub text: str = ""
+    pub id: str = ""
+    pub code: str = ""
+    pub output: str = ""
+    pub status: str = ""
+    pub open: bool = false
+    pub output_tab: bool = false
+    pub wide: bool = false
+    pub from_ns: u64 = 0
+    pub spent_ns: u64 = 0
+    pub redirected: bool = false
+    pub files: Vec<vault.File> = []
+    pub plan: Vec<acp.Step> = []
+    pub plan_open: bool = false
+    /// Choix de l'utilisateur pour le groupe d'étapes qui commence ici.
+    pub group: Option<bool> = .None
+    pub finish: Option<Finish> = .None
+    /// Heure de la fin du tour, quand il s'est terminé dans cette fenêtre.
+    pub at: str = ""
+    blocs: Vec<folio.Bloc> = []
+    marks: Vec<prose.Mark> = []
+    links: Vec<str> = []
+    shown: str = ""
+    parsed: Option<u64> = .None
+}
+
+/// Une ligne : sa première entrée, et sa hauteur une fois mesurée.
+@derive(Copy)
+pub struct Row { pub first: u64, pub h: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Run { pub from_ns: u64, pub prompt: u64 }
+
+/// Ce qui vient d'être copié : l'entrée, son bloc, et depuis quand.
+@derive(Copy)
+pub struct Copied { pub entry: u64, pub block: Option<u64>, pub at: u64 }
+
+pub struct Thread {
+    pub entries: Vec<Entry> = []
+    pub rows: Vec<Row> = []
+    /// La ligne en haut de la fenêtre et ce qui en dépasse, ou rien pour rester en bas.
+    pub anchor: Option<(u64, f32)> = .None
+    pub run: Option<Run> = .None
+    /// Une conversation enregistrée est en train d'être relue.
+    pub loading: bool = false
+    pub copied: Option<Copied> = .None
+    pub compacting: bool = false
+    pub orb: orbe.Morph = orbe.Morph {}
+    prompt: u64 = 0
+    pub thinking: Option<u64> = .None
+    /// L'entrée qu'une recherche vient d'amener à l'écran, et depuis quand.
+    pub located: Option<(u64, u64)> = .None
+    width: f32 = 0.0
+    foot: f32 = FOOT
+    /// La pull request du travail de ce fil.
+    pub pull: demande.State = demande.State {}
+}
+
+pub fn Thread.new(loading: bool) -> Thread { Thread { loading } }
+
+const GROUP: u64 = 64
+/// Hauteur supposée d'une ligne jamais vue.
+const GUESS: f32 = 90.0
+
+pub fn is_step(r: Role) -> bool { r is .Cell | .Thought | .Note }
+pub fn Entry.running(e: Entry) -> bool { e.role == .Cell && !(e.status == "failed" || e.status == "completed" || e.status == "stopped") }
+priv fn python(e: Entry) -> bool { e.text == "Python cell" }
+
+priv fn actions(n: u64) -> str { if n == 1 { "1 action" } else { "$n actions" } }
+
+/// « < 1 ms », « 240 ms », « 12 s », « 2 min 05 s ».
+pub fn duration(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    let ms = ns / 1_000_000
+    if s >= 60 { return "${s / 60} min ${if s % 60 < 10 { "0" } else { "" }}${s % 60} s" }
+    if ms == 0 { "< 1 ms" } else if s < 1 { "$ms ms" } else { "$s s" }
+}
+pub fn seconds(ns: u64) -> str { if ns < 1_000_000_000 { "< 1 s" } else { duration(ns) } }
+
+priv fn push(mut t: Thread, move e: Entry) -> u64 {
+    t.entries.push(move e)
+    let i = t.entries.len() - 1
+    // Une étape rejoint le groupe de la précédente, jusqu'à soixante-quatre.
+    let join = i > 0 && is_step(t.entries[i].role) && is_step(t.entries[i - 1].role) && i - t.rows[t.rows.len() - 1].first < GROUP
+    if !join { t.rows.push(Row { first: i }) }
+    i
+}
+
+priv fn end_thought(mut t: Thread, now: u64) {
+    if t.thinking is .Some(i) {
+        let from = t.entries[i].from_ns
+        if from > 0 && now > from { t.entries[i].spent_ns = now - from }
+        t.thinking = .None
+    }
+}
+
+/// Le message de l'utilisateur ouvre un tour.
+pub fn Thread.say(mut t: Thread, text: str, now: u64, files: Vec<vault.File> = []) {
+    t.prompt = push(mut t, Entry { role: .You, text: text.clone(), files: files.clone() })
+    t.run = .Some(Run { from_ns: now, prompt: t.prompt })
+    t.orb = orbe.Morph {}
+    t.anchor = .None
+}
+
+/// Une image d'un ancien message : elle rejoint celui que le CLI est en train de rejouer.
+pub fn Thread.picture(mut t: Thread, f: vault.File) {
+    if !t.loading { return }
+    let n = t.entries.len()
+    if n > 0 && t.entries[n - 1].role == .You { t.entries[n - 1].files.push(f.clone()) } else { t.prompt = push(mut t, Entry { role: .You, files: [f.clone()] }) }
+}
+
+/// Un message pour plusieurs agents : chacun ouvrira son propre tour.
+pub fn Thread.post(mut t: Thread, text: str, files: Vec<vault.File>) { let _ = push(mut t, Entry { role: .You, text: text.clone(), files: files.clone() }); t.anchor = .None }
+/// Qui prend la parole.
+pub fn Thread.relay(mut t: Thread, row: str) { let _ = push(mut t, Entry { role: .Relay, text: row.clone() }) }
+/// Ouvre un tour à partir de la dernière entrée.
+pub fn Thread.begin(mut t: Thread, now: u64) { t.prompt = t.entries.len().saturating_sub(1); t.run = .Some(Run { from_ns: now, prompt: t.prompt }); t.orb = orbe.Morph {} }
+/// Ajoute une entrée relue dans un journal.
+pub fn Thread.add(mut t: Thread, move e: Entry) { let _ = push(mut t, move e) }
+
+/// Un message donné au tour en cours, sans l'arrêter.
+pub fn Thread.redirect(mut t: Thread, text: str, now: u64, files: Vec<vault.File> = []) {
+    end_thought(mut t, now)
+    let _ = push(mut t, Entry { role: .You, text: text.clone(), redirected: true, files: files.clone() })
+    t.anchor = .None
+}
+
+/// Applique un évènement du CLI. Faux quand il ne change rien au fil.
+pub fn Thread.take(mut t: Thread, e: acp.Event, now: u64) -> bool {
+    let live = t.run is .Some(_)
+    match e {
+        .User(text) => {
+            if !t.loading { return false }
+            let n = t.entries.len()
+            // Le texte suit parfois ses images.
+            if n > 0 && t.entries[n - 1].role == .You && t.entries[n - 1].text == "" { t.entries[n - 1].text = text.clone(); return true }
+            t.prompt = push(mut t, Entry { role: .You, text: text.clone() })
+        }
+        .Text { id, text } => {
+            end_thought(mut t, now)
+            let n = t.entries.len()
+            if n > 0 && t.entries[n - 1].role == .Agent && t.entries[n - 1].id == id { t.entries[n - 1].text.push(text) } else {
+                let _ = push(mut t, Entry { role: .Agent, id: id.clone(), text: text.clone() })
+            }
+        }
+        .Thinking(on) => {
+            if !on { end_thought(mut t, now); return true }
+            if !live || t.thinking is .Some(_) { return false }
+            t.thinking = .Some(push(mut t, Entry { role: .Thought, from_ns: now }))
+        }
+        .Thought { text, .. } => {
+            let n = t.entries.len()
+            if n > 0 && t.entries[n - 1].role == .Thought { t.entries[n - 1].text.push(text) } else { let _ = push(mut t, Entry { role: .Thought, text: text.clone() }) }
+        }
+        .Call { id, title, code } => {
+            end_thought(mut t, now)
+            let _ = push(mut t, Entry { role: .Cell, id: id.clone(), text: title.clone(), code: code.clone(), from_ns: if live { now } else { 0 } })
+        }
+        .Progress { id, status, output } => {
+            let i = t.entries.len()
+            while i > 0 {
+                i -= 1
+                if t.entries[i].role != .Cell || t.entries[i].id != id { continue }
+                let was = t.entries[i].running()
+                if status != "" { t.entries[i].status = status.clone() }
+                if output != "" { t.entries[i].output = output.clone() }
+                if was && !t.entries[i].running() { land(mut t, i, now) }
+                return true
+            }
+            return false
+        }
+        .Plan(steps) => {
+            if t.prompt >= t.entries.len() { return false }
+            t.entries[t.prompt].plan = steps.clone()
+        }
+        .Note(text) => { let _ = push(mut t, Entry { role: .Note, text: text.clone() }) }
+        .Fault(text) => { end_thought(mut t, now); let _ = push(mut t, Entry { role: .Error, text: text.clone() }) }
+        .Past { state, error } => {
+            if !t.loading { return false }
+            if state == "failed" { let _ = push(mut t, Entry { role: .Error, text: if error == "" { "Échec du tour précédent" } else { error.clone() } }) } else if state == "cancelled" {
+                let _ = push(mut t, Entry { role: .Note, text: "Interrompu" })
+            } else { return false }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Une cellule vient de finir : un échec s'ouvre sur sa sortie.
+priv fn land(mut t: Thread, i: u64, now: u64) {
+    let from = t.entries[i].from_ns
+    if from > 0 && now > from { t.entries[i].spent_ns = now - from }
+    if t.entries[i].status == "failed" {
+        t.entries[i].open = true
+        t.entries[i].output_tab = t.entries[i].output != ""
+    }
+}
+
+/// Une cellule sans résultat appartenait à un processus qui n'est plus là.
+pub fn Thread.settle(mut t: Thread, now: u64) {
+    for i in 0..t.entries.len() { if t.entries[i].running() { t.entries[i].status = "stopped"; land(mut t, i, now) } }
+}
+
+pub fn Thread.stop(mut t: Thread, end: acp.End, now: u64, clock: str) {
+    end_thought(mut t, now)
+    t.settle(now)
+    let .Some(run) = t.run else { return }
+    t.run = .None
+    let count: u64 = 0
+    let failed: u64 = 0
+    for i in run.prompt..t.entries.len() {
+        if t.entries[i].role == .Cell { count += 1 }
+        if t.entries[i].status == "failed" { failed += 1 }
+    }
+    let last = t.entries.len() - 1
+    t.entries[last].finish = .Some(Finish { end, spent_ns: now.saturating_sub(run.from_ns), actions: count, failed })
+    t.entries[last].at = clock.clone()
+}
+
+/// L'étape en cours : la forme de l'orbe et une phrase pour la pastille.
+pub fn Thread.phase(t: Thread) -> (orbe.Orb, str) {
+    if t.compacting { return (.Fold, "Condensation du contexte") }
+    if t.thinking is .Some(_) { return (.Think, "Réflexion") }
+    let acted = false
+    if t.run is .Some(run) {
+        let i = t.entries.len()
+        while i > run.prompt {
+            i -= 1
+            if t.entries[i].role == .Cell { acted = true }
+            if t.entries[i].running() { return if python(t.entries[i]) { (.Run, "Exécution Python") } else { (orbe.of_tool(t.entries[i].text), t.entries[i].text.clone()) } }
+        }
+    }
+    let n = t.entries.len()
+    if n > 0 && t.entries[n - 1].role == .Agent { (.Write, "Rédaction") } else if acted { (.Search, "Analyse des résultats") } else { (.Wake, "Préparation") }
+}
+
+/// Étapes finies, total, et nom de celle en cours.
+pub fn Thread.step(t: Thread) -> Option<(u64, u64, str)> {
+    let run = t.run?
+    if t.entries[run.prompt].plan.len() == 0 { return .None }
+    let done: u64 = 0
+    let now: Option<str> = .None
+    let next: Option<str> = .None
+    for s in t.entries[run.prompt].plan {
+        if s.stage == .Done { done += 1 }
+        if s.stage == .Live && now is .None { now = .Some(s.text.clone()) }
+        if s.stage == .Pending && next is .None { next = .Some(s.text.clone()) }
+    }
+    .Some((done, t.entries[run.prompt].plan.len(), now ?? next?))
+}
+
+/// La commande en cours, sans ses importations.
+pub fn Thread.command(t: Thread) -> Option<str> {
+    let i = t.entries.len()
+    let seen: u64 = 0
+    while i > 0 && seen < 80 {
+        i -= 1
+        seen += 1
+        if !t.entries[i].running() { continue }
+        for l in t.entries[i].code.lines() {
+            let s = l.trim()
+            if s != "" && !s.starts_with("import ") && !s.starts_with("from ") && !s.starts_with("#") { return .Some(prose.take(s, 160)) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Le titre d'un fil : les premiers mots de son premier message.
+pub fn Thread.title(t: Thread) -> str {
+    for e in t.entries {
+        if e.role != .You { continue }
+        let words: Vec<str> = []
+        for w in e.text.replace("\n", " ").split(" ") { if w != "" && words.len() < 24 { words.push(w.clone()) } }
+        return prose.take(std.text.join(words, " "), 96)
+    }
+    ""
+}
+
+/// La question que pose le dernier message, tant qu'il n'a pas de réponse.
+pub fn Thread.question(t: Thread) -> Option<(str, Vec<str>)> {
+    let n = t.entries.len()
+    if n == 0 || t.run is .Some(_) || t.loading || t.entries[n - 1].role != .Agent { return .None }
+    let text = t.entries[n - 1].text
+    let at = std.text.rfind(text, "```question") catch { NotFound {} => return .None }
+    let blocs = folio.parse(text[at..])
+    if blocs.len() != 1 || !text.trim().ends_with("```") { return .None }
+    folio.question(blocs[0])
+}
+
+/// Le texte que copie une zone : un message, un bloc de code, ou une cellule.
+pub fn Thread.source(t: Thread, i: u64, block: Option<u64>) -> str {
+    if i >= t.entries.len() { return "" }
+    if t.entries[i].role == .Cell { return if block == .Some(1) { t.entries[i].output.clone() } else { t.entries[i].code.clone() } }
+    let .Some(b) = block else { return t.entries[i].text.clone() }
+    if b < t.entries[i].blocs.len() { t.entries[i].blocs[b].text.clone() } else { "" }
+}
+
+// ----------------------------------------------------------------------------------- Défilement
+
+priv fn end_of(t: Thread, row: u64) -> u64 { if row + 1 < t.rows.len() { t.rows[row + 1].first } else { t.entries.len() } }
+priv fn tall(t: Thread, row: u64) -> f32 { if t.rows[row].h > 0.0 { t.rows[row].h } else { GUESS } }
+
+/// La taille ou la largeur de lecture a changé : les hauteurs mesurées ne valent plus.
+pub fn Thread.remeasure(mut t: Thread) { for r in mut t.rows { r.h = 0.0 } }
+
+/// Est-on remonté au-dessus de la fin ?
+pub fn Thread.away(t: Thread) -> bool { t.anchor is .Some(_) }
+pub fn Thread.bottom(mut t: Thread) { t.anchor = .None }
+
+/// Retient les hauteurs que l'image vient de donner.
+pub fn Thread.learn(mut t: Thread, id: u64, k: toile.Keep) {
+    for r in 0..t.rows.len() { if k.rect(toile.name("ligne", id * 1000000 + r)) is .Some(at) && at.h > 0.0 { t.rows[r].h = at.h } }
+}
+
+/// Fait défiler de `dy` points dans une fenêtre de `room` points de haut.
+pub fn Thread.wheel(mut t: Thread, dy: f32, room: f32) {
+    if t.rows.len() == 0 { return }
+    let all: f32 = 0.0
+    for r in 0..t.rows.len() { all += tall(t, r) }
+    if all <= room { t.anchor = .None; return }
+    let (row, off) = t.anchor ?? { from_bottom(t, room) }
+    off += dy
+    while off < 0.0 && row > 0 { row -= 1; off += tall(t, row) }
+    if off < 0.0 { off = 0.0 }
+    while row + 1 < t.rows.len() && off >= tall(t, row) { off -= tall(t, row); row += 1 }
+    // Arrivé en bas, le fil suit de nouveau ce qui s'écrit.
+    let below = 0.0 - off
+    for r in row..t.rows.len() { below += tall(t, r) }
+    t.anchor = if below <= room + 0.5 { .None } else { .Some((row, off)) }
+}
+
+/// La ligne du haut quand la fin du fil touche le bas de la fenêtre.
+priv fn from_bottom(t: Thread, room: f32) -> (u64, f32) {
+    let left = room
+    let r = t.rows.len()
+    while r > 0 {
+        r -= 1
+        left -= tall(t, r)
+        if left <= 0.0 { return (r, 0.0 - left) }
+    }
+    (0, 0.0)
+}
+
+/// Amène une entrée en haut de la fenêtre.
+pub fn Thread.seek(mut t: Thread, entry: u64) {
+    for r in 0..t.rows.len() { if t.rows[r].first <= entry && entry < end_of(t, r) { t.anchor = .Some((r, 0.0)) } }
+}
+
+/// Le dernier message de l'utilisateur, ou le début.
+pub fn Thread.last_ask(t: Thread) -> u64 { let i = t.entries.len(); while i > 0 { i -= 1; if t.entries[i].role == .You { return i } }; 0 }
+
+/// La même chose pour un message trouvé, qui reste en évidence un moment.
+pub fn Thread.reveal(mut t: Thread, entry: u64, now: u64) {
+    t.seek(entry)
+    if t.anchor is .Some(a) && a.0 > 0 { t.anchor = .Some((a.0 - 1, std.num.max<f32>(tall(t, a.0 - 1) - 12.0, 0.0))) }
+    t.located = .Some((entry, now))
+}
+
+// ------------------------------------------------------------------------------------------- Vue
+
+const OK: u32 = 0x8dd9bcff
+const WARN: u32 = 0xf5ae93ff
+
+/// La place de la pastille, qui flotte sur la fin du fil.
+pub const FOOT: f32 = 54.0
+
+pub struct Look { pub id: u64, pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub gutter: f32 = 0.0, pub room: f32 = 600.0, pub foot: f32 = FOOT, pub pinned: bool = false, pub ready: bool = true, pub mark: marques.Mark = marques.Mark { icon: icones.GLYPH, ink: look.FROST } }
+
+/// Relit les messages qui ont changé, seulement dans les lignes montrées.
+priv fn refresh(mut t: Thread, row: u64) {
+    for i in t.rows[row].first..end_of(t, row) {
+        let e: view Entry = t.entries[i]
+        if e.parsed == .Some(e.text.len()) || is_step(e.role) { continue }
+        let n = e.text.len()
+        if e.role == .Agent { let b = folio.parse(e.text); t.entries[i].blocs = move b } else if e.role == .You {
+            let shown = ""
+            let marks: Vec<prose.Mark> = []
+            let links: Vec<str> = []
+            folio.plain(e.text, look.TEXT, mut shown, mut marks, mut links)
+            t.entries[i].shown = shown
+            t.entries[i].marks = move marks
+            t.entries[i].links = move links
+        }
+        t.entries[i].parsed = .Some(n)
+    }
+}
+
+/// Les lignes à montrer, de `first` à `end`, et ce qui dépasse en haut.
+@derive(Copy) pub struct Span { first: u64 = 0, end: u64 = 0, off: f32 = 0.0, low: bool = false }
+
+/// Choisit les lignes visibles et relit celles qui ont changé.
+pub fn prepare(mut t: Thread, o: Look) -> Span {
+    if t.width != o.width * o.scale { t.width = o.width * o.scale; for r in mut t.rows { r.h = 0.0 } }
+    let n = t.rows.len()
+    // La place du bas compte dans la dernière ligne : sa hauteur suit sans attendre l'image suivante.
+    if n > 0 && t.rows[n - 1].h > 0.0 { t.rows[n - 1].h += o.foot - t.foot }
+    t.foot = o.foot
+    let (first, off) = t.anchor ?? { from_bottom(t, o.room + 260.0) }
+    let end = first
+    let seen = 0.0 - off
+    // En bas, tout ce qui suit la première ligne ; ailleurs, de quoi remplir la fenêtre.
+    while end < n && (t.anchor is .None || seen < o.room + 120.0) { seen += tall(t, end); end += 1 }
+    for r in first..end { refresh(mut t, r) }
+    Span { first, end, off, low: t.anchor is .None && (first > 0 || seen > o.room) }
+}
+
+/// Les lignes visibles, l'une sous l'autre, dans une surface de `o.room` points de haut.
+pub fn view(t: Thread, s: Span, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    tr.col(toile.Box { w: toile.FULL, h: o.room, clip: true }) { mut tr =>
+        let place = if t.anchor is .None { if s.low { toile.Box { abs: true, left: 0.0, w: toile.FULL, bottom: 0.0 } } else { toile.Box { abs: true, left: 0.0, w: toile.FULL, top: 0.0 } } } else { toile.Box { abs: true, left: 0.0, w: toile.FULL, top: 0.0 - s.off } }
+        tr.col(place) { mut tr => for r in s.first..s.end { row(t, r, o, now, mut tr) } }
+    }
+}
+
+priv fn row(t: Thread, r: u64, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    let i = t.rows[r].first
+    let end = end_of(t, r)
+    let e: view Entry = t.entries[i]
+    let n = t.entries.len()
+    let live = t.run is .Some(_)
+    let gap: f32 = if e.role == .You { if o.short { 13.0 } else { 35.0 } } else if e.role == .Relay { 8.0 } else if is_step(e.role) { 9.0 } else if o.short { 12.0 } else { 18.0 }
+    let foot: f32 = if end == n { o.foot } else { gap }
+    tr.col(toile.Box { id: toile.name("ligne", o.id * 1000000 + r), ml: o.gutter, w: o.width, own: .Start, gap, pb: foot, pt: if i == 0 { if o.short { 18.0 } else { 32.0 } } else { 0.0 } }) { mut tr =>
+        if t.located is .Some(l) && l.0 == i { tr.rect(toile.Box { abs: true, left: -8.0, right: -8.0, top: if i == 0 { if o.short { 5.0 } else { 11.0 } } else { -4.0 }, bottom: foot - 4.0, radius: 8.0, bg: 0x86defc14 }) }
+        if is_step(e.role) { activity(t, i, end, o, now, mut tr) } else {
+            let fresh = live && i + 1 == n
+            tr.col(toile.Box { rise: if fresh { 5.0 } else { 0.0 }, rise_ms: if fresh { 190.0 } else { 0.0 }, id: toile.name("message", o.id * 1000000 + i) }) { mut tr => message(t, i, o, now, mut tr) }
+            let follows = i + 1 < n && is_step(t.entries[i + 1].role)
+            if (e.plan.len() > 0 || (i + 1 == n && live)) && !follows { activity(t, i + 1, i + 1, o, now, mut tr) }
+        }
+        if t.entries[end - 1].finish is .Some(f) && !(f.end == .Success && e.role == .Agent && f.failed == 0) {
+            let info = "${f.end.caption()}  ·  ${seconds(f.spent_ns)}"
+            if f.actions > 0 { info.push("  ·  ${actions(f.actions)}") }
+            if f.failed > 0 { info.push("  ·  ${f.failed} en échec") }
+            tr.row(toile.Box { gap: 8.0 }) { mut tr =>
+                tr.icon(if f.end == .Success { icones.CHECK } else { icones.ALERT }, 14.0, if f.end == .Success { OK } else { WARN })
+                bouts.label(mut tr, info)
+                tr.rect(toile.Box { flex: 1.0, h: 1.0, bg: 0x1c232bff })
+            }
+        }
+    }
+}
+
+/// Un petit bouton sous un message, visible au survol.
+priv fn small(mut tr: toile.Tree, icon: u32, tip: str, on: bool, fade: f32, m: desk.Msg) {
+    tr.row(toile.Box { w: 24.0, h: 24.0, radius: 6.0, justify: .Center, group: true, glide: 0x28313cff, fade }) { mut tr =>
+        tr.on(m.clone())
+        tr.tip(tip)
+        if on { tr.icon(icon, 14.0, look.ICE) } else { tr.control(icon, 14.0, look.DIM) }
+    }
+}
+
+priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    let e: view Entry = t.entries[i]
+    if e.role == .Pull { carte.view(t.pull, i, o.width, mut tr); return }
+    if e.role == .Relay {
+        let (name, brand, model) = relais.voice(e.text)
+        tr.row(toile.Box { gap: 8.0, h: 26.0 }) { mut tr =>
+            bouts.badge(mut tr, if brand == "" { marques.Mark { icon: icones.GLYPH, ink: look.ICE } } else { marques.known(brand) }, 22.0)
+            tr.text(name, toile.Type { size: 14.0, face: ui.FACE_SEMIBOLD })
+            bouts.label(mut tr, model)
+        }
+        return
+    }
+    let copied = t.copied is .Some(c) && c.entry == i && c.block is .None
+    let group = toile.name("groupe", o.id * 1000000 + i)
+    let over = tr.hot(group)
+    if e.role == .You {
+        tr.col(toile.Box { id: group, align: .End, gap: 8.0 }) { mut tr =>
+            if e.files.len() > 0 { images.sent(e.files, i, o.width, mut tr) }
+            if e.text != "" {
+                tr.row(toile.Box { w: toile.FULL, justify: .End, gap: 8.0 }) { mut tr =>
+                    small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.0 }, .Copy { entry: i, block: .None })
+                    tr.col(toile.Box { max_w: o.width * 0.82, bg: look.RAISED_2, rim: 0xffffff1a, radius: 22.0, px: 16.0, py: 10.0 }) { mut tr =>
+                        tr.prose(e.shown, e.marks, e.links, toile.Type { size: 14.0 * o.scale, line: std.f32.floor(21.0 * o.scale + 0.5) }, toile.Box { own: .Start })
+                    }
+                }
+            }
+            if e.redirected { bouts.label(mut tr, "Redirection en cours de tour", 11.5, look.DIM, toile.Box { mr: 8.0 }) }
+        }
+        return
+    }
+    if e.role == .Agent {
+        let writing = t.run is .Some(_) && i + 1 == t.entries.len()
+        tr.col(toile.Box { id: group, gap: 8.0 }) { mut tr =>
+            let block: Option<u64> = if t.copied is .Some(c) && c.entry == i { c.block } else { .None }
+            let waiting = !writing && i + 1 == t.entries.len() && t.question() is .Some(_)
+            tr.col(toile.Box {}) { mut tr => folio.view(e.blocs, i, folio.Look { short: o.short, scale: o.scale, width: o.width, live: writing, waiting, copied: block }, mut tr) }
+            if !writing {
+                tr.row(toile.Box { gap: 4.0 }) { mut tr =>
+                    small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.72 }, .Copy { entry: i, block: .None })
+                    small(mut tr, icones.BRANCH6, "Branches Git du projet", false, if over { 1.0 } else { 0.0 }, .Branches)
+                    small(mut tr, icones.PIN, if o.pinned { "Retirer des favoris  ⌘ D" } else { "Ajouter aux favoris  ⌘ D" }, o.pinned, if o.pinned || over { 1.0 } else { 0.72 }, .Favorite)
+                    if e.at != "" { bouts.label(mut tr, e.at, 11.5, 0x808087ff, toile.Box { ml: 4.0 }) }
+                }
+            }
+        }
+        return
+    }
+    // Une erreur se dit une fois, là où elle arrive, avec une issue.
+    tr.col(toile.Box { id: group, gap: 5.0 }) { mut tr =>
+        tr.row(toile.Box { gap: 8.0, h: 22.0 }) { mut tr =>
+            tr.icon(icones.ALERT, 15.0, 0xf27a7aff)
+            tr.text("Erreur", toile.Type { size: 13.5, ink: 0xf27a7aff })
+            small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.0 }, .Copy { entry: i, block: .None })
+            tr.space()
+            if i + 1 == t.entries.len() && o.ready && t.run is .None {
+                tr.row(toile.Box { px: 12.0, py: 4.0, radius: 6.0, glide: 0x303034ff }) { mut tr =>
+                    tr.on(.Retry)
+                    tr.text("Réessayer", toile.Type { size: 12.5 })
+                }
+            }
+        }
+        tr.text(e.text, toile.Type { size: 13.5, line: 20.0, ink: look.SOFT, wrap: true }, toile.Box { pl: 23.0 })
+    }
+    let _ = now
+}
+
+priv fn step_text(plan: Vec<acp.Step>, live: bool) -> str {
+    let done: u64 = 0
+    for k in 0..plan.len() {
+        if live && plan[k].stage == .Live { return "Étape ${k + 1} sur ${plan.len()}" }
+        if plan[k].stage == .Done { done += 1 }
+    }
+    progress(done, plan.len())
+}
+priv fn progress(done: u64, all: u64) -> str { "$done/$all étape${if all > 1 { "s" } else { "" }}" }
+
+priv fn checklist(plan: Vec<acp.Step>, live: bool, mut tr: toile.Tree) {
+    let done: u64 = 0
+    for s in plan { if s.stage == .Done { done += 1 } }
+    tr.col(toile.Box { mt: 8.0, mb: 8.0, max_w: 448.0, own: .Start, w: toile.FULL, radius: 11.0, rim: 0xffffff0d, bg: 0x1b1b1cff, px: 12.0, py: 12.0, gap: 4.0 }) { mut tr =>
+        tr.row(toile.Box { gap: 8.0, mb: 4.0 }) { mut tr =>
+            bouts.label(mut tr, "Plan", 12.0, 0xc9c9ceff)
+            tr.space()
+            bouts.label(mut tr, progress(done, plan.len()))
+        }
+        for s in plan {
+            tr.row(toile.Box { gap: 8.0, min_h: 24.0 }) { mut tr =>
+                tr.row(toile.Box { w: 18.0, justify: .Center }) { mut tr =>
+                    if s.stage == .Done { tr.icon(icones.CHECK, 13.0, look.DIM) } else if s.stage == .Live && live { tr.orb(orbe.still(.Think), look.ICE, 20.0) } else { tr.rect(toile.Box { w: 9.0, h: 9.0, radius: 4.5, rim: 0x606470ff }) }
+                }
+                let ink = if s.stage == .Done { look.DIM } else { look.TEXT }
+                tr.prose(s.text, [prose.Mark { to: s.text.len(), ink, struck: s.stage == .Done }], [], toile.Type { size: 13.5 }, toile.Box { flex: 1.0 })
+            }
+        }
+    }
+}
+
+/// Un groupe d'étapes : le plan, un résumé, puis chaque étape si on l'ouvre.
+priv fn activity(t: Thread, i: u64, end: u64, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    let n = t.entries.len()
+    let failures: u64 = 0
+    let calls: u64 = 0
+    let live = false
+    let inspected = false
+    let thought = false
+    let notice = false
+    let time: u64 = 0
+    for j in i..end {
+        let e: view Entry = t.entries[j]
+        if e.role == .Cell { inspected = inspected || e.open; calls += 1; if e.status == "failed" { failures += 1 }; live = live || e.running() } else if e.role == .Thought {
+            inspected = inspected || e.open
+            thought = true
+            time += e.spent_ns
+            live = live || t.thinking == .Some(j)
+        } else { notice = true }
+    }
+    let plan: Vec<acp.Step> = if i > 0 { t.entries[i - 1].plan.clone() } else { [] }
+    let planning = end == n && t.run is .Some(r) && r.prompt < i
+    let open = (if i < n && i < end { t.entries[i].group } else { Option<bool>.None }) ?? (inspected || failures > 0 || notice)
+    let steps = i > 0 && t.entries[i - 1].plan_open
+    let ended: Option<Finish> = if end < n && t.entries[end].role == .Agent { t.entries[end].finish } else { .None }
+    tr.col(toile.Box { gap: 7.0, pb: 4.0 }) { mut tr =>
+        if ended is .Some(f) && f.end == .Success {
+            tr.row(toile.Box { gap: 12.0, h: 30.0 }) { mut tr =>
+                tr.icon(icones.CHECK, 16.0, OK)
+                bouts.label(mut tr, "Terminé en ${seconds(f.spent_ns)}", 13.0, look.SOFT)
+            }
+        }
+        if end > i || plan.len() > 0 {
+            tr.row(toile.Box { gap: 8.0 }) { mut tr =>
+                if plan.len() > 0 {
+                    tr.row(toile.Box { gap: 8.0, h: 28.0, radius: 6.0, hover: 0xffffff0b }) { mut tr =>
+                        tr.on(.Plan(i - 1))
+                        if plan.len() <= 6 {
+                            tr.row(toile.Box { gap: 3.0 }) { mut tr =>
+                                for s in plan { tr.rect(toile.Box { w: 13.0, h: 3.0, radius: 1.5, bg: if s.stage == .Done { look.ICE } else if s.stage == .Live && planning { look.FROST } else { 0xffffff29 } }) }
+                            }
+                        }
+                        bouts.label(mut tr, step_text(plan, planning), 13.0, look.SOFT)
+                        tr.chevron(steps, false, 13.0)
+                    }
+                }
+                if end > i {
+                    let text = if calls > 0 { actions(calls) } else if notice { "Activité" } else if thought && time > 0 && !planning { "Réflexion · ${seconds(time)}" } else { "Réflexion" }
+                    if failures > 0 { text.push(" · $failures en échec") }
+                    if live && !planning && t.run is .Some(_) { text.push(" · en cours") }
+                    if plan.len() > 0 { tr.rect(toile.Box { h: 13.0, w: 1.0, ml: 4.0, mr: 4.0, bg: look.EDGE }) }
+                    tr.row(toile.Box { gap: 8.0, h: 28.0, radius: 6.0, hover: 0xffffff0b }) { mut tr =>
+                        tr.on(.Group { entry: i, open: !open })
+                        bouts.label(mut tr, text, 13.0, if failures > 0 { WARN } else { look.SOFT })
+                        tr.chevron(open, false, 13.0)
+                    }
+                }
+            }
+        }
+        if plan.len() > 0 && steps { checklist(plan, planning, mut tr) }
+        if open { for j in i..end { line(t, j, j == i, j + 1 == end, end - i > 1, o, now, mut tr) } }
+    }
+}
+
+/// Une étape, avec son point sur la ligne qui les relie.
+priv fn line(t: Thread, j: u64, first: bool, last: bool, many: bool, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    let e: view Entry = t.entries[j]
+    let dot = if e.role == .Cell { if e.running() { look.ICE } else if e.status == "failed" { WARN } else if e.status == "completed" { OK } else { look.DIM } } else if t.thinking == .Some(j) { look.ICE } else { look.DIM }
+    tr.row(toile.Box { gap: 8.0, align: .Stretch }) { mut tr =>
+        tr.col(toile.Box { w: 13.0 }) { mut tr =>
+            if many { tr.rect(if last { toile.Box { abs: true, left: 6.0, w: 1.0, top: if first { 14.0 } else { 0.0 }, h: 14.0, bg: 0x36363bff } } else { toile.Box { abs: true, left: 6.0, w: 1.0, top: if first { 14.0 } else { 0.0 }, bottom: 0.0 - 7.0, bg: 0x36363bff } }) }
+            tr.rect(toile.Box { abs: true, top: 10.0, left: 3.0, w: 7.0, h: 7.0, radius: 3.5, bg: dot, rim: look.BG })
+        }
+        tr.col(toile.Box { flex: 1.0 }) { mut tr =>
+            if e.role == .Cell { cell(t, j, o, now, mut tr) } else if e.role == .Thought {
+                let on = t.thinking == .Some(j)
+                let ink = if on { look.ICE } else { look.DIM }
+                tr.col(toile.Box { gap: 8.0 }) { mut tr =>
+                    tr.row(toile.Box { gap: 8.0, min_h: 27.0, group: true }) { mut tr =>
+                        tr.on(.Step(j))
+                        if e.text != "" { tr.chevron(e.open, false, 13.0) }
+                        tr.text(if on { "Réflexion…" } else if e.spent_ns > 0 { "Réflexion · ${seconds(e.spent_ns)}" } else { "Réflexion" }, toile.Type { size: 13.0, ink, hot: look.TEXT })
+                    }
+                    if e.open && e.text != "" { tr.text(e.text, toile.Type { size: 15.0, line: 22.0, ink: look.DIM, wrap: true }, toile.Box { pl: 16.0 }) }
+                }
+            } else {
+                tr.row(toile.Box { min_h: 27.0 }) { mut tr => tr.text(e.text, toile.Type { size: 12.0, ink: 0xc3c3c9ff, wrap: true }, toile.Box { flex: 1.0 }) }
+            }
+        }
+    }
+}
+
+priv fn cell(t: Thread, j: u64, o: Look, now: u64, mut tr: toile.Tree) needs { prose.Ruler } {
+    let e: view Entry = t.entries[j]
+    let py = python(e)
+    let (state, ink): (str, u32) = if e.status == "completed" { ("Terminé", look.DIM) } else if e.status == "failed" { ("Échec", 0xf1a594ff) } else if e.status == "stopped" { ("Interrompu", look.DIM) } else { ("En cours", look.ICE) }
+    let spent = if e.spent_ns > 0 { e.spent_ns } else if e.running() && e.from_ns > 0 { now.saturating_sub(e.from_ns) / 1_000_000_000 * 1_000_000_000 } else { 0 }
+    let name = if py { "Python" } else { e.text.clone() }
+    let peek = ""
+    for l in e.code.lines() { let s = l.trim(); if s != "" && s != "{" && s != "[" { if !name.contains(s) { peek = prose.take(s, 85) }; break } }
+    tr.col(toile.Box { radius: 8.0, clip: true, bg: if e.open { look.RAISED } else { 0 }, mb: if e.open { 8.0 } else { 0.0 } }) { mut tr =>
+        tr.row(toile.Box { h: 28.0, px: 4.0, gap: 8.0, hover: 0x232325ff, group: true }) { mut tr =>
+            tr.on(.Step(j))
+            tr.chevron(e.open, false, 13.0)
+            tr.icon(if py { icones.PYTHON } else { icones.TERMINAL }, 16.0, 0xb5c1ceff)
+            tr.text(name, toile.Type { size: 13.0, ink: look.DIM, hot: look.TEXT, cut: true }, toile.Box { max_w: (o.width - 30.0) * (if peek == "" { 0.58 } else { 0.35 }) })
+            tr.text(peek, toile.Type { size: 12.0, ink: look.DIM, face: look.FACE_MENLO, cut: true }, toile.Box { flex: 1.0 })
+            if spent > 0 { bouts.label(mut tr, duration(spent)) }
+            bouts.label(mut tr, state, 12.0, ink)
+        }
+        if e.open { inside(t, j, o, mut tr) }
+    }
+}
+
+/// Le code ou la sortie d'une cellule ouverte.
+priv fn inside(t: Thread, j: u64, o: Look, mut tr: toile.Tree) needs { prose.Ruler } {
+    let e: view Entry = t.entries[j]
+    let out = e.output_tab || e.code == ""
+    let text: view str = if out { e.output } else { e.code }
+    let copied = t.copied is .Some(c) && c.entry == j && c.block == .Some(if out { 1 } else { 0 })
+    tr.row(toile.Box { gap: 4.0, px: 8.0, py: 4.0 }) { mut tr =>
+        for tab in [false, true] {
+            if !tab && e.code == "" { continue }
+            tr.row(toile.Box { px: 8.0, py: 4.0, radius: 6.0, bg: if tab == out { 0x28313cff } else { 0 }, group: true }) { mut tr =>
+                tr.on(.Tab { entry: j, output: tab })
+                tr.text(if tab { "Sortie" } else if python(e) { "Code" } else { "Entrée" }, toile.Type { size: 12.0, ink: if tab == out { look.TEXT } else { look.DIM }, hot: look.ICE })
+            }
+        }
+        tr.space()
+        if text.len() > 16000 { bouts.label(mut tr, "Extrait") }
+        if text != "" { bouts.tool(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le contenu intégral", if copied { look.ICE } else { look.DIM }, .Copy { entry: j, block: .Some(if out { 1 } else { 0 }) }, 26.0) }
+        bouts.action(mut tr, if e.wide { icones.SHRINK } else { icones.EXPAND }, "Agrandir ou réduire", .Whole(j), 26.0)
+    }
+    let shown = if text == "" { if e.running() { "En attente de la sortie…" } else { "Aucune sortie texte" } } else { text[..text.floor_char_boundary(std.num.min<u64>(text.len(), 16000))].clone() }
+    let marks: Vec<prose.Mark> = if out || text == "" { [prose.Mark { to: shown.len(), face: look.FACE_MENLO, ink: if out && e.status == "failed" { 0xf1a594ff } else { look.TEXT } }] } else { folio.paint(shown, if python(e) { "python" } else { "json" }) }
+    let longest: u64 = 0
+    for l in shown.lines() { longest = std.num.max<u64>(longest, prose.count(l)) }
+    let id = toile.name("cellule", o.id * 1000000 + j * 2 + (if out { 1 } else { 0 }))
+    tr.col(toile.Box { id, max_h: if e.wide { 360.0 } else { 152.0 }, scroll: true, bg: 0x0b0e12ff }) { mut tr =>
+        tr.row(toile.Box { id: id + 1, scroll_x: true, align: .Start }) { mut tr =>
+            tr.col(toile.Box { w: std.num.max<f32>(longest.to_f32() * 7.3 + 30.0, o.width - 30.0), px: 12.0, py: 12.0 }) { mut tr => tr.prose(shown, marks, [], toile.Type { size: 12.0, line: 19.0 }) }
+        }
+    }
+}
+
+test "les étapes voisines partagent une ligne, et le défilement s'accroche aux lignes" {
+    let t = Thread.new(false)
+    t.say("a", 1)
+    for k in 0..3u64 { let _ = t.take(.Call { id: "$k", title: "Python cell", code: "x" }, 2) }
+    let _ = t.take(.Text { id: "m", text: "ok" }, 3)
+    let _ = t.take(.Text { id: "m", text: " !" }, 3)
+    assert t.rows.len() == 3 && t.entries.len() == 5 && t.entries[4].text == "ok !"
+    for r in mut t.rows { r.h = 300.0 }
+    t.wheel(0.0 - 100.0, 400.0)
+    assert t.anchor is .Some(a) && a.0 == 1 && (a.1 - 100.0).abs() < 0.1
+    t.wheel(500.0, 400.0)
+    assert !t.away()
+    t.stop(.Success, 9_000_000_003, "11:09")
+    assert t.entries[4].finish is .Some(f) && f.actions == 3 && f.spent_ns == 9_000_000_002
+}
+
+test "la place laissée sous le dernier message suit la question ouverte" {
+    let t = Thread.new(false)
+    t.say("a", 1)
+    let _ = t.take(.Text { id: "m", text: "ok" }, 2)
+    for r in mut t.rows { r.h = 150.0 }
+    assert !prepare(mut t, Look { id: 0, width: t.width, room: 400.0 }).low
+    // Le fil dépasse la fenêtre de toute la question : il se cale en bas.
+    assert prepare(mut t, Look { id: 0, width: t.width, room: 400.0, foot: FOOT + 149.0 }).low && t.rows[1].h == 299.0
+    assert !prepare(mut t, Look { id: 0, width: t.width, room: 400.0 }).low && t.rows[1].h == 150.0
+}
+
+test "une question finale attend sa réponse" {
+    let t = Thread.new(false)
+    let _ = t.take(.Text { id: "m", text: "Voilà.\n\n```question\nLequel ?\n- A\n- B\n```" }, 1)
+    assert t.question() is .Some(q) && q.0 == "Lequel ?" && q.1.len() == 2
+    let _ = t.take(.Text { id: "m", text: "\n\nJe continue." }, 1)
+    assert t.question() is .None
+}

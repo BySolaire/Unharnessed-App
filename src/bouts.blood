@@ -1,0 +1,164 @@
+/// Les petites pièces communes à toute l'interface : boutons, bulles, touches, logos.
+namespace bouts
+
+pub fn px(v: f32) -> f32 { v }
+
+pub fn label(mut t: toile.Tree, text: str, size: f32 = 12.0, ink: u32 = 0x909091ff, b: toile.Box = toile.Box {}) {
+    t.text(text, toile.Type { size, ink }, b)
+}
+
+/// Un bouton carré et discret. Une encre de glace veut dire « actif ».
+pub fn tool(mut t: toile.Tree, icon: u32, hint: str, ink: u32, m: desk.Msg, side: f32 = 32.0, radius: f32 = 8.0, b: toile.Box = toile.Box {}) {
+    let on = ink == look.ICE
+    t.row(toile.Box { w: side, h: side, radius, justify: .Center, group: true, glide: 0x28313cff, ..b }) { mut t =>
+        t.on(m.clone())
+        if hint != "" { t.tip(hint) }
+        t.control(icon, 17.0, if on { 0xb5c1ceff } else { ink }, on)
+    }
+}
+
+/// Le même, pour une action ordinaire.
+pub fn action(mut t: toile.Tree, icon: u32, hint: str, m: desk.Msg, side: f32 = 32.0, radius: f32 = 8.0, b: toile.Box = toile.Box {}) {
+    tool(mut t, icon, hint, 0x8c8c91ff, m, side, radius, b)
+}
+
+/// Le bouton de la zone de rédaction et de la pastille.
+pub fn square(mut t: toile.Tree, icon: u32, hint: str, m: desk.Msg, b: toile.Box = toile.Box {}) {
+    t.row(toile.Box { w: 30.0, h: 30.0, radius: 9.0, justify: .Center, hover: 0xffffff14, ..b }) { mut t =>
+        t.on(m.clone())
+        if hint != "" { t.tip(hint) }
+        t.icon(icon, 17.0, look.SOFT)
+    }
+}
+
+@derive(Copy, Eq) pub enum Press { Plain, Off, Ready, Stop, Quiet }
+
+/// Le bouton principal. Il reste en place et change de couleur avec son rôle.
+pub fn press(mut t: toile.Tree, id: str, icon: u32, state: Press, hint: str, m: desk.Msg, b: toile.Box = toile.Box {}) {
+    let (fill, ink): (u32, u32) = match state {
+        .Plain => (0xffffff00, look.SOFT)
+        .Off => (0xffffff17, look.DIM)
+        .Ready => (0xf6f6f7ff, 0x161617ff)
+        .Stop => (0xe5484dff, 0xffffffff)
+        .Quiet => (0xe5484d00, 0xe5484dff)
+    }
+    let soft = state == .Plain || state == .Quiet
+    let key = toile.name(id)
+    t.row(toile.Box { w: 30.0, h: 30.0, radius: 9.0, justify: .Center, hover: if soft { 0xffffff17 } else { 0 }, fade_hover: if state == .Off || soft { -1.0 } else { 0.88 }, ..b }) { mut t =>
+        if state != .Off { t.on(m.clone()) }
+        if hint != "" { t.tip(hint) }
+        // Le fond passe de l'ancienne couleur à la nouvelle.
+        let r = t.keep.slide(key + 1, ((fill >> 24) & 255).to_f32(), 190.0)
+        let g = t.keep.slide(key + 2, ((fill >> 16) & 255).to_f32(), 190.0)
+        let c = t.keep.slide(key + 3, ((fill >> 8) & 255).to_f32(), 190.0)
+        let a = t.keep.slide(key + 4, (fill & 255).to_f32(), 190.0)
+        t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h: toile.FULL, radius: 9.0, bg: (byte(r) << 24) | (byte(g) << 16) | (byte(c) << 8) | byte(a) })
+        if state == .Stop || state == .Quiet { t.rect(toile.Box { w: 10.0, h: 10.0, radius: 2.5, bg: ink }) } else { t.icon(icon, 17.0, ink) }
+    }
+}
+priv fn byte(v: f32) -> u32 { std.num.clamp<f32>(v + 0.5, 0.0, 255.0).to_u32() }
+
+/// Une touche du clavier, dans les menus et les pages vides.
+pub fn keycap(mut t: toile.Tree, key: str, b: toile.Box = toile.Box {}) {
+    t.text(key, toile.Type { size: 11.0, face: look.MEDIUM, ink: 0xc0c1c6ff, line: 17.0 }, toile.Box { px: 5.0, radius: 5.0, bg: 0xffffff09, rim: 0xffffff16, ..b })
+}
+
+/// La surface d'un menu, avec un contour discret même au-dessus du fond animé.
+pub fn popover() -> toile.Box { toile.Box { radius: 14.0, rim: 0xffffff1c, bg: 0x202022ff, shadow: 2, block: true } }
+
+/// Le curseur d'un menu : il suit le pointeur comme les flèches.
+pub fn menu_cursor(mut t: toile.Tree, on: bool, radius: f32 = 7.0) {
+    let at = t.slide(1, if on { 1.0 } else { 0.0 }, 95.0)
+    if at > 0.0 { t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: toile.FULL, h: toile.FULL, radius, bg: look.RAISED_2, fade: at }) }
+}
+
+pub fn toggle(mut t: toile.Tree, on: bool, m: desk.Msg) {
+    t.row(toile.Box { w: 35.0, h: 20.0, radius: 10.0 }) { mut t =>
+        t.on(m.clone())
+        let at = t.slide(2, if on { 1.0 } else { 0.0 }, 180.0)
+        t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: 35.0, h: 20.0, radius: 10.0, bg: toile.blend(0x3c3c41ff, look.ICE, at) })
+        t.rect(toile.Box { abs: true, left: 3.0 + 15.0 * at, top: 3.0, w: 14.0, h: 14.0, radius: 7.0, bg: toile.blend(0xd7d7daff, 0x19323dff, at) })
+    }
+}
+
+/// Un bouton avec du texte.
+pub fn button(mut t: toile.Tree, text: str, m: desk.Msg, glide: u32 = 0x303034ff, ink: u32 = 0xececeeff, b: toile.Box = toile.Box {}) {
+    t.row(toile.Box { px: 12.0, py: 8.0, radius: 6.0, group: true, glide, ..b }) { mut t =>
+        t.on(m.clone())
+        t.text(text, toile.Type { size: 13.0, ink })
+    }
+}
+
+/// Un bouton avec une icône et du texte.
+pub fn icon_button(mut t: toile.Tree, text: str, icon: u32, tint: u32, m: desk.Msg, ink: u32 = 0xececeeff, b: toile.Box = toile.Box {}) {
+    t.row(toile.Box { px: 8.0, py: 8.0, gap: 4.0, radius: 6.0, group: true, glide: 0x303034ff, ..b }) { mut t =>
+        t.on(m.clone())
+        t.icon(icon, 14.0, tint)
+        t.text(text, toile.Type { size: 13.0, ink })
+    }
+}
+
+// --------------------------------------------------------------------------------------- Logos
+
+/// Un logo en couleurs quand il existe, à sa taille exacte.
+priv fn art(mut t: toile.Tree, slot: u32, k: marques.Mark, size: f32) {
+    let id = t.keep.art(.Brand(slot), size)
+    if id != 0 { t.picture(id, size, size) } else { t.icon(if icones.picture(k.icon) != 0 { icones.MCP } else { k.icon }, size, k.ink) }
+}
+
+pub fn small(mut t: toile.Tree, k: marques.Mark, size: f32, b: toile.Box = toile.Box {}) {
+    t.row(toile.Box { w: size, h: size, justify: .Center, ..b }) { mut t =>
+        let round = icones.picture(k.icon)
+        // Notre logo remplit sa boîte ; ceux des marques gardent une marge.
+        let side = if k.icon == icones.GLYPH { size * 0.78 } else { size }
+        let slot = if round != 0 { round } else { icones.vivid(k.icon) }
+        if slot != 0 { art(mut t, slot, k, side) } else { t.icon(k.icon, side, k.ink) }
+    }
+}
+
+/// Le logo dans une pastille ronde à ses couleurs.
+pub fn badge(mut t: toile.Tree, k: marques.Mark, size: f32, b: toile.Box = toile.Box {}) {
+    if icones.picture(k.icon) != 0 { small(mut t, k, size, b); return }
+    let (back, ink, slot) = icones.palette(k.icon)
+    let wide = k.icon == icones.VERCEL || k.icon == icones.XAI || k.icon == icones.ZAI || k.icon == icones.KIMI
+    let side = std.f32.round(size * (if wide { 0.59 } else { 0.68 }))
+    let front = marques.Mark { icon: k.icon, ink: (ink << 8) | 255 }
+    t.row(toile.Box { w: size, h: size, radius: size * 0.5, justify: .Center, bg: (back << 8) | 255, ..b }) { mut t =>
+        if slot != 0 { art(mut t, slot, front, side) } else { t.icon(front.icon, side, front.ink) }
+    }
+}
+
+/// Unharnessed : le U est la première lettre, jamais une icône à part.
+pub fn wordmark(mut t: toile.Tree, size: f32, b: toile.Box = toile.Box {}) {
+    let w = size * 5.4822
+    let h = std.f32.round(size * 1.41)
+    t.col(toile.Box { w, h, ..b }) { mut t =>
+        let top = (h - w) * 0.5
+        t.icon(icones.WORD_U, w, look.ICE, 0, toile.Box { abs: true, left: 0.0, top })
+        t.icon(icones.WORD_REST, w, look.TEXT, 0, toile.Box { abs: true, left: 0.0, top })
+    }
+}
+
+/// Une bulle d'aide, à côté du pointeur.
+pub fn tooltip(mut t: toile.Tree, text: str, x: f32, y: f32) needs { prose.Ruler } {
+    let w = std.num.min<f32>(t.keep.width(text, 12.0, 0) + 18.0, 430.0)
+    let lines = std.f32.ceil((t.keep.width(text, 12.0, 0) + 0.0) / 412.0)
+    let h = 17.0 * std.num.max<f32>(lines, 1.0) + 10.0
+    let left = if x + 1.0 + w > t.w { std.num.max<f32>(x - 1.0 - w, 4.0) } else { x + 1.0 }
+    let top = if y + 1.0 + h > t.h { y - 1.0 - h } else { y + 1.0 }
+    t.text(text, toile.Type { size: 12.0, ink: look.TEXT, line: 17.0, wrap: true }, toile.Box { abs: true, left, top, max_w: 430.0, px: 8.0, py: 4.0, radius: 7.0, rim: 0xffffff1c, bg: 0x28282bff, shadow: 1 })
+}
+
+test "un bouton caché apparaît dès que sa ligne est survolée" {
+    provide { prose.Ruler.Even } {
+        let t = toile.Tree {}
+        t.begin(0, 200.0, 40.0)
+        t.row(toile.Box { w: 200.0, h: 40.0, group: true }) { mut t => tool(mut t, icones.PLUS, "", look.DIM, .Nothing, 26.0, 7.0, toile.Box { abs: true, right: 0.0, top: 0.0, fade: 0.0, fade_hover: 1.0 }) }
+        t.settle()
+        t.paint() { _code, _z, mut _k, mut _b => }
+        assert t.brush.ops.len() == 0
+        let _ = t.point(10.0, 10.0)
+        t.paint() { _code, _z, mut _k, mut _b => }
+        assert t.brush.ops.len() > 0
+    }
+}

@@ -1,0 +1,63 @@
+namespace pipe
+
+/// Lit jusqu'à la fin du processus, sans dépasser deux secondes.
+priv fn drain(mut l: Link, mut out: Vec<str>) needs { std.os.FdAtSys, std.sys.Clock } {
+    for _ in 0..400u64 {
+        let open = l.pump()
+        l.each { line => out.push(std.text.from_utf8_lossy(line)) }
+        if !open { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "un échange par lignes, puis la fin du processus" {
+    provide { std.os.Libc, std.sys.ProcSys, std.os.FdAtSys, std.sys.Clock.Live } {
+        let l = Link.open("/bin/cat", [], "/", [])?
+        l.send(b"{\"a\":1}\n\n{\"b\":")
+        std.sys.Clock.sleep(std.time.millis(60))
+        let got: Vec<str> = []
+        assert l.pump()
+        l.each { line => got.push(std.text.from_utf8_lossy(line)) }
+        assert got == ["{\"a\":1}"]
+        l.send(b"2}\n")
+        std.sys.Clock.sleep(std.time.millis(60))
+        assert l.pump()
+        l.each { line => got.push(std.text.from_utf8_lossy(line)) }
+        assert got.len() == 2 && got[1] == "{\"b\":2}"
+        l.close()
+        assert !l.is_open() && !l.pump()
+    }
+}
+
+test "le dossier et l'environnement sont ceux demandés" {
+    provide { std.os.Libc, std.sys.ProcSys, std.os.FdAtSys, std.sys.Clock.Live } {
+        let l = Link.open("/bin/sh", ["-c", "pwd; echo \"$$NOM\"; env | wc -l | tr -d ' '"], "/usr", ["NOM=été", "PATH=/usr/bin:/bin"])?
+        let got: Vec<str> = []
+        drain(mut l, mut got)
+        assert got.len() == 3 && got[0] == "/usr" && got[1] == "été"
+        l.close()
+    }
+}
+
+test "un gros envoi ne bloque jamais, même si l'enfant ne lit pas encore" {
+    provide { std.os.Libc, std.sys.ProcSys, std.os.FdAtSys, std.sys.Clock.Live } {
+        let l = Link.open("/bin/sh", ["-c", "sleep 0.2; wc -c | tr -d ' '"], "/", ["PATH=/usr/bin:/bin"])?
+        let big = std.bytes.Bytes.zeroed(400_000)
+        l.send(big.view_of())
+        assert l.behind()
+        for _ in 0..200u64 {
+            l.flush()
+            if !l.behind() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert !l.behind()
+        l.close()
+    }
+}
+
+test "un programme absent est une erreur, pas un arrêt" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let failed = try Link.open("/nulle/part", [], "/", [])
+        assert failed is .Err(e) && e.code == std.os.ENOENT
+    }
+}

@@ -1,0 +1,109 @@
+/// Où est le CLI, et dans quel environnement le lancer.
+namespace engine
+
+/// `own` : le CLI fourni par une application Perso, avec son propre Python.
+pub struct Cli { pub path: str, pub own: bool }
+
+const PERSO: str = "/Applications/Unharnessed Perso.app/Contents/Resources/engine/cli/unharnessed"
+
+fn runs(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (st.mode & 0x49) != 0
+}
+
+/// Le CLI choisi à la main, s'il y en a un.
+priv fn saved(dir: str) -> str needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$dir/desktop-cli.json", 8192)
+    if raw is .Some(b) { std.json.decode<str>(std.text.from_utf8_lossy(b.view_of())) ?? "" } else { "" }
+}
+pub fn chosen(dir: str) -> bool needs { std.sys.Fs } { saved(dir) != "" }
+pub fn forget(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("$dir/desktop-cli.json") }
+pub fn named(path: str) -> bool needs { std.sys.Fs } { (std.path.file_name(path) ?? "") == "unharnessed" && runs(path) }
+pub fn remember(dir: str, path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/desktop-cli.json", std.json.encode(path))? }) is .Ok(_) }
+
+/// Dans l'ordre : `UNHARNESSED_BIN`, le CLI choisi à la main, le moteur de cette application, celui de
+/// Perso, puis une installation habituelle.
+pub fn find(dir: str = "") -> Option<Cli> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("UNHARNESSED_BIN") is .Some(path) {
+        let own = path == PERSO
+        return if runs(path) { .Some(Cli { path, own }) } else { .None }
+    }
+    let wanted = if dir != "" { saved(dir) } else { "" }
+    if wanted != "" && runs(wanted) { let own = wanted == PERSO; return .Some(Cli { path: wanted, own }) }
+    let me = std.sys.Process.self_path() ?? ""
+    let inside = std.path.normalize(std.path.join(std.path.parent(me) ?? "/", "../Resources/engine/cli/unharnessed"))
+    if runs(inside) { return .Some(Cli { path: inside, own: true }) }
+    if runs(PERSO) { return .Some(Cli { path: PERSO, own: true }) }
+    // Jamais un autre CLI de cet ordinateur que celui qui a été choisi.
+    if wanted != "" { return .None }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    for dir in ["$home/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        let path = "$dir/unharnessed"
+        if runs(path) { return .Some(Cli { path, own: false }) }
+    }
+    .None
+}
+
+/// Le PATH du terminal d'abord : une application ouverte depuis le Finder n'en a presque pas.
+pub fn paths(home: str, shell: str, own: str) -> str {
+    let out: Vec<str> = []
+    for list in ["$home/.local/bin:/opt/homebrew/bin:/usr/local/bin", shell.clone(), own.clone()] {
+        for p in list.split(":") { if p != "" && !out.contains(p) { out.push(p.clone()) } }
+    }
+    std.text.join(out, ":")
+}
+
+/// L'environnement du CLI. Un CLI reconstruit le Python de toute autre version, même en cours
+/// d'usage : celui d'une application garde donc le sien, comme dans la version Rust.
+pub fn environment(vars: [(str, str)], cli: Cli, shell: str) -> Vec<str> {
+    let home = ""
+    let path = ""
+    let venv = false
+    let cache = false
+    let out: Vec<str> = []
+    for (k, v) in vars {
+        if k == "HOME" { home = v.clone() }
+        if k == "PATH" { path = v.clone(); continue }
+        // Propre au processus Python d'un autre agent.
+        if k == "UNHARNESSED_KERNEL_OWNER_PID" { continue }
+        if cli.own && k == "UNHARNESSED_PACKAGE_DIR" { continue }
+        if k == "UNHARNESSED_KERNEL_VENV" { venv = true }
+        if k == "PYTHONPYCACHEPREFIX" { cache = true }
+        out.push("$k=$v")
+    }
+    out.push("PATH=${paths(home, shell, path)}")
+    if cli.own && !venv { out.push("UNHARNESSED_KERNEL_VENV=$home/.unharnessed/perso/kernel-venv") }
+    if cli.own && !cache { out.push("PYTHONPYCACHEPREFIX=$home/.unharnessed/perso/pycache") }
+    out
+}
+
+const MARK: str = "__uh_path__"
+
+/// La commande qui demande son PATH au terminal de l'utilisateur.
+pub fn shell_question() -> Vec<str> { ["-ilc", "printf '$MARK%s$MARK' \"$$PATH\""] }
+
+/// Le PATH, une fois les deux repères arrivés.
+pub fn shell_answer(said: str) -> Option<str> {
+    let parts = said.split(MARK)
+    if parts.len() < 3 || !parts[1].contains("/") { return .None }
+    .Some(parts[1].clone())
+}
+
+test "le terminal répond entre deux repères, malgré un accueil bavard" {
+    assert shell_answer("Bonjour !\n__uh_path__/a:/b__uh_path__") == .Some("/a:/b")
+    assert shell_answer("__uh_path__/a:/b") is .None
+    assert shell_question()[1] == "printf '__uh_path__%s__uh_path__' \"$$PATH\""
+}
+
+test "le Python de l'application est isolé, sans écraser un choix existant" {
+    let cli = Cli { path: "/x", own: true }
+    let vars = [("HOME", "/h"), ("PATH", "/bin:/b"), ("UNHARNESSED_KERNEL_OWNER_PID", "1"), ("LANG", "fr")]
+    let env = environment(vars, cli, "/b:/c")
+    assert env.contains("LANG=fr") && env.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/perso/kernel-venv")
+    assert env.contains("PATH=/h/.local/bin:/opt/homebrew/bin:/usr/local/bin:/b:/c:/bin")
+    assert !env.any({ e => e.starts_with("UNHARNESSED_KERNEL_OWNER_PID") })
+    let kept = environment([("HOME", "/h"), ("UNHARNESSED_KERNEL_VENV", "/mien")], cli, "")
+    assert kept.contains("UNHARNESSED_KERNEL_VENV=/mien") && !kept.contains("UNHARNESSED_KERNEL_VENV=/h/.unharnessed/perso/kernel-venv")
+    let other = environment([("HOME", "/h")], Cli { path: "/x", own: false }, "")
+    assert !other.any({ e => e.starts_with("UNHARNESSED_KERNEL_VENV") })
+}

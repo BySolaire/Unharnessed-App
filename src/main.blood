@@ -1,0 +1,120 @@
+/// Unharnessed en Blood : la fenêtre, ses polices, et la boucle qui relie tout.
+namespace uh
+
+const NAME: str = "Unharnessed Blood"
+
+/// Le dossier des fichiers livrés avec l'application, ou celui du projet pendant le développement.
+fn assets() -> str needs { std.sys.Fs, std.sys.Process } {
+    let me = std.path.parent(std.sys.Process.self_path() ?? "/") ?? "/"
+    for dir in ["$me/../Resources", "$me/assets", "$me/../assets"] {
+        let path = std.path.normalize(dir)
+        if std.sys.Fs.exists("$path/Icones.otf") ?? false { return path }
+    }
+    "assets"
+}
+
+fn fonts(dir: str) -> Vec<(u8, str)> {
+    [(look.FACE_BRAND, "$dir/Medium.ttf"), (look.FACE_ITALIC, "HelveticaNeue-Italic"), (look.FACE_ICONS, "$dir/Icones.otf"), (look.FACE_MENLO, "Menlo-Regular")]
+}
+
+fn run(mut d: desk.Desk, dir: str) needs { desk.World } {
+    let r = ui.app.Runner.open<u64, desk.Post>()
+    defer r.close()
+    for (face, spec) in fonts(dir) { r.font(face, spec) }
+    for step in (std.sys.Env.var("UH_BLOOD_DEMO") ?? "").split(";") { if step.trim() != "" { d.script.push(step.trim()) } }
+    while r.next(mut d, { s, mut sh => veille.watch(s, mut sh) }, { win, s, mut v => vue.draw(s.brush(win), win, mut v) }, { mut s, move p, mut c => s.deliver(move p, mut c) }) {
+        let back = d.here
+        for win in d.windows() {
+            d.enter(win)
+            let host = r.window_handle(win)
+            if host != d.host {
+                // Première image : les vraies mesures remplacent l'estimation.
+                d.host = host
+                d.live = true
+                d.free = std.sys.Env.var("UH_BLOOD_SEUL") is .None
+                d.tree.keep.still = (natif.Mac.wishes() & 1) != 0
+                d.tree.keep.forget()
+                if r.window(win) is .Some(info) && info.w > 0.0 { d.info = info }
+                provide { prose.Ruler.Host(host) } { d.arrange() }
+                let _ = r.send(mut d, win, desk.Post { win, m: .Awake }, { mut s, move p, mut c => s.deliver(move p, mut c) })
+                r.invalidate(win)
+            }
+            if d.tree.keep.photos.hungry {
+                let got = false
+                let _ = r.with_window(win) { mut w => got = d.tree.keep.photos.serve(mut w, dir) }
+                if got { provide { prose.Ruler.Host(host) } { d.arrange() }; r.invalidate(win) }
+            }
+            // Le verre suit l'onglet actif ; l'interface lui laisse sa place dès qu'il est posé.
+            if !d.mat && d.pane() is .Some(z) {
+                let ok = natif.glass(host, "$dir/Origine.png", d.tree.keep.still, z)
+                if ok != d.glass { d.glass = ok; provide { prose.Ruler.Host(host) } { d.arrange() }; r.invalidate(win) }
+            }
+            let _ = r.with_window(win) { mut w =>
+                let _ = w.set_cursor(d.tree.cursor())
+                let _ = w.set_ime_cursor(ui.ImeCursor.at(d.caret(), 0, 0))
+            }
+        }
+        d.enter(back)
+        natif.Mac.dress(22.0, 23.0)
+        let fallen = natif.drops()
+        if fallen.len() > 0 { d.dropped(fallen); provide { prose.Ruler.Host(d.host) } { d.arrange() }; r.invalidate(d.here) }
+    }
+}
+
+/// Rejoue des gestes sans fenêtre et garde l'image finale : `--capture sortie.png 1200x790 "gestes"`.
+fn capture(mut d: desk.Desk, dir: str, path: str, size: str, script: str) -> u8 needs { desk.World } {
+    let parts = size.split("x")
+    let w = (std.num.parse_f64(parts[0]) ?? 1200.0).to_f32()
+    let h = if parts.len() > 1 { (std.num.parse_f64(parts[1]) ?? 790.0).to_f32() } else { 790.0 }
+    let sh = ui.Window.open(w, h, "Capture", .Dark, .Headless {})
+    defer sh.close()
+    if !sh.is_open() { return 2 }
+    for (face, spec) in fonts(dir) { let _ = sh.font(face, spec, 0) }
+    d.host = sh.host_handle()
+    d.tree.keep.forget()
+    d.info = ui.WindowInfo { w, h, scale: 2.0, focused: true }
+    provide { prose.Ruler.Host(d.host) } { d.arrange() }
+    let cmds = ui.Cmds.new<desk.Post>()
+    let s = ui.Scene.open<desk.Post>(2048, w, h)
+    for line in script.split(";") {
+        scene.play(mut d, line.trim(), mut cmds)
+        // Chaque état passe aussi par le peintre, comme dans une vraie fenêtre.
+        if d.tree.keep.photos.hungry { let _ = d.tree.keep.photos.serve(mut sh, dir) }
+        s.invalidate()
+        let _ = s.step_host_with(d, mut sh) { t, mut v => vue.draw(t.tree.brush, 1, mut v) }
+    }
+    for _ in 0..3u64 {
+        if d.tree.keep.photos.hungry { let _ = d.tree.keep.photos.serve(mut sh, dir) }
+        d.on(.Frame, mut cmds)
+    }
+    for _ in 0..3u64 {
+        s.invalidate()
+        let kind = s.step_host_with(d, mut sh) { t, mut v => vue.draw(t.tree.brush, 1, mut v) }
+        let _ = sh.flush_offscreen(s.slab.v.decl.bytes.view_of(), kind, false)
+    }
+    if sh.screenshot(path) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { desk.World, std.sys.SystemStdio, ui.desktop.DesktopSys } {
+        std.sys.Process.ignore_sigpipe()
+        let words = std.os.args()
+        if words.len() >= 4 && words[0] == "--jetons" {
+            let zone: i64 = if words[3].starts_with("-") { 0 - (std.num.parse_u64(words[3][1..]) ?? 0).to_i64() } else { (std.num.parse_u64(words[3]) ?? 0).to_i64() }
+            let _ = try std.sys.Stdio.write_out(std.json.encode(compte.count(words[1], std.num.parse_u64(words[2]) ?? 0, zone)))
+            return 0
+        }
+        if words.len() >= 3 && words[0] == "--logos" { blason.run(words[1], words[2], words.slice(3, words.len())); return 0 }
+        if words.len() >= 1 && words[0] == "--pr" { ouvrier.run(); return 0 }
+        let d = desk.Desk.new()
+        let dir = assets()
+        d.assets = dir.clone()
+        d.start()
+        if words.len() >= 2 && words[0] == "--capture" {
+            return capture(mut d, dir, words[1], if words.len() > 2 { words[2] } else { "1200x790" }, if words.len() > 3 { words[3] } else { "" })
+        }
+        natif.journal("${d.dir}/journal.txt", palette.VERSION)
+        run(mut d, dir)
+        0
+    }
+}

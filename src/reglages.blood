@@ -1,0 +1,652 @@
+/// Les réglages : ceux du CLI, demandés par la même liaison que les agents, et ceux de
+/// l'application. Aucune clé ne passe par ici plus longtemps que le temps de la transmettre.
+namespace reglages
+
+@derive(Copy, Eq) pub enum Page { General, Providers, Models, Mcp, Skills, Agents, Look, Keys }
+pub const PAGES: [Page; 8] = [.General, .Providers, .Models, .Mcp, .Skills, .Agents, .Look, .Keys]
+
+pub fn Page.info(p: Page) -> (str, u32, str, str) {
+    match p {
+        .General => ("Général", icones.ADJUST, "Comportement du CLI pour tous les projets.", "settings/get")
+        .Providers => ("Fournisseurs", icones.ACCOUNTS, "Comptes, abonnements et clés gérés par le CLI.", "providers/list")
+        .Models => ("Modèles", icones.MODEL7, "Le CLI mémorise aussi le modèle et l’effort pour les prochaines sessions.", "settings/get")
+        .Mcp => ("Serveurs MCP", icones.MCP, "Connexions et catalogue du CLI · actifs au prochain démarrage.", "mcp/list")
+        .Skills => ("Skills", icones.SKILL7, "Les changements s’appliquent au lancement d’un nouvel agent.", "skills/list")
+        .Agents => ("Rôles", icones.LAYERS, "Des agents Unharnessed avec leur modèle et leurs consignes, appelés avec @.", "")
+        .Look => ("Apparence", icones.IMAGE, "Couleurs et confort de lecture. Les changements sont immédiats.", "")
+        .Keys => ("Raccourcis", icones.COMMAND_KEY, "Clique sur un raccourci, puis tape le nouveau. Échap annule.", "")
+    }
+}
+/// Ce que l'on cherche, au-delà du titre.
+priv fn Page.words(p: Page) -> str {
+    match p {
+        .General => "compaction contexte budget tentatives reprise images limite", .Providers => "claude gpt gemini grok cle api abonnement connexion", .Models => "effort reflexion auxiliaire image"
+        .Mcp => "serveur outils connexion", .Skills => "competences", .Agents => "architecte codeur relecteur consignes", .Look => "theme couleur accent fond texte taille largeur verre animation", .Keys => "clavier touches"
+    }
+}
+priv fn index_of(p: Page) -> u64 { for k in 0..8u64 { if PAGES[k] == p { return k } }; 0 }
+
+const FLAGS: [(str, str, str, u32); 6] = [
+    ("compaction.enabled", "Compacter le contexte", "Résumer les messages anciens quand le contexte se remplit.", 0),
+    ("retry.enabled", "Réessayer après une erreur", "Relancer les requêtes en cas d’erreur temporaire.", 1),
+    ("retry.failover.enabled", "Fournisseur de secours", "Permettre au CLI de basculer si le fournisseur échoue.", 2),
+    ("retry.provider.waitForUsage.pauseUntilReset", "Attendre le retour du quota", "Suspendre les requêtes jusqu’au renouvellement du quota.", 3),
+    ("images.autoResize", "Redimensionner les images", "Réduire les grandes images avant leur envoi.", 4),
+    ("images.blockImages", "Bloquer les images", "Ne pas transmettre d’images au modèle.", 5),
+]
+const COUNTS: [(str, str, u64, u64); 4] = [
+    ("compaction.reserveTokens", "Réserve de tokens", 1024, 2000000), ("compaction.keepRecentTokens", "Tokens récents conservés", 1000, 2000000)
+    ("retry.maxRetries", "Nombre de tentatives", 1, 100), ("retry.baseDelayMs", "Délai initial (ms)", 250, 3600000),
+]
+
+priv fn sign(key: str) -> u32 {
+    match key {
+        "compaction.enabled" => icones.LAYERS, "retry.enabled" => icones.REFRESH6, "retry.failover.enabled" => icones.SWAP, "images.autoResize" => icones.IMAGE, "images.blockImages" => icones.BLOCK
+        "compaction.reserveTokens" => icones.CHIP, "compaction.keepRecentTokens" => icones.HISTORY, "retry.maxRetries" => icones.HASH, _ => icones.CLOCK
+    }
+}
+
+/// Un fournisseur, un serveur ou une skill.
+pub struct Item {
+    pub id: str, pub name: str, pub detail: str = "", pub browser: bool = false, pub on: bool = false, pub removable: bool = false, pub warning: str = "", pub local: bool = false, pub models: u64 = 0
+    pub source: str = "", pub status: str = "", pub sign_in: bool = false, pub signed: bool = false, pub paste: bool = false, pub path: str = "", pub active: bool = false, pub place: str = ""
+}
+
+/// Ce que le CLI a répondu pour la page en cours. Les valeurs restent du JSON.
+pub struct Data { pub values: Vec<(str, str)> = [], pub defaults: Vec<(str, str)> = [], pub restart: Vec<str> = [], pub all: bool = false, pub items: Vec<Item> = [], pub issues: u64 = 0 }
+
+pub fn read(method: str, r: std.json.Value) -> Option<Data> {
+    let d = Data {}
+    if r.get_view("restart") is .Some(x) { d.all = x.as_bool() ?? false; for i in 0..x.len() { if x.at_view(i) is .Some(k) { d.restart.push(k.as_str() ?? "") } } }
+    if method.starts_with("settings/") {
+        for (group, list) in [("values", 0u8), ("defaults", 1u8)] {
+            let v = r.get_view(group)?
+            let keys: Vec<str> = ["auxiliaryModel", "imageModel"]
+            for f in FLAGS { keys.push(f.0.clone()) }
+            for c in COUNTS { keys.push(c.0.clone()) }
+            for k in keys { let raw = if v.get_view(k) is .Some(x) { x.encode() } else { "null" }; let one = (k.clone(), raw); if list == 0 { d.values.push(one) } else { d.defaults.push(one) } }
+        }
+        return .Some(d)
+    }
+    let kind = if method.starts_with("skills/") { "skills" } else if method.starts_with("mcp/") { "servers" } else { "providers" }
+    let list = r.get_view(kind)?
+    if r.get_view("problems") is .Some(p) { d.issues = p.len() }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let id = acp.text_at(v, ["id"])
+        let name = acp.text_at(v, ["label"])
+        if name == "" { name = acp.text_at(v, ["name"]) }
+        if name == "" { name = if id == "" { "Sans nom" } else { id.clone() } }
+        let one = Item { id, name, detail: acp.text_at(v, ["description"]), warning: acp.text_at(v, ["warning"]), source: acp.text_at(v, ["source"]), status: acp.text_at(v, ["status"]), path: acp.text_at(v, ["path"]), place: acp.text_at(v, ["location"]) }
+        if kind == "providers" {
+            one.browser = acp.text_at(v, ["login"]) == "browser"
+            one.on = acp.true_at(v, ["connected"])
+            one.removable = acp.true_at(v, ["removable"])
+            if v.get_view("local") is .Some(l) && l.get_view("models") is .Some(m) { one.local = true; one.models = m.len() }
+        } else if kind == "servers" {
+            one.sign_in = acp.true_at(v, ["signIn"])
+            one.signed = acp.true_at(v, ["signedIn"])
+            one.paste = v.get_view("token") is .Some(t) && t.as_str() is .Some(_)
+            one.on = one.signed || one.status == "connected"
+        } else { one.on = acp.true_at(v, ["enabled"]); one.active = acp.true_at(v, ["active"]) }
+        d.items.push(move one)
+    }
+    if kind == "providers" { d.items.sort_by { a, b => b.on.cmp(a.on) } }
+    .Some(d)
+}
+
+pub fn Data.own(d: Data, key: str) -> str { for (k, v) in d.values { if k == key { return v.clone() } }; "null" }
+pub fn Data.get(d: Data, key: str) -> str { let v = d.own(key); if v != "null" { return v }; for (k, v) in d.defaults { if k == key { return v.clone() } }; "null" }
+
+/// Une action qui touche à un accès : montrée, puis confirmée.
+pub struct Intent { pub method: str, pub id: str, pub label: str, pub warning: str = "" }
+/// Ce que dit le CLI pendant une connexion.
+pub struct Login { pub url: bool = false, pub info: str = "", pub prompt: Option<u64> = .None, pub team: bool = false, pub ask: str = "", pub optional: bool = false, pub teams: Vec<(str, str)> = [], pub cancelled: bool = false }
+/// Un rôle en cours d'écriture. `index` : lequel, ou rien pour un nouveau.
+pub struct Form { pub index: Option<u64>, pub name: draft.Draft, pub text: draft.Draft, pub model: str, pub read: bool }
+
+pub struct Panel {
+    /// La liste des pages, avant d'en choisir une.
+    pub index: bool = true
+    pub page: Page = .General
+    pub query: draft.Draft
+    pub data: Option<Data> = .None
+    /// Fil dont l'agent répond, ou rien : un agent à part.
+    pub source: Option<u64> = .None
+    pub client: rpc.Client
+    /// La demande en cours, depuis quand, et si son effet attend un nouvel agent.
+    pub asked: str = ""
+    pub since: u64 = 0
+    pub limit_ns: u64 = 40_000_000_000
+    pub later: bool = false
+    pub extra: bool = false
+    pub confirm: Option<Intent> = .None
+    pub login: Option<Login> = .None
+    pub note: str = ""
+    pub bad: bool = false
+    pub skill: Option<(draft.Draft, draft.Draft)> = .None
+    pub role: Option<Form> = .None
+    pub recording: str = ""
+    pub scope: u64 = 0
+    pub most: u64 = 60
+    /// Un accès a changé : les autres agents doivent relire leurs comptes.
+    pub changed: bool = false
+    pub direct: bool = false
+    pub linked: bool = false
+    pub choice: Option<(str, str)> = .None
+}
+
+/// Une écriture est en cours : rien d'autre ne doit partir.
+pub fn Panel.editing(p: Panel) -> bool { p.asked != "" && !(p.asked == "settings/get" || p.asked == "providers/list" || p.asked == "mcp/list" || p.asked == "skills/list" || p.asked == "providers/reload") }
+
+pub enum Act {
+    Index
+    Go(Page)
+    Reload
+    Set { key: str, value: str }
+    Ask(Intent)
+    Confirm
+    Abort
+    Open
+    Team(Option<str>)
+    Scope(u64)
+    More
+    Clear(bool)
+    Effort(str)
+    Model(str)
+    Skill { path: str, on: bool }
+    NewSkill
+    MakeSkill
+    Role(Option<u64>)
+    RoleModel(str)
+    RoleRead
+    SaveRole
+    DropRole(u64)
+    ResetRoles
+    Accent(str)
+    Base(str)
+    Size(str)
+    Width(str)
+    PlainLook
+    Record(str)
+    Forget(str)
+    Suggest
+    Alerts
+}
+
+pub const QUERY: u32 = 30
+pub const NAME: u32 = 31
+pub const DETAIL: u32 = 32
+pub const TEXT: u32 = 33
+pub const LIST: u64 = 0x7265676c6167
+
+const GREEN: u32 = 0x94dab8ff
+const AMBER: u32 = 0xf0bc8fff
+
+pub fn valid_skill(name: str, detail: str) -> bool {
+    if name == "" || name.len() > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") || detail == "" || prose.count(detail) > 1024 || detail.contains("\n") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+
+// --------------------------------------------------------------------------------------- Pièces
+
+priv fn go(a: Act) -> desk.Msg { .Prefs(a.clone()) }
+priv fn tile(mut t: toile.Tree, h: f32, body: |mut toile.Tree| -> ()) { t.row(toile.Box { min_h: h, py: if h < 50.0 { 6.0 } else { 10.0 }, px: 4.0, gap: 12.0, rim_b: 0xffffff0f }) { mut t => body(mut t) } }
+priv fn heading(mut t: toile.Tree, text: str) { bouts.label(mut t, text, 13.0, 0xb9b9bfff, toile.Box { mt: 16.0, mb: 4.0 }) }
+priv fn desc(mut t: toile.Tree, name: str, detail: str) {
+    t.col(toile.Box { flex: 1.0, gap: 2.0 }) { mut t =>
+        t.text(name, toile.Type { size: 14.0, line: 20.0, wrap: true })
+        if detail != "" { t.text(detail, toile.Type { size: 12.5, line: 18.0, ink: look.DIM, wrap: true }) }
+    }
+}
+priv fn pill(mut t: toile.Tree, text: str, ink: u32) { t.text(text, toile.Type { size: 11.5, ink }, toile.Box { bg: (ink & 0xffffff00) | 22, radius: 12.5, px: 8.0, py: 3.0 }) }
+priv fn primary(mut t: toile.Tree, text: str, m: desk.Msg) { bouts.button(mut t, text, m, 0x303034ff, look.ICE, toile.Box { bg: look.RAISED_2 }) }
+priv fn reset(mut t: toile.Tree, key: str) { bouts.action(mut t, icones.REFRESH6, "Rétablir la valeur par défaut", go(.Set { key: key.clone(), value: "null" })) }
+priv fn field(mut t: toile.Tree, hole: u32, h: f32, b: toile.Box = toile.Box {}) { t.row(toile.Box { bg: 0x202023ff, radius: 6.0, px: 8.0, min_h: h, align: .Stretch, w: toile.FULL, ..b }) { mut t => t.hole(hole, toile.Box { id: hole.to_u64(), flex: 1.0, h, cursor: .Text }) } }
+priv fn chip(mut t: toile.Tree, text: str, on: bool, m: desk.Msg, body: |mut toile.Tree| -> ()) {
+    t.row(toile.Box { gap: 8.0, h: 32.0, px: 12.0, radius: 8.0, rim: if on { look.ICE } else { 0xffffff14 }, hover: 0xffffff0a }) { mut t =>
+        t.on(m.clone())
+        t.text(text, toile.Type { size: 13.0, ink: if on { look.TEXT } else { 0xc3c3c9ff } })
+        body(mut t)
+    }
+}
+/// Des éléments côte à côte, sur autant de lignes qu'il faut. La largeur de chacun est connue.
+priv fn wrap(mut t: toile.Tree, room: f32, widths: Vec<f32>, one: |u64, mut toile.Tree| -> ()) {
+    let k: u64 = 0
+    t.col(toile.Box { gap: 8.0 }) { mut t =>
+        while k < widths.len() {
+            let from = k
+            let used: f32 = 0.0
+            while k < widths.len() && (k == from || used + 8.0 + widths[k] <= room) { used += widths[k] + (if k > from { 8.0 } else { 0.0 }); k += 1 }
+            t.row(toile.Box { gap: 8.0 }) { mut t => for n in from..k { one(n, mut t) } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------- Fenêtre
+
+pub fn view(d: desk.Desk, p: Panel, rail: f32, left: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let side = !d.solo && d.info.w > 980.0
+    t.row(toile.Box { h: 48.0, pl: rail + (if side { left + 16.0 } else { 46.0 }), pr: 10.0, gap: 4.0 }) { mut t =>
+        if !p.index { bouts.action(mut t, icones.BACK, "Tous les réglages", go(.Index)) }
+        t.text("Réglages", toile.Type { size: 13.5 }, toile.Box { px: 8.0 })
+        t.col(toile.Box { flex: 1.0, h: toile.FULL }) { mut t => t.on_down(.Grab) }
+        bouts.action(mut t, icones.CLOSE, "Fermer les réglages  Échap", .Settings)
+    }
+    t.row(toile.Box { flex: 1.0, w: toile.FULL, align: .Start }) { mut t =>
+        if !d.solo { cadre.strip(d, rail, mut t) }
+        if side { t.col(toile.Box { w: left + 16.0, h: toile.FULL, clip: true }) { mut t => cote.view(d, left, mut t) } }
+        t.col(toile.Box { flex: 1.0, h: toile.FULL, pr: 8.0, pb: 8.0 }) { mut t =>
+            t.row(toile.Box { flex: 1.0, w: toile.FULL, justify: .Center, align: .Stretch, radius: 16.0, bg: look.BG, clip: true }) { mut t =>
+                t.col(toile.Box { id: toile.name(if p.index { "reglages-liste" } else { "reglages-page" }), max_w: if p.index { 640.0 } else { 796.0 }, flex: 1.0, px: 24.0, pt: if p.index { 26.0 } else { 31.0 }, pb: 24.0, gap: if p.index { 14.0 } else { 16.0 }, rise: 6.0, rise_ms: 170.0 }) { mut t => if p.index { index(p, mut t) } else { page(d, p, d.page.width - 48.0, mut t) } }
+            }
+        }
+    }
+}
+
+/// La première page que montre la recherche.
+pub fn first(p: Panel) -> Page {
+    let q = cherche.fold(p.query.text.trim())
+    for k in PAGES { let (name, _, about, _) = k.info(); let text = cherche.fold("$name $about ${k.words()}"); if q.split(" ").all({ w => text.contains(w) }) { return k } }
+    .General
+}
+
+priv fn index(p: Panel, mut t: toile.Tree) {
+    t.row(toile.Box { h: 40.0, px: 12.0, gap: 8.0, radius: 11.0, bg: 0xffffff0b }) { mut t => t.icon(icones.SEARCH, 16.0, look.DIM); t.hole(QUERY, toile.Box { flex: 1.0, h: 30.0, cursor: .Text }) }
+    let q = cherche.fold(p.query.text.trim())
+    let none = true
+    t.col(toile.Box { gap: 2.0 }) { mut t =>
+        for k in 0..8u64 {
+            let (name, icon, about, _) = PAGES[k].info()
+            let text = cherche.fold("$name $about ${PAGES[k].words()}")
+            if !q.split(" ").all({ w => text.contains(w) }) { continue }
+            none = false
+            t.row(toile.Box { id: toile.name("section", k), h: 40.0, px: 10.0, gap: 12.0, radius: 9.0, group: true, hover: 0xffffff0b, rise: 7.0, rise_ms: 150.0 + k.to_f32() * 22.0 }) { mut t =>
+                t.on(go(.Go(PAGES[k])))
+                t.control(icon, 17.0, look.SOFT)
+                t.text(name, toile.Type { size: 14.0 })
+                t.text(about, toile.Type { size: 12.0, ink: look.DIM, cut: true, at: 1.0 }, toile.Box { flex: 1.0 })
+                bouts.keycap(mut t, "⌘${k + 1}")
+            }
+        }
+    }
+    if none { bouts.label(mut t, "Aucun réglage trouvé", 12.0, look.DIM, toile.Box { px: 12.0 }) }
+}
+
+priv fn page(d: desk.Desk, p: Panel, room: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let (name, _, about, method) = p.page.info()
+    let w = std.num.min<f32>(room, 748.0)
+    let busy = p.asked != ""
+    let local = method == ""
+    t.row(toile.Box { gap: 12.0 }) { mut t =>
+        t.col(toile.Box { flex: 1.0, gap: 4.0 }) { mut t => t.text(name, toile.Type { size: 24.0, line: 31.0 }); t.text(about, toile.Type { size: 13.0, line: 19.0, ink: look.DIM, wrap: true }) }
+        if !busy && p.confirm is .None && p.skill is .None && !local { bouts.action(mut t, icones.REFRESH6, "Actualiser", go(.Reload)) }
+    }
+    if p.source is .Some(i) && i < d.chats.len() && d.chats[i].gate is .Some(_) { t.row(toile.Box {}) { mut t => pill(mut t, "L’agent attend ton accord · retourne à la conversation.", AMBER) } }
+    if p.note != "" { t.text(p.note, toile.Type { size: 12.0, ink: if p.bad { AMBER } else { GREEN }, wrap: true }, toile.Box { px: 8.0, py: 8.0, bg: 0x192028ff, radius: 6.0 }) }
+    if busy && p.login is .None { t.row(toile.Box { gap: 8.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, if p.editing() { "Enregistrement…" } else { "Lecture du CLI…" }) } }
+    let filtered = !local && p.confirm is .None && p.skill is .None && p.data is .Some(_) && p.page != .General
+    if filtered { filters(p, mut t) }
+    t.col(toile.Box { id: LIST, flex: 1.0, w: toile.FULL, scroll: true }) { mut t =>
+        t.col(toile.Box { id: toile.name("reglage", index_of(p.page)), w: toile.FULL, pb: 16.0, rise: 4.0, rise_ms: 145.0 }) { mut t =>
+            if p.confirm is .Some(op) { access(p, op, mut t) } else if p.skill is .Some(_) { skill_form(mut t) } else if p.page == .Agents { if p.role is .Some(f) { role_form(d, f, w, mut t) } else { roles(d, mut t) } } else if p.page == .Look { looks(d, w, mut t) } else if p.page == .Keys { keys(d, p, mut t) } else if p.data is .Some(got) {
+                match p.page { .General => general(d, got, mut t), .Models => models(d, p, got, w, mut t), _ => catalog(d, p, got, mut t) }
+            }
+        }
+    }
+}
+
+priv fn filters(p: Panel, mut t: toile.Tree) {
+    let empty = p.query.text.trim() == ""
+    let names: [str; 3] = match p.page { .Models => ["Session", "Auxiliaire", "Image"], .Skills => ["Toutes", "Activées", "Désactivées"], _ => ["Tous", "Connectés", "Autres"] }
+    let icons = [icones.THREAD, icones.LAYERS, icones.IMAGE]
+    t.row(toile.Box { gap: 12.0 }) { mut t =>
+        t.row(toile.Box { gap: 4.0, flex: 1.0, px: 8.0, radius: 8.0, rim: 0xffffff10, bg: 0xffffff08 }) { mut t =>
+            t.icon(icones.SEARCH, 15.0, look.DIM)
+            t.hole(QUERY, toile.Box { flex: 1.0, h: 30.0, cursor: .Text })
+            if empty { bouts.keycap(mut t, "⌘ F") } else { bouts.action(mut t, icones.CLOSE, "Effacer la recherche", go(.Clear(false)), 23.0) }
+        }
+        t.row(toile.Box { gap: 2.0, px: 3.0, py: 3.0, radius: 9.0, bg: 0xffffff08 }) { mut t =>
+            for k in 0..3u64 {
+                let on = k == p.scope
+                t.row(toile.Box { px: 8.0, py: 4.0, gap: 4.0, radius: 6.0, bg: if on { 0x303034ff } else { 0 }, glide: 0x303034ff }) { mut t =>
+                    t.on(go(.Scope(k)))
+                    if p.page == .Models { t.icon(icons[k], 14.0, if on { look.ICE } else { look.DIM }) }
+                    t.text(names[k], toile.Type { size: 13.0, ink: if on { look.TEXT } else { 0xbfbfc4ff } })
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------------- Général
+
+priv fn switch(mut t: toile.Tree, icon: u32, name: str, detail: str, on: bool, m: desk.Msg) { tile(mut t, 55.0) { mut t => t.icon(icon, 18.0, look.DIM); desc(mut t, name, detail); bouts.toggle(mut t, on, m) } }
+
+priv fn badge(mut t: toile.Tree, key: str) { t.row(toile.Box { w: 28.0, h: 28.0, radius: 6.0, justify: .Center, bg: 0xffffff09 }) { mut t => t.icon(sign(key), 15.0, 0xb9b9bfff) } }
+
+priv fn general(d: desk.Desk, got: Data, mut t: toile.Tree) needs { prose.Ruler } {
+    heading(mut t, "Apparence sur ce Mac")
+    switch(mut t, icones.LAYERS, "Liquid Glass", "Onglet actif et saisie · sur macOS 26 et ultérieur", !d.mat, .Mat)
+    heading(mut t, "Mises à jour")
+    tile(mut t, 55.0) { mut t => t.icon(icones.REFRESH6, 18.0, look.DIM); desc(mut t, "Version ${palette.VERSION}", "Construite sur ce Mac · « ./bundle.sh » dans son dossier la remplace") }
+    heading(mut t, "Rédaction")
+    switch(mut t, icones.THREAD, "Réponses suggérées", "Ta prochaine réponse probable, en gris · Tab pour la reprendre · une petite requête par tour", d.suggest, go(.Suggest))
+    heading(mut t, "Quotas")
+    switch(mut t, icones.GAUGE, "Alertes", "Quand une limite ne tiendra pas, ou qu’une réinitialisation ChatGPT expire", d.alerts, go(.Alerts))
+    for k in 0..FLAGS.len() {
+        let (key, name, detail, _) = FLAGS[k].clone()
+        if k == 0 { heading(mut t, "Contexte") } else if k == 1 { heading(mut t, "Fiabilité") } else if k == 4 { heading(mut t, "Images") }
+        let now = got.get(key)
+        if now != "true" && now != "false" { continue }
+        let on = now == "true"
+        tile(mut t, 55.0) { mut t =>
+            badge(mut t, key)
+            desc(mut t, name, detail)
+            if got.restart.contains(key) { pill(mut t, "Nouvel agent", AMBER) }
+            if got.own(key) != "null" { reset(mut t, key) }
+            bouts.toggle(mut t, on, go(.Set { key: key.clone(), value: if on { "false" } else { "true" } }))
+        }
+    }
+    heading(mut t, "Limites et délais")
+    for c in COUNTS {
+        let (key, name, step, max) = c.clone()
+        let read: Option<u64> = try std.num.parse_u64(got.get(key))
+        let .Some(n) = read else { continue }
+        tile(mut t, 55.0) { mut t =>
+            badge(mut t, key)
+            t.text(name, toile.Type { size: 14.0, line: 20.0 }, toile.Box { flex: 1.0 })
+            if got.restart.contains(key) { pill(mut t, "Nouvel agent", AMBER) }
+            if got.own(key) != "null" { reset(mut t, key) }
+            bouts.button(mut t, "−", go(.Set { key: key.clone(), value: "${n.saturating_sub(step)}" }))
+            t.row(toile.Box { min_w: 62.0, justify: .Center }) { mut t => t.text(palette.number(n), toile.Type { size: 12.0, face: look.FACE_MENLO }) }
+            bouts.button(mut t, "+", go(.Set { key: key.clone(), value: "${std.num.min<u64>(n + step, max)}" }))
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------------- Modèles
+
+priv fn reference(value: str) -> str { let pair = std.json.decode<Vec<str>>(value) ?? []; if pair.len() == 2 && pair[0] != "" && pair[1] != "" { "${pair[0]}/${pair[1]}" } else { "" } }
+
+priv fn models(d: desk.Desk, p: Panel, got: Data, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let .Some(i) = p.source else { bouts.label(mut t, "Ouvre une conversation pour afficher les modèles du CLI."); return }
+    let c: view chat.Chat = d.chats[i]
+    let .Some(list) = c.setting_of("model") else { bouts.label(mut t, "Aucun catalogue de modèles disponible pour cette conversation."); return }
+    let key: str = match p.scope { 0 => "model", 1 => "auxiliaryModel", _ => "imageModel" }
+    let can = c.ready() && !c.setting
+    let now = if p.scope == 0 { list.now.clone() } else { std.json.decode<str>(got.own(key)) ?? "" }
+    if p.scope == 0 {
+        if c.setting_of("thought_level") is .Some(e) {
+            let widths: Vec<f32> = [t.keep.width("Effort de réflexion", 12.0, 0) + 8.0]
+            for o in e.choices { widths.push(t.keep.width(modeles.effort(o.value), 12.0, 0) + 33.0) }
+            wrap(mut t, w, widths) { k, mut t =>
+                if k == 0 { bouts.label(mut t, "Effort de réflexion", 12.0, look.DIM, toile.Box { mr: 4.0 }) } else {
+                    let v = e.choices[k - 1].value.clone()
+                    let on = v == e.now
+                    t.row(toile.Box { gap: 4.0, radius: 7.0, px: 8.0, py: 8.0, group: true, bg: if on { look.RAISED_2 } else { 0 }, glide: 0x252529ff }) { mut t =>
+                        if can && !on { t.on(go(.Effort(v.clone()))) }
+                        bouts.small(mut t, marques.effort(v), 13.0)
+                        t.text(modeles.effort(v), toile.Type { size: 12.0, ink: if on { look.ICE } else { 0xcacacfff } })
+                    }
+                }
+            }
+            t.rect(toile.Box { h: 8.0 })
+        }
+        if !can { bouts.label(mut t, "Sélection disponible quand l’agent est prêt.", 12.0, AMBER) }
+    } else {
+        tile(mut t, 55.0) { mut t => desc(mut t, if p.scope == 1 { "Modèle auxiliaire · global" } else { "Modèle image · global" }, if now == "" { "Choix du CLI" } else { now }); if now != "" { reset(mut t, key) } }
+    }
+    let q = p.query.text.trim().lower()
+    let n: u64 = 0
+    for o in list.choices {
+        let name = if o.model != "" { o.model.clone() } else { o.name.clone() }
+        let info: Vec<str> = []
+        if o.provider != "" { info.push(o.provider.clone()) }
+        if o.window > 0 { info.push("${o.window / 1000}k tokens") }
+        if o.vision { info.push("Vision") }
+        if o.price != "" { info.push(o.price.clone()) }
+        let detail = std.text.join(info, "   ·   ")
+        if !"$name $detail ${o.value}".lower().contains(q) || (p.scope == 2 && !o.vision) { continue }
+        let value = if p.scope == 0 { o.value.clone() } else { reference(o.value) }
+        if value == "" { continue }
+        n += 1
+        if n > p.most { continue }
+        tile(mut t, 55.0) { mut t =>
+            bouts.badge(mut t, marques.model(o.name, o.value, o.model, o.id, o.provider), 30.0)
+            desc(mut t, name, detail)
+            if value == now { pill(mut t, "Sélectionné", GREEN) } else if can || p.scope != 0 { bouts.button(mut t, "Choisir", go(if p.scope == 0 { Act.Model(value.clone()) } else { Act.Set { key: key.clone(), value: acp.quote(value) } })) }
+        }
+    }
+    more(p, n, mut t)
+}
+
+// -------------------------------------------------------------------------------------- Catalogue
+
+priv fn intent(mut t: toile.Tree, text: str, op: Intent) {
+    let out = op.method == "providers/logout" || op.method == "mcp/logout"
+    let ink = if out { 0xf1a9a9ff } else { look.ICE }
+    bouts.icon_button(mut t, text, if out { icones.LOGOUT } else if op.method == "providers/set_api_key" || op.method == "mcp/set_token" { icones.KEY7 } else { icones.LOGIN }, ink, go(.Ask(op.clone())), ink)
+}
+
+priv fn avatar(mut t: toile.Tree, p: Page, v: Item) {
+    t.row(toile.Box { w: 32.0, h: 32.0 }) { mut t =>
+        if p == .Providers { bouts.badge(mut t, marques.provider(v.id, v.local), 32.0) } else if p == .Mcp { bouts.badge(mut t, marques.service(v.id), 32.0) } else { t.row(toile.Box { w: 32.0, h: 32.0, radius: 8.0, justify: .Center, bg: 0x202833ff }) { mut t => bouts.small(mut t, marques.skill(v.name), 18.0) } }
+        if v.on { t.rect(toile.Box { abs: true, bottom: -1.0, right: -1.0, w: 11.0, h: 11.0, radius: 5.5, rim: look.BG, rim_w: 2.0, bg: GREEN }) }
+    }
+}
+
+priv fn catalog(d: desk.Desk, p: Panel, got: Data, mut t: toile.Tree) needs { prose.Ruler } {
+    if p.page == .Skills {
+        let n = got.items.len()
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.label(mut t, if n == 0 { "Aucune skill" } else if n == 1 { "1 skill" } else { "$n skills" })
+            t.space()
+            if got.issues > 0 { pill(mut t, "${got.issues} alertes", AMBER) }
+            if got.all { pill(mut t, "Redémarrage requis", AMBER) }
+            bouts.icon_button(mut t, "Créer", icones.PLUS, look.ICE, go(.NewSkill), look.ICE, toile.Box { bg: look.RAISED_2 })
+        }
+    }
+    let q = p.query.text.trim().lower()
+    let n: u64 = 0
+    for v in got.items {
+        if (p.scope == 1 && !v.on) || (p.scope == 2 && v.on) || !"${v.name} ${v.id} ${v.detail}".lower().contains(q) { continue }
+        n += 1
+        if n > p.most { continue }
+        let usage = p.page == .Providers && v.on && v.browser && quotas.known(d, v.id)
+        t.col(toile.Box { rim_b: if usage { 0xffffff0f } else { 0 } }) { mut t =>
+            t.row(toile.Box { min_h: 55.0, py: 10.0, px: 4.0, gap: 12.0, rim_b: if usage { 0 } else { 0xffffff0f } }) { mut t =>
+                avatar(mut t, p.page, v)
+                match p.page { .Providers => provider(v, mut t), .Skills => skill(v, mut t), _ => server(v, mut t) }
+            }
+            if usage { quotas.account(d, v.id, mut t) }
+        }
+    }
+    more(p, n, mut t)
+}
+
+priv fn provider(v: Item, mut t: toile.Tree) {
+    let external = v.on && !v.removable
+    desc(mut t, v.name, "${if v.local { "Serveur local · ${v.models} modèles" } else if v.browser { "Navigateur" } else { "Clé API" }}   ·   ${v.id}")
+    if v.on { pill(mut t, if external && !v.local { "Externe" } else { "Connecté" }, GREEN) }
+    if v.removable { intent(mut t, "Déconnecter", Intent { method: "providers/logout", id: v.id.clone(), label: v.name.clone() }) }
+    if !v.local && !external { intent(mut t, if v.on { "Remplacer" } else if v.browser { "Connexion" } else { "Ajouter" }, Intent { method: if v.browser { "providers/login" } else { "providers/set_api_key" }, id: v.id.clone(), label: v.name.clone(), warning: v.warning.clone() }) }
+}
+
+priv fn skill(v: Item, mut t: toile.Tree) {
+    let source = match v.source { "project" => "Projet", "builtin" => "Intégrée", "user" => "Utilisateur", _ => "Dossier" }
+    t.col(toile.Box { gap: 4.0, flex: 1.0 }) { mut t =>
+        t.text(v.name, toile.Type { size: 14.0, line: 20.0, wrap: true })
+        t.text(v.detail, toile.Type { size: 12.0, line: 17.0, ink: look.DIM, wrap: true })
+        t.text(if v.place == "" { source } else { "$source  ·  ${v.place}" }, toile.Type { size: 12.0, ink: look.DIM, cut: true })
+    }
+    pill(mut t, if v.on != v.active { "En attente" } else if v.active { "Active" } else { "Inactive" }, if v.on != v.active { AMBER } else if v.active { GREEN } else { look.DIM })
+    bouts.toggle(mut t, v.on, go(.Skill { path: v.path.clone(), on: !v.on }))
+}
+
+priv fn server(v: Item, mut t: toile.Tree) {
+    t.col(toile.Box { gap: 4.0, flex: 1.0 }) { mut t =>
+        t.text(v.name, toile.Type { size: 14.0, line: 20.0, wrap: true })
+        bouts.label(mut t, "${if v.source == "user" { "Personnel" } else { "Catalogue" }}  ·  ${v.id}")
+        if v.detail != "" { t.text(v.detail, toile.Type { size: 12.0, line: 17.0, ink: look.DIM, wrap: true }) }
+    }
+    pill(mut t, match v.status { "connected" => "Connecté", "pending" => "En attente", "error" => "Erreur", "disabled" => "Désactivé", "setup_required" => "À configurer", _ => "Non connecté" }, if v.on { GREEN } else { look.DIM })
+    if v.signed { intent(mut t, "Déconnecter", Intent { method: "mcp/logout", id: v.id.clone(), label: v.name.clone() }) } else if v.sign_in { intent(mut t, "Connexion", Intent { method: "providers/login", id: "mcp:${v.id}", label: v.name.clone() }) } else if v.paste {
+        intent(mut t, "Ajouter", Intent { method: "mcp/set_token", id: v.id.clone(), label: v.name.clone() })
+    }
+}
+
+priv fn more(p: Panel, n: u64, mut t: toile.Tree) {
+    let filtered = p.query.text.trim() != "" || p.scope != 0
+    if n == 0 {
+        let (title, sub): (str, str) = if filtered { ("Aucun résultat", "Essaie un autre terme ou retire les filtres.") } else {
+            match p.page {
+                .Mcp => ("Aucun serveur MCP", "Les serveurs configurés dans le CLI apparaîtront ici."), .Skills => ("Aucune skill", "Crée une skill pour réutiliser tes instructions.")
+                .Providers => ("Aucun fournisseur disponible", "Vérifie la configuration du CLI, puis actualise la liste."), _ => ("Aucun modèle disponible", "Configure un fournisseur, puis reviens ici.")
+            }
+        }
+        t.col(toile.Box { py: 24.0, align: .Center, gap: 8.0 }) { mut t =>
+            t.row(toile.Box { w: 43.0, h: 43.0, radius: 11.0, justify: .Center, mb: 4.0, bg: 0xffffff0a }) { mut t => t.icon(if filtered { icones.SEARCH } else { p.page.info().1 }, 21.0, look.DIM) }
+            t.text(title, toile.Type { size: 14.0, line: 20.0 })
+            bouts.label(mut t, sub, 13.0)
+            if filtered { bouts.button(mut t, "Effacer les filtres", go(.Clear(true)), 0x303034ff, look.ICE) }
+        }
+    }
+    if n > p.most { t.row(toile.Box {}) { mut t => bouts.icon_button(mut t, "Afficher plus", icones.DOWN, look.DIM, go(.More)) } }
+}
+
+// ------------------------------------------------------------------------------------------ Accès
+
+priv fn access(p: Panel, op: Intent, mut t: toile.Tree) needs { prose.Ruler } {
+    t.col(toile.Box { radius: 12.0, bg: look.RAISED, px: 20.0, py: 20.0, gap: 12.0 }) { mut t =>
+        t.row(toile.Box { gap: 12.0 }) { mut t => bouts.badge(mut t, if p.page == .Mcp { marques.service(op.id) } else { marques.provider(op.id, false) }, 32.0); t.text(op.label, toile.Type { size: 14.0, line: 20.0 }) }
+        bouts.label(mut t, op.id, 12.0, look.ICE)
+        let button = ""
+        if p.login is .Some(l) {
+            bouts.label(mut t, if l.cancelled { "Annulation…" } else { "Connexion en cours…" })
+            if !l.cancelled {
+                if l.info != "" { t.text(prose.take(l.info, 500), toile.Type { size: 15.0, wrap: true }) }
+                if l.url { t.row(toile.Box {}) { mut t => bouts.icon_button(mut t, "Ouvrir le navigateur", icones.WORLD, look.ICE, go(.Open), look.ICE) } }
+                if l.prompt is .Some(_) {
+                    if !l.team {
+                        t.text(l.ask, toile.Type { size: 12.0, ink: look.DIM, wrap: true })
+                        bouts.label(mut t, if l.optional { "Facultatif · tu peux aussi terminer dans le navigateur." } else { "Copie la réponse puis confirme son envoi au CLI." })
+                        button = "Coller et envoyer"
+                    } else {
+                        for (id, name) in l.teams { tile(mut t, 55.0) { mut t => t.text(name, toile.Type { size: 14.0, line: 20.0 }, toile.Box { flex: 1.0 }); bouts.button(mut t, "Choisir", go(.Team(.Some(id.clone())))) } }
+                        tile(mut t, 55.0) { mut t => t.text("Compte personnel", toile.Type { size: 14.0, line: 20.0 }, toile.Box { flex: 1.0 }); bouts.button(mut t, "Choisir", go(.Team(.None))) }
+                    }
+                }
+            }
+        } else {
+            if op.warning != "" { t.text(op.warning, toile.Type { size: 12.0, ink: AMBER, wrap: true }) }
+            let key = op.method == "providers/set_api_key" || op.method == "mcp/set_token"
+            t.text(if key { "Copie uniquement ta clé ou ton jeton. Le bouton lit le presse-papiers et transmet sa valeur au CLI pour enregistrement. L’app ne la conserve pas. Pense à vider le presse-papiers ensuite." } else if op.method == "providers/login" { "Le CLI prépare la connexion. La page de connexion ne s’ouvre que sur demande." } else { "Retirer l’accès enregistré par le CLI pour tous les projets ? Cette opération ne révoque pas la clé chez le fournisseur." }, toile.Type { size: 12.0, line: 19.0, ink: look.DIM, wrap: true })
+            if op.method == "providers/set_api_key" || op.method == "providers/login" { t.text("Ce choix peut remplacer un accès existant pour ce fournisseur.", toile.Type { size: 12.0, ink: AMBER, wrap: true }) }
+            if !p.editing() { button = if key { "Coller et enregistrer" } else if op.method == "providers/login" { "Continuer" } else { "Déconnecter" } }
+        }
+        t.row(toile.Box { gap: 8.0, justify: .End }) { mut t => bouts.button(mut t, "Annuler", go(.Abort)); if button != "" { primary(mut t, button, go(.Confirm)) } }
+    }
+}
+
+priv fn skill_form(mut t: toile.Tree) {
+    t.col(toile.Box { gap: 12.0, radius: 8.0, px: 16.0, py: 16.0, bg: look.RAISED }) { mut t =>
+        t.text("Créer une skill utilisateur", toile.Type { size: 14.0, line: 20.0 })
+        bouts.label(mut t, "Le CLI crée un fichier SKILL.md dans son dossier global de skills.")
+        field(mut t, NAME, 34.0)
+        field(mut t, DETAIL, 34.0)
+        t.row(toile.Box { justify: .End, gap: 8.0 }) { mut t => bouts.button(mut t, "Annuler", go(.Abort)); primary(mut t, "Créer", go(.MakeSkill)) }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ Rôles
+
+priv fn roles(d: desk.Desk, mut t: toile.Tree) {
+    t.row(toile.Box { mt: 16.0, justify: .Between }) { mut t =>
+        bouts.label(mut t, "Tes rôles", 13.0, 0xb9b9bfff)
+        t.row(toile.Box { gap: 8.0 }) { mut t => bouts.button(mut t, "Rétablir les rôles d’origine", go(.ResetRoles)); primary(mut t, "Nouveau rôle", go(.Role(.None))) }
+    }
+    for k in 0..d.roles.len() {
+        let r: view equipe.Role = d.roles[k]
+        tile(mut t, 55.0) { mut t =>
+            bouts.badge(mut t, equipe.mark(d.library, r.model), 32.0)
+            desc(mut t, r.name, "@${r.id} · ${equipe.caption(d.library, r.model)}${if r.read { " · ne modifie rien" } else { "" }}")
+            bouts.button(mut t, "Modifier", go(.Role(.Some(k))))
+            bouts.action(mut t, icones.CLOSE, "Supprimer ce rôle", go(.DropRole(k)))
+        }
+    }
+    t.text("Dans un chat, « @architecte propose un plan, puis @codeur réalise-le » fait travailler les deux à la suite. Chacun voit ce que les autres ont répondu.", toile.Type { size: 12.0, line: 19.0, ink: look.DIM, wrap: true }, toile.Box { mt: 12.0 })
+}
+
+priv fn role_form(d: desk.Desk, f: Form, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let id = equipe.slug(f.name.text)
+    let all = modeles.sort(d.library)
+    let offers: Vec<(str, Option<marques.Mark>, str)> = [("", .None, "Par défaut")]
+    for m in modeles.families(all) { let k = "latest:${marques.key(m.icon)}"; offers.push((k, .Some(m), equipe.caption(d.library, k))) }
+    for m in all { if m.recent { offers.push((m.id.clone(), .Some(m.mark), m.name.clone())) } }
+    if !offers.any({ o => o.0 == f.model }) { offers.push((f.model.clone(), .Some(equipe.mark(d.library, f.model)), equipe.caption(d.library, f.model))) }
+    t.col(toile.Box { gap: 16.0, radius: 8.0, px: 16.0, py: 16.0, bg: look.RAISED }) { mut t =>
+        t.text(if f.index is .Some(_) { "Modifier le rôle" } else { "Nouveau rôle" }, toile.Type { size: 14.0, line: 20.0 })
+        t.col(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.label(mut t, "Nom")
+            t.row(toile.Box { gap: 12.0 }) { mut t => field(mut t, NAME, 34.0, toile.Box { flex: 1.0 }); if id != "" { pill(mut t, "@$id", look.ICE) } }
+        }
+        t.col(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.label(mut t, "Modèle")
+            let widths: Vec<f32> = []
+            for o in offers { widths.push(t.keep.width(o.2, 13.0, 0) + 26.0 + (if o.1 is .Some(_) { 23.0 } else { 0.0 })) }
+            wrap(mut t, w - 32.0, widths) { k, mut t => let o = offers[k].clone(); chip(mut t, o.2, o.0 == f.model, go(.RoleModel(o.0.clone()))) { mut t => if o.1 is .Some(m) { bouts.small(mut t, m, 15.0) } } }
+        }
+        t.row(toile.Box { gap: 12.0 }) { mut t => desc(mut t, "Ne modifie aucun fichier", "Consigne donnée au modèle : le CLI ne l’impose pas."); bouts.toggle(mut t, f.read, go(.RoleRead)) }
+        t.col(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.label(mut t, "Consignes  ·  ⇧ ↵ pour une nouvelle ligne")
+            field(mut t, TEXT, std.num.clamp<f32>(f.text.rows.len().to_f32() * draft.LEAD + 8.0, 96.0, 140.0))
+        }
+        t.row(toile.Box { justify: .End, gap: 8.0 }) { mut t => bouts.button(mut t, "Annuler", go(.Abort)); primary(mut t, "Enregistrer", go(.SaveRole)) }
+    }
+}
+
+// -------------------------------------------------------------------------------------- Apparence
+
+priv fn line(mut t: toile.Tree, name: str, detail: str, body: |mut toile.Tree| -> ()) { t.col(toile.Box { gap: 12.0, py: 16.0, rim_b: 0xffffff0f }) { mut t => desc(mut t, name, detail); body(mut t) } }
+
+priv fn looks(d: desk.Desk, _w: f32, mut t: toile.Tree) {
+    line(mut t, "Accent", "Sélection, liens et éléments actifs.") { mut t =>
+        t.row(toile.Box { gap: 8.0 }) { mut t => for k in 0..look.ACCENTS.len() { let a = look.ACCENTS[k].clone(); chip(mut t, a.1, d.style.accent == a.0, go(.Accent(a.0.clone()))) { mut t => t.dot(look.tone(0x86defcff, k, 0), 13.0, 6.5) } } }
+    }
+    line(mut t, "Fond", "Teinte et profondeur des surfaces.") { mut t =>
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            for k in 0..look.BASES.len() {
+                let b = look.BASES[k].clone()
+                chip(mut t, b.1, d.style.base == b.0, go(.Base(b.0.clone()))) { mut t => t.row(toile.Box { w: 18.0, h: 18.0, justify: .Center }) { mut t => t.dot(look.tone(look.BG, 0, k), 18.0, 5.0, 0xffffff24, toile.Box { abs: true, left: 0.0, top: 0.0 }); t.dot(look.tone(look.RAISED_2, 0, k), 8.0, 2.0) } }
+            }
+        }
+    }
+    line(mut t, "Texte des réponses", "Prose, code et tableaux du chat.") { mut t => t.row(toile.Box { gap: 8.0 }) { mut t => for s in look.SIZES { chip(mut t, s.1, d.style.text == s.0, go(.Size(s.0.clone()))) { mut t => let _ = t } } } }
+    line(mut t, "Largeur du fil", "Si la fenêtre le permet.") { mut t => t.row(toile.Box { gap: 8.0 }) { mut t => for s in look.WIDTHS { chip(mut t, s.1, d.style.width == s.0, go(.Width(s.0.clone()))) { mut t => let _ = t } } } }
+    tile(mut t, 55.0) { mut t => desc(mut t, "Verre", "Surfaces translucides de macOS. Désactivé : rendu mat."); bouts.toggle(mut t, !d.mat, .Mat) }
+    tile(mut t, 55.0) { mut t => desc(mut t, "Fond animé", "Vagues de l’accueil et des chats vides."); bouts.toggle(mut t, !d.field_paused, .PauseField) }
+    t.row(toile.Box { pt: 16.0 }) { mut t => bouts.button(mut t, "Rétablir l’apparence d’origine", go(.PlainLook)) }
+}
+
+priv fn keys(d: desk.Desk, p: Panel, mut t: toile.Tree) {
+    for (id, name, _) in raccourcis.LIST {
+        let now = p.recording == id
+        tile(mut t, 44.0) { mut t =>
+            t.text(name, toile.Type { size: 14.0 }, toile.Box { flex: 1.0 })
+            if d.keys.any({ k => k.0 == id }) { bouts.action(mut t, icones.REFRESH6, "Revenir au raccourci d’origine", go(.Forget(id.clone()))) }
+            chip(mut t, if now { "Tape le raccourci…" } else { raccourcis.shown(raccourcis.of(id, d.keys)) }, now, go(.Record(id.clone()))) { mut t => let _ = t }
+        }
+    }
+}
+
+test "les réponses du CLI deviennent des lignes, connectées d'abord" {
+    let v = std.json.Value.parse(r#"{"providers":[{"id":"xai","name":"xAI","login":"browser","connected":false},{"id":"anthropic","name":"Anthropic","login":"browser","connected":true,"removable":true}]}"#)?
+    let .Some(d) = read("providers/list", v) else { assert false; return }
+    assert d.items.len() == 2 && d.items[0].id == "anthropic" && d.items[0].removable && d.items[1].browser && !d.items[1].on
+    let s = std.json.Value.parse(r#"{"values":{"retry.enabled":false},"defaults":{"retry.enabled":true,"retry.maxRetries":3},"restart":["retry.maxRetries"]}"#)?
+    let .Some(g) = read("settings/get", s) else { assert false; return }
+    assert g.get("retry.enabled") == "false" && g.get("retry.maxRetries") == "3" && g.own("retry.maxRetries") == "null" && g.restart.contains("retry.maxRetries")
+    assert valid_skill("revue-code", "Relit") && !valid_skill("Revue", "x") && !valid_skill("a--b", "x") && !valid_skill("a", "")
+}

@@ -1,0 +1,227 @@
+/// Les fichiers qui voyagent avec un message : ce que reçoit le modèle, des copies gardées pour le
+/// fil, des vignettes, et une vue en grand dans la fenêtre.
+namespace images
+
+const LIMIT: u64 = 16_777_216
+const LARGEST: u64 = 25_165_824
+
+priv fn mime(b: [u8]) -> str {
+    if b.len() > 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return "image/png" }
+    if b.len() > 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return "image/jpeg" }
+    if b.len() > 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' { return "image/webp" }
+    ""
+}
+
+/// Le message pour le CLI. Les fichiers se lisent maintenant, pas au moment où ils ont été joints.
+pub fn blocks(text: str, files: Vec<vault.File>) -> Result<str, str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["{\"type\":\"text\",\"text\":${acp.quote(text)}}"]
+    let left = LIMIT
+    for f in files {
+        let name = std.path.file_name(f.path) ?? f.path
+        let raw = try std.sys.Fs.read_regular_bounded(f.path, left + 1)
+        let bytes: Vec<u8> = match raw { .Ok(b) => b.view_of().to_vec(), .Err(e) => return .Err(if e.kind is .NotFound { "Fichier introuvable : $name" } else { "Lecture impossible : $name" }) }
+        if bytes.len() > left { return .Err("Limite de 16 Mio par envoi") }
+        left -= bytes.len()
+        let kind = mime(bytes.view_of())
+        if kind != "" { out.push("{\"type\":\"image\",\"mimeType\":\"$kind\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}"); continue }
+        if bytes.len() > 262_144 { return .Err("Texte limité à 256 Kio : $name") }
+        let body = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .Err("Format non pris en charge : $name") }
+        if body.contains("\0") { return .Err("Format non pris en charge : $name") }
+        out.push("{\"type\":\"resource\",\"resource\":{\"uri\":${acp.quote("attachment:$name")},\"text\":${acp.quote(body)}}}")
+    }
+    .Ok("[${std.text.join(out, ",")}]")
+}
+
+/// La taille en pixels, lue dans l'en-tête : le fil doit la connaître avant de décoder l'image.
+pub fn measured(b: [u8]) -> Option<(u64, u64)> {
+    let kind = mime(b)
+    if kind == "image/png" { return if b.len() >= 24 { some(be(b, 18) + be(b, 16) * 65536, be(b, 22) + be(b, 20) * 65536) } else { .None } }
+    if kind == "image/webp" {
+        if b.len() < 31 { return .None }
+        if b[15] == 'X' { return some(1 + le(b, 24) + b[26].to_u64() * 65536, 1 + le(b, 27) + b[29].to_u64() * 65536) }
+        if b[15] == 'L' { let bits = le(b, 21) + le(b, 23) * 65536; return some(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)) }
+        return some(le(b, 26) & 0x3fff, le(b, 28) & 0x3fff)
+    }
+    if kind != "image/jpeg" { return .None }
+    let i: u64 = 2
+    while i + 9 < b.len() && b[i] == 0xff {
+        let k = b[i + 1]
+        // Le début de l'image, sauf les tables qui partagent ces numéros.
+        if k >= 0xc0 && k <= 0xcf && k != 0xc4 && k != 0xc8 && k != 0xcc { return some(be(b, i + 7), be(b, i + 5)) }
+        i += 2 + be(b, i + 2)
+    }
+    .None
+}
+priv fn be(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+priv fn le(b: [u8], i: u64) -> u64 { b[i + 1].to_u64() * 256 + b[i].to_u64() }
+priv fn some(w: u64, h: u64) -> Option<(u64, u64)> { if w > 0 && h > 0 { .Some((w, h)) } else { .None } }
+
+pub fn file(path: str) -> vault.File needs { std.sys.Fs } {
+    let f = vault.File { path: path.clone() }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, LARGEST)
+    if raw is .Some(b) && measured(b.view_of()) is .Some(s) { f.size = .Some([s.0, s.1]) }
+    f
+}
+priv fn dims(f: vault.File) -> Option<(f32, f32)> { if f.size is .Some(s) && s.len() == 2 { .Some((s[0].to_f32(), s[1].to_f32())) } else { .None } }
+
+/// Une copie privée. La même image n'est gardée qu'une fois, sous son nom.
+priv fn stash(dir: str, bytes: [u8], name: str) -> str needs { std.sys.Fs } {
+    let folder = "$dir/pictures/${toile.name(std.text.from_utf8_lossy(bytes[..std.num.min<u64>(bytes.len(), 4096)]), bytes.len())}-${bytes.len()}"
+    let path = "$folder/$name"
+    if !(std.sys.Fs.exists(path) ?? false) { let _ = try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write_atomic(path, bytes)? } }
+    if std.sys.Fs.exists(path) ?? false { path } else { "" }
+}
+
+/// Une capture d'écran est souvent effacée juste après l'envoi, et une image collée est
+/// temporaire : le fil et la file ont leur propre copie.
+pub fn keep(dir: str, files: Vec<vault.File>) -> Vec<vault.File> needs { std.sys.Fs } {
+    let out: Vec<vault.File> = []
+    for f in files {
+        let one = f.clone()
+        let raw: Option<std.bytes.Bytes> = if f.size is .Some(_) { try std.sys.Fs.read_regular_bounded(f.path, LARGEST) } else { .None }
+        if raw is .Some(b) { let p = stash(dir, b.view_of(), std.path.file_name(f.path) ?? "Image"); if p != "" { one.path = p } }
+        out.push(move one)
+    }
+    out
+}
+
+/// Une image que le CLI renvoie avec une ancienne conversation.
+pub fn received(dir: str, data: str, kind: str) -> Option<vault.File> needs { std.sys.Fs } {
+    let ext = match kind { "image/png" => "png", "image/jpeg" => "jpg", "image/webp" => "webp", _ => return .None }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => return .None }
+    let s = measured(bytes.view_of())?
+    let path = stash(dir, bytes.view_of(), "Image.$ext")
+    if path == "" { .None } else { .Some(vault.File { path, size: .Some([s.0, s.1]) }) }
+}
+
+// --------------------------------------------------------------------------------------------- Vue
+
+/// La plus grande taille dans une boîte, sans agrandir. Une capture a deux pixels par point.
+priv fn fit(w: f32, h: f32, most_w: f32, most_h: f32) -> (f32, f32) {
+    let k = std.num.min<f32>(std.num.min<f32>(most_w / (w * 0.5), most_h / (h * 0.5)), 1.0)
+    (std.f32.round(std.num.max<f32>(w * 0.5 * k, 1.0)), std.f32.round(std.num.max<f32>(h * 0.5 * k, 1.0)))
+}
+
+priv fn picture(mut t: toile.Tree, f: vault.File, w: f32, h: f32, radius: f32) {
+    let long = std.num.max<f32>(w, h)
+    let id = t.keep.art(.File(f.path.clone()), long)
+    t.row(toile.Box { w, h, radius, justify: .Center, bg: 0xffffff0a, clip: true }) { mut t =>
+        if id != 0 {
+            // L'image entière, jamais rognée.
+            let (iw, ih) = dims(f) ?? (w, h)
+            let k = std.num.min<f32>(w / iw, h / ih)
+            t.picture(id, iw * k, ih * k, toile.Box { radius })
+        } else { t.icon(icones.IMAGE, std.num.min<f32>(18.0, h), look.DIM) }
+    }
+}
+priv fn wide(f: vault.File, h: f32, most: f32) -> f32 { let (w, k) = dims(f) ?? (4.0, 3.0); std.f32.round(std.num.clamp<f32>(h * w / k, h * 0.6, h * most)) }
+pub fn small(mut t: toile.Tree, f: vault.File, h: f32) { picture(mut t, f, wide(f, h, 1.6), h, 4.0) }
+
+priv fn name(f: vault.File) -> str { std.path.file_name(f.path) ?? f.path }
+priv fn chip_w(f: vault.File, mut t: toile.Tree) -> f32 needs { prose.Ruler } { std.num.min<f32>(t.keep.width(name(f), 12.0, 0) + 46.0, 240.0) }
+priv fn chip(mut t: toile.Tree, f: vault.File) {
+    t.row(toile.Box { gap: 8.0, h: 36.0, max_w: 240.0, px: 10.0, radius: 9.0, rim: 0xffffff1c, bg: 0x252527ff }) { mut t => bouts.small(mut t, marques.file(f.path), 16.0); t.text(name(f), toile.Type { size: 12.0, cut: true }, toile.Box { soft: true }) }
+}
+
+/// Répartit des largeurs sur des lignes de `room` points.
+priv fn lines(widths: Vec<f32>, room: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let used: f32 = 0.0
+    for k in 0..widths.len() {
+        if k > from && used + 8.0 + widths[k] > room { out.push((from, k)); from = k; used = 0.0 }
+        used += widths[k] + (if k > from { 8.0 } else { 0.0 })
+    }
+    if widths.len() > from { out.push((from, widths.len())) }
+    out
+}
+
+/// Les images d'un message envoyé, au-dessus de son texte.
+pub fn sent(files: Vec<vault.File>, entry: u64, room: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let shots: Vec<vault.File> = []
+    let rest: Vec<vault.File> = []
+    for f in files { if f.size is .Some(_) { shots.push(f.clone()) } else { rest.push(f.clone()) } }
+    let widths: Vec<f32> = []
+    let alone = shots.len() == 1
+    let one = if alone { let (w, h) = dims(shots[0]) ?? (4.0, 3.0); fit(w, h, 380.0, 260.0) } else { (0.0f32, 0.0f32) }
+    for f in shots { widths.push(if alone { one.0 } else { wide(f, 116.0, 2.4) }) }
+    for f in rest { widths.push(chip_w(f, mut t)) }
+    t.col(toile.Box { gap: 8.0, align: .End }) { mut t =>
+        for (a, b) in lines(widths, room) {
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                for k in a..b {
+                    if k >= shots.len() { chip(mut t, rest[k - shots.len()]); continue }
+                    t.row(toile.Box { id: toile.name("envoi", entry * 64 + k), radius: if alone { 14.0 } else { 9.0 }, rim: 0xffffff1c }) { mut t =>
+                        t.on(.Look { entry: .Some(entry), index: k })
+                        t.tip("Agrandir")
+                        picture(mut t, shots[k], widths[k], if alone { one.1 } else { 116.0 }, if alone { 14.0 } else { 9.0 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hauteur des pièces jointes du brouillon.
+pub fn tall(files: Vec<vault.File>, room: f32, mut t: toile.Tree) -> f32 needs { prose.Ruler } {
+    if files.len() == 0 { return 0.0 }
+    let widths: Vec<f32> = []
+    for f in files { widths.push(if f.size is .Some(_) { wide(f, 64.0, 2.4) } else { chip_w(f, mut t) }) }
+    let h: f32 = 14.0 - 8.0
+    for (a, b) in lines(widths, room - 8.0) { let big = false; for k in a..b { big = big || files[k].size is .Some(_) }; h += (if big { 64.0 } else { 36.0 }) + 8.0 }
+    h
+}
+
+/// Les pièces jointes du brouillon, avec de quoi les retirer.
+pub fn draft_files(files: Vec<vault.File>, room: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let widths: Vec<f32> = []
+    for f in files { widths.push(if f.size is .Some(_) { wide(f, 64.0, 2.4) } else { chip_w(f, mut t) }) }
+    t.col(toile.Box { gap: 8.0, px: 4.0, pt: 6.0, pb: 8.0 }) { mut t =>
+        for (a, b) in lines(widths, room - 8.0) {
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                for k in a..b {
+                    let shot = files[k].size is .Some(_)
+                    t.row(toile.Box { w: widths[k] }) { mut t =>
+                        t.tip(name(files[k]))
+                        if shot { t.row(toile.Box { radius: 9.0, rim: 0xffffff1c }) { mut t => t.on(.Look { entry: .None, index: k }); picture(mut t, files[k], widths[k], 64.0, 9.0) } } else { chip(mut t, files[k]) }
+                        t.row(toile.Box { abs: true, top: -6.0, right: -6.0, w: 19.0, h: 19.0, radius: 9.5, justify: .Center, rim: 0xffffff30, bg: 0x39393cff, hover: 0x55555aff }) { mut t => t.on(.Unattach(k)); t.tip("Retirer"); t.icon(icones.CLOSE, 10.0, look.TEXT) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Des images en grand, par-dessus la fenêtre.
+pub struct Viewer { pub list: Vec<vault.File>, pub index: u64 }
+
+pub fn viewer(v: Viewer, w: f32, h: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let f = v.list[v.index].clone()
+    let (iw, ih) = dims(f) ?? (800.0, 600.0)
+    let (pw, ph) = fit(iw, ih, w - 120.0, h - 150.0)
+    t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w, h, align: .Center, justify: .Center, gap: 16.0, block: true, bg: 0x0c0c0dff, fade: 1.0 }) { mut t =>
+        t.on(.CloseLook)
+        t.row(toile.Box { block: true }) { mut t => t.on(.Nothing); picture(mut t, f, pw, ph, 10.0) }
+        t.row(toile.Box { gap: 8.0, h: 40.0, px: 12.0, radius: 12.0, bg: 0x28282bff, rim: 0xffffff1c, block: true }) { mut t =>
+            t.on(.Nothing)
+            if v.list.len() > 1 {
+                bouts.action(mut t, icones.BACK, "Précédente  ←", .StepLook(false))
+                bouts.label(mut t, "${v.index + 1} / ${v.list.len()}")
+                bouts.action(mut t, icones.RIGHT, "Suivante  →", .StepLook(true))
+            }
+            bouts.label(mut t, prose.fit(name(f), 12.0, 0, 300.0))
+            bouts.button(mut t, "Ouvrir dans Aperçu", .Browse("file://${f.path}"), 0x303034ff, look.TEXT, toile.Box { h: 29.0 })
+            bouts.action(mut t, icones.CLOSE, "Fermer  Échap", .CloseLook)
+        }
+    }
+}
+
+test "la taille d'une image se lit dans son en-tête, et une vignette ne grandit jamais" {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 4, 0, 0, 0, 3, 0]
+    assert measured(png.view_of()) is .Some(s) && s.0 == 1024 && s.1 == 768
+    let jpg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 17, 8, 0, 100, 0, 200, 3, 0]
+    assert measured(jpg.view_of()) is .Some(s) && s.0 == 200 && s.1 == 100
+    assert measured(std.bytes.of_str("texte")) is .None
+    assert fit(2000.0, 1000.0, 380.0, 260.0).1 == 190.0 && fit(200.0, 100.0, 380.0, 260.0).0 == 100.0
+    assert lines([100.0, 100.0, 100.0], 210.0).len() == 2
+}

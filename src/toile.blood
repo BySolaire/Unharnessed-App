@@ -1,0 +1,1358 @@
+/// L'écran, décrit comme un arbre de boîtes puis placé au point près.
+///
+/// Les règles sont celles de GPUI, la bibliothèque de la version Rust : rangées et colonnes
+/// flexibles, marges, bordures, éléments absolus, survol. Une vue s'y traduit presque ligne à
+/// ligne. Rien ici ne dépend d'une fenêtre : les mesures de texte viennent de `prose.Ruler`.
+namespace toile
+
+/// Une dimension donnée par le contenu, ou par la place du parent.
+pub const AUTO: f32 = -1.0
+pub const FULL: f32 = -2.0
+/// Un bord qui n'est pas fixé, pour un élément absolu.
+pub const FREE: f32 = -100000.0
+const HUGE: f32 = 1000000.0
+
+@derive(Copy, Eq) pub enum Align { Auto, Start, Center, End, Stretch }
+@derive(Copy, Eq) pub enum Justify { Start, Center, End, Between }
+
+/// Les couleurs s'écrivent `0xRRGGBBAA` ; 0 veut dire « aucune ».
+@derive(Copy)
+pub struct Box {
+    pub w: f32 = AUTO
+    pub h: f32 = AUTO
+    pub min_w: f32 = 0.0
+    pub max_w: f32 = 1000000.0
+    pub min_h: f32 = 0.0
+    pub max_h: f32 = 1000000.0
+    /// Part de la place restante, à partir de rien (`flex_1`).
+    pub flex: f32 = 0.0
+    /// Part de la place restante, en plus de sa taille.
+    pub grow: f32 = 0.0
+    /// Peut devenir plus petit que son contenu quand la place manque.
+    pub soft: bool = false
+    pub gap: f32 = 0.0
+    /// Marges intérieures : `px` s'ajoute à `pl` et `pr`, `py` à `pt` et `pb`.
+    pub px: f32 = 0.0, pub py: f32 = 0.0
+    pub pt: f32 = 0.0, pub pr: f32 = 0.0, pub pb: f32 = 0.0, pub pl: f32 = 0.0
+    pub mt: f32 = 0.0, pub mr: f32 = 0.0, pub mb: f32 = 0.0, pub ml: f32 = 0.0
+    pub align: Align = .Auto
+    pub justify: Justify = .Start
+    /// Alignement de cette boîte dans son parent.
+    pub own: Align = .Auto
+    /// Hors du flux, placée depuis les bords du parent.
+    pub abs: bool = false
+    pub top: f32 = -100000.0, pub right: f32 = -100000.0, pub bottom: f32 = -100000.0, pub left: f32 = -100000.0
+    pub bg: u32 = 0
+    /// Fond au survol, tout de suite ou en 145 ms.
+    pub hover: u32 = 0
+    pub glide: u32 = 0
+    /// Bordure de 1 point, sur tous les côtés ou un seul.
+    pub rim: u32 = 0
+    pub rim_t: u32 = 0, pub rim_r: u32 = 0, pub rim_b: u32 = 0, pub rim_l: u32 = 0
+    pub rim_w: f32 = 1.0
+    pub radius: f32 = 0.0
+    /// Ombre portée : 1 moyenne, 2 grande.
+    pub shadow: u8 = 0
+    pub fade: f32 = 1.0
+    /// Opacité au survol, si elle change.
+    pub fade_hover: f32 = -1.0
+    /// Le contenu ne dépasse pas.
+    pub clip: bool = false
+    /// Le contenu défile ; `id` est alors obligatoire.
+    pub scroll: bool = false
+    pub scroll_x: bool = false
+    /// Rien de ce qui est dessous ne voit le pointeur.
+    pub block: bool = false
+    /// Les textes et icônes de ce groupe réagissent à son survol.
+    pub group: bool = false
+    /// Main, curseur de texte ou redimensionnement au survol.
+    pub cursor: ui.PointerCursor = .Default
+    /// Entrée en scène : décalage vertical de départ, et durée en millisecondes.
+    pub rise: f32 = 0.0
+    pub rise_ms: f32 = 0.0
+    /// Un vrai voile : ce qui est dessous reste visible au travers.
+    pub veil: bool = false
+    /// Couleurs exactes, sans passer par le thème : pour montrer un autre thème.
+    pub raw: bool = false
+    pub id: u64 = 0
+}
+
+@derive(Copy)
+pub struct Type {
+    pub size: f32 = 15.0
+    pub ink: u32 = 0xececeeff
+    pub face: u8 = 0
+    /// Interligne ; 0 vaut 1,618 fois le corps, comme dans GPUI.
+    pub line: f32 = 0.0
+    /// Encre quand le groupe est survolé.
+    pub hot: u32 = 0
+    pub wrap: bool = false
+    /// Raccourcit avec « … ».
+    pub cut: bool = false
+    /// Les sept dernières lettres s'effacent, au lieu de « … ».
+    pub melt: bool = false
+    /// Position dans une boîte plus large que le texte : 0 à gauche, 0,5 au centre, 1 à droite.
+    pub at: f32 = 0.0
+    pub struck: bool = false
+    pub under: bool = false
+}
+
+@derive(Copy, Eq) enum Kind { Row, Col, Text, Icon, Control, Chevron, Gauge, Orb, Hole, Picture, Level }
+const NIL: u32 = 0xffffffff
+
+@derive(Copy)
+struct Node {
+    b: Box
+    ty: Type = Type {}
+    kind: Kind
+    id: u64
+    parent: u32
+    first: u32 = 0xffffffff
+    last: u32 = 0xffffffff
+    next: u32 = 0xffffffff
+    kids: u32 = 0
+    from: u32 = 0
+    to: u32 = 0
+    marks: u32 = 0
+    marks_to: u32 = 0
+    /// Premier lien du texte dans `Tree.links`.
+    links: u32 = 0
+    code: u32 = 0
+    /// Rayon et épaisseur d'une jauge.
+    part: f32 = 0.0
+    morph: orbe.Morph = orbe.Morph {}
+    /// Pour une icône qui s'allume, ou un chevron : choisie, ouvert.
+    on: bool = false
+    act: u32 = 0
+    alt: u32 = 0
+    down: u32 = 0
+    over: u32 = 0
+    tip: u32 = 0
+    drag: u32 = 0
+    /// Taille naturelle, pour la dernière largeur essayée.
+    tried: f32 = -5.0
+    nat_w: f32 = 0.0
+    nat_h: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    full: f32 = 0.0
+    slip: f32 = 0.0
+    rise: f32 = 1.0
+    hot: bool = false
+}
+
+// ------------------------------------------------------------------------------------ Mémoire
+
+@derive(Copy) struct Slide { from: f32, to: f32, at: u64 }
+@derive(Copy) struct Entry { at: u64, seen: u64 }
+struct Flow { lines: u32, w: f32, frags: Vec<prose.Frag> }
+
+/// Ce qui survit d'une image à l'autre : défilements, transitions, mesures.
+pub struct Keep {
+    /// Heure de l'image, en nanosecondes.
+    pub now: u64 = 0
+    pub frame: u64 = 0
+    /// Une transition a besoin de l'image suivante.
+    pub moving: bool = false
+    /// Un signe de vie, qui n'a besoin que de trente images par seconde.
+    pub alive: bool = false
+    /// Un fond qui dérive lentement, à soixante images par seconde.
+    pub drift: bool = false
+    /// L'utilisateur a demandé moins de mouvement.
+    pub still: bool = false
+    widths: Map<u64, f32> = Map.new<u64, f32>()
+    flows: Map<u64, Flow> = Map.new<u64, Flow>()
+    slides: Map<u64, Slide> = Map.new<u64, Slide>()
+    springs: Map<u64, Spring> = Map.new<u64, Spring>()
+    entries: Map<u64, Entry> = Map.new<u64, Entry>()
+    scrolls: Map<u64, f32> = Map.new<u64, f32>()
+    rooms: Map<u64, f32> = Map.new<u64, f32>()
+    rects: Map<u64, ui.Rect> = Map.new<u64, ui.Rect>()
+    pub photos: photo.Store = photo.Store {}
+}
+
+/// Une image à sa taille en points, ou 0 tant qu'elle n'est pas prête.
+pub fn Keep.art(mut k: Keep, want: photo.Want, size: f32) -> u32 { k.photos.ask(want, (size * 2.0 + 0.5).to_u32()) }
+/// Cette image ne viendra pas : son fichier est absent ou illisible.
+pub fn Keep.lost(k: Keep, want: photo.Want, size: f32) -> bool { k.photos.broken(want, (size * 2.0 + 0.5).to_u32()) }
+
+pub fn ease(t: f32) -> f32 {
+    let k = 1.0 - std.num.clamp<f32>(t, 0.0, 1.0)
+    1.0 - k * k * k * k
+}
+
+/// Un nom stable pour une boîte, depuis un texte et un rang.
+pub fn name(text: str, n: u64 = 0) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() { h = std.u64.wrapping_mul(h ^ text.byte(i).to_u64(), 1099511628211) }
+    mixed(h, n)
+}
+
+priv fn mixed(a: u64, b: u64) -> u64 {
+    let h = std.u64.wrapping_mul(a ^ std.u64.wrapping_add(b, 0x9e3779b97f4a7c15), 0xbf58476d1ce4e5b9)
+    h ^ (h >> 31)
+}
+
+/// Une valeur qui rejoint `goal` en douceur, depuis là où elle est.
+pub fn Keep.slide(mut k: Keep, key: u64, goal: f32, ms: f32) -> f32 {
+    if k.still { return goal }
+    let .Some(s) = k.slides.lookup(key) else {
+        k.slides.insert(key, Slide { from: goal, to: goal, at: k.now })
+        return goal
+    }
+    let t = k.now.saturating_sub(s.at).to_f32() / (ms * 1000000.0)
+    let at = if t >= 1.0 { s.to } else { s.from + (s.to - s.from) * ease(t) }
+    if goal != s.to {
+        k.slides.insert(key, Slide { from: at, to: goal, at: k.now })
+        k.moving = true
+        return at
+    }
+    if t < 1.0 { k.moving = true }
+    at
+}
+
+@derive(Copy) struct Spring { at: f32, speed: f32 = 0.0, seen: u64, rest: f32 = 0.0 }
+
+/// Un ressort amorti : une forme qui change d'avis en chemin ne saute ni ne recommence.
+pub fn Keep.spring(mut k: Keep, key: u64, goal: f32) -> f32 {
+    let .Some(s) = k.springs.lookup(key) else {
+        k.springs.insert(key, Spring { at: goal, seen: k.now })
+        return goal
+    }
+    if k.still { s.at = goal; s.speed = 0.0 }
+    let dt = k.now.saturating_sub(s.seen).to_f32() / 1000000000.0
+    s.seen = k.now
+    if s.at == goal && s.speed == 0.0 { k.springs.insert(key, s); return goal }
+    // Après un repos l'horloge est vieille : le premier pas reste petit.
+    s.rest += if dt > 0.1 { 1.0 / 240.0 } else { std.num.min<f32>(dt, 0.064) }
+    while s.rest >= 1.0 / 240.0 {
+        s.rest -= 1.0 / 240.0
+        s.speed += (340.0 * (goal - s.at) - 29.0 * s.speed) / 240.0
+        s.at += s.speed / 240.0
+    }
+    if (goal - s.at).abs() < 0.25 && s.speed.abs() < 4.0 { s.at = goal; s.speed = 0.0 } else { k.moving = true }
+    k.springs.insert(key, s)
+    s.at
+}
+/// Pose un ressort sans mouvement.
+pub fn Keep.seat(mut k: Keep, key: u64, at: f32) { k.springs.insert(key, Spring { at, seen: k.now }) }
+
+/// Une glissade dont la toute première image part de `from`.
+pub fn Keep.slide_from(mut k: Keep, key: u64, from: f32, goal: f32, ms: f32) -> f32 {
+    if !k.still && k.slides.lookup(key) is .None { k.slides.insert(key, Slide { from, to: from, at: k.now }) }
+    k.slide(key, goal, ms)
+}
+
+/// Place une valeur sans transition.
+pub fn Keep.snap(mut k: Keep, key: u64, goal: f32) { k.slides.insert(key, Slide { from: goal, to: goal, at: k.now }) }
+
+/// L'avancée d'une entrée en scène, qui recommence si l'élément a disparu entre-temps.
+pub fn Keep.enter(mut k: Keep, key: u64, ms: f32) -> f32 {
+    if k.still { return 1.0 }
+    let from = k.now
+    if k.entries.lookup(key) is .Some(e) && e.seen + 1 >= k.frame { from = e.at }
+    k.entries.insert(key, Entry { at: from, seen: k.frame })
+    let t = k.now.saturating_sub(from).to_f32() / (ms * 1000000.0)
+    if t >= 1.0 { return 1.0 }
+    k.moving = true
+    ease(t)
+}
+
+/// Secondes écoulées pour un signe de vie, ou rien si l'utilisateur veut du calme.
+pub fn Keep.pulse(mut k: Keep) -> f32 {
+    if k.still { return 0.0 }
+    k.alive = true
+    ((k.now / 1000000) % 3600000).to_f32() * 0.001
+}
+
+pub fn Keep.scroll(k: Keep, id: u64) -> f32 { k.scrolls.lookup(id) ?? 0.0 }
+pub fn Keep.scroll_to(mut k: Keep, id: u64, y: f32) { k.scrolls.insert(id, std.num.max<f32>(y, 0.0)) }
+/// Hauteur visible d'une zone qui défile, à la dernière image.
+pub fn Keep.room(k: Keep, id: u64) -> f32 { k.rooms.lookup(id) ?? 600.0 }
+/// Où était cette boîte à la dernière image.
+pub fn Keep.rect(k: Keep, id: u64) -> Option<ui.Rect> { k.rects.lookup(id) }
+
+/// Amène l'élément qui va de `top` à `top + h` dans la partie visible d'une liste.
+pub fn Keep.reveal(mut k: Keep, id: u64, top: f32, h: f32) {
+    let at = k.scroll(id)
+    let room = k.room(id)
+    if top < at { k.scroll_to(id, top) } else if top + h > at + room { k.scroll_to(id, top + h - room) }
+}
+
+pub fn Keep.begin(mut k: Keep, now: u64) {
+    k.now = now
+    k.frame += 1
+    k.moving = false
+    k.alive = false
+    k.drift = false
+    k.photos.turn = k.frame
+    if k.widths.len() > 20000 { k.widths = Map.new() }
+    if k.flows.len() > 3000 { k.flows = Map.new() }
+    if k.slides.len() > 6000 { k.slides = Map.new() }
+    if k.entries.len() > 3000 { k.entries = Map.new() }
+}
+
+/// Oublie les mesures : la fenêtre vient d'ouvrir avec ses vraies polices.
+pub fn Keep.forget(mut k: Keep) { k.widths = Map.new(); k.flows = Map.new() }
+
+/// Largeur d'une ligne de texte.
+pub fn Keep.width(mut k: Keep, text: str, size: f32, face: u8) -> f32 needs { prose.Ruler } {
+    if text == "" { return 0.0 }
+    let key = name(text, (size * 64.0).to_u64() * 256 + face.to_u64())
+    if k.widths.lookup(key) is .Some(w) { return w }
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(text, size, face, [text.len()], mut pens)
+    k.widths.insert(key, pens[0])
+    pens[0]
+}
+
+// ------------------------------------------------------------------------------------ Dessin
+
+@derive(Copy, Eq) pub enum Shape { Plate, Word, Image, Arc, Line }
+
+/// Une forme, aux coordonnées de la fenêtre et de couleur définitive.
+@derive(Copy)
+pub struct Op {
+    pub shape: Shape
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32
+    pub fill: ui.Color = ui.Color.clear()
+    pub rim: ui.Color = ui.Color.clear()
+    pub rim_w: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub shadow: u8 = 0
+    pub size: f32 = 0.0
+    pub face: u8 = 0
+    pub from: u32 = 0
+    pub to: u32 = 0
+    /// Rang dans `clips`.
+    pub clip: u32 = 0
+    pub image: u32 = 0
+    pub alpha: f32 = 1.0
+    /// Force du second passage qui épaissit un texte.
+    pub bold: f32 = 0.0
+}
+@derive(Copy) pub struct Clip { pub at: ui.Rect, pub radius: f32 = 0.0 }
+
+/// Le pinceau : il reçoit des couleurs d'écran et rend des formes opaques chaque fois que le fond
+/// est connu. La carte graphique mélange en lumière linéaire, la version Rust non.
+pub struct Brush {
+    pub ops: Vec<Op> = []
+    pub clips: Vec<Clip> = []
+    pub text: str = ""
+    pub clip: u32 = 0
+    pub fade: f32 = 1.0
+    /// Couleur sous le pinceau, et si elle est vraiment unie.
+    pub under: u32 = 0x1a1a1bff
+    pub solid: bool = true
+    pub accent: u64 = 0
+    pub base: u64 = 0
+    /// Rien ne s'y peint : le verre d'Apple, sous la surface, se voit à cet endroit.
+    pub gap: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+/// `top` posé sur une couleur opaque.
+pub fn over(top: u32, under: u32) -> u32 {
+    let a = top & 255
+    if a == 255 { return top }
+    let out: u32 = 255
+    for s in [24u32, 16u32, 8u32] {
+        let c = (((top >> s) & 255) * a + ((under >> s) & 255) * (255 - a) + 127) / 255
+        out |= c << s
+    }
+    out
+}
+
+/// La même couleur, `k` fois plus transparente.
+pub fn thin(rgba: u32, k: f32) -> u32 {
+    let a = ((rgba & 255).to_f32() * std.num.clamp<f32>(k, 0.0, 1.0) + 0.5).to_u32()
+    (rgba & 0xffffff00) | a
+}
+
+/// Entre deux couleurs opaques.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 { over(thin(b | 255, t), a | 255) }
+
+priv fn linear(rgba: u32) -> ui.Color { ui.Color.from_rgb(rgba >> 8, (rgba & 255).to_f32() / 255.0) }
+
+pub fn Brush.ink(b: Brush, rgba: u32) -> ui.Color {
+    let c = look.tone(rgba, b.accent, b.base)
+    if b.fade < 1.0 { c = thin(c, b.fade) }
+    if (c & 255) == 255 { return linear(c) }
+    if b.solid { return linear(over(c, b.under)) }
+    look.glaze(c, b.under)
+}
+
+pub fn Brush.reset(mut b: Brush, w: f32, h: f32) {
+    b.ops.clear()
+    b.clips.clear()
+    b.text = ""
+    b.clip = 0
+    b.fade = 1.0
+    b.clips.push(Clip { at: ui.Rect.new(0.0, 0.0, w, h) })
+}
+
+pub fn Brush.plate(mut b: Brush, x: f32, y: f32, w: f32, h: f32, rgba: u32, radius: f32 = 0.0) {
+    if w <= 0.0 || h <= 0.0 || (rgba & 255) == 0 { return }
+    b.ops.push(Op { shape: .Plate, x, y, w, h, fill: b.ink(rgba), radius, clip: b.clip })
+}
+
+/// Un voile noir sur tout ce qui est déjà peint. Chaque couleur est assombrie elle-même : un vrai
+/// voile, mélangé en lumière linéaire, noircirait trop les gris du fond.
+pub fn Brush.shroud(mut b: Brush, rgba: u32) {
+    let left = 1.0 - (thin(rgba, b.fade) & 255).to_f32() / 255.0
+    if left >= 1.0 { return }
+    let was = ui.Color.clear()
+    let now = was
+    for o in mut b.ops {
+        if o.shape == .Image { o.alpha *= left; continue }
+        if !same(o.fill, was) { was = o.fill; now = shade(was, left) }
+        o.fill = now
+        if o.rim.a > 0.0 { o.rim = shade(o.rim, left) }
+    }
+}
+priv fn same(a: ui.Color, b: ui.Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+priv fn shade(c: ui.Color, k: f32) -> ui.Color { ui.Color { r: dark(c.r, k), g: dark(c.g, k), b: dark(c.b, k), a: c.a } }
+/// Une lumière linéaire dont la valeur d'écran est multipliée par `k`.
+priv fn dark(v: f32, k: f32) -> f32 {
+    let s = (if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 0.41666667) - 0.055 }) * k
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// Un mot sur une ligne : `y` est le haut de la ligne, `line` sa hauteur.
+pub fn Brush.word(mut b: Brush, text: str, x: f32, y: f32, line: f32, w: f32, size: f32, face: u8, rgba: u32) {
+    if text == "" || (rgba & 255) == 0 { return }
+    let from = b.text.len().to_u32()
+    b.text.push(text)
+    let h = prose.box_h(size)
+    // GPUI pose la ligne de base sur le pixel du dessus, Blood sur le plus proche.
+    b.ops.push(Op { shape: .Word, x, y: y + (line - h) * 0.5 - 0.25, w: w + size, h, size, face, fill: b.ink(rgba), from, to: b.text.len().to_u32(), clip: b.clip, bold: look.BOLD })
+}
+
+/// Une icône de la police, dans un carré de `size` points.
+pub fn Brush.icon(mut b: Brush, code: u32, x: f32, y: f32, size: f32, rgba: u32) {
+    let behind = icones.veil(code)
+    if behind > 0.0 { b.letter(code + 0x800, x, y, size, thin(rgba, behind)) }
+    b.letter(code, x, y, size, rgba)
+}
+
+priv fn Brush.letter(mut b: Brush, code: u32, x: f32, y: f32, size: f32, rgba: u32) {
+    if (rgba & 255) == 0 { return }
+    let from = b.text.len().to_u32()
+    std.text.push_scalar(mut b.text, code)
+    b.ops.push(Op { shape: .Word, x, y, w: size * 1.4, h: size, size, face: look.FACE_ICONS, fill: b.ink(rgba), from, to: b.text.len().to_u32(), clip: b.clip })
+}
+
+/// Part d'un cercle, dans le sens des aiguilles depuis le haut, en tours.
+pub fn Brush.arc(mut b: Brush, cx: f32, cy: f32, radius: f32, thick: f32, from: f32, length: f32, rgba: u32) {
+    if length <= 0.0 || (rgba & 255) == 0 { return }
+    b.ops.push(Op { shape: .Arc, x: cx, y: cy, w: from, h: std.num.min<f32>(length, 0.99999), radius, rim_w: thick, fill: b.ink(rgba), clip: b.clip })
+}
+
+pub fn Brush.line(mut b: Brush, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, rgba: u32) {
+    if (rgba & 255) == 0 { return }
+    b.ops.push(Op { shape: .Line, x: x0, y: y0, w: x1, h: y1, rim_w: thick, fill: b.ink(rgba), clip: b.clip })
+}
+
+/// Une flèche simple vers la droite, tournée de `turn` tours.
+pub fn Brush.chevron(mut b: Brush, x: f32, y: f32, size: f32, turn: f32, rgba: u32) {
+    let k = size / 24.0
+    let sn = std.f32.sin(turn * 6.2831853)
+    let cs = std.f32.cos(turn * 6.2831853)
+    let cx = x + size * 0.5
+    let cy = y + size * 0.5
+    // Les trois points du dessin, autour de son centre.
+    let tip = (cx + 3.0 * k * cs, cy + 3.0 * k * sn)
+    let top = (cx + (-3.0 * cs + 6.0 * sn) * k, cy + (-3.0 * sn - 6.0 * cs) * k)
+    let low = (cx + (-3.0 * cs - 6.0 * sn) * k, cy + (-3.0 * sn + 6.0 * cs) * k)
+    b.line(top.0, top.1, tip.0, tip.1, 2.0 * k, rgba)
+    b.line(tip.0, tip.1, low.0, low.1, 2.0 * k, rgba)
+}
+
+pub fn Brush.image(mut b: Brush, image: u32, x: f32, y: f32, w: f32, h: f32, radius: f32 = 0.0) {
+    if image == 0 { return }
+    b.ops.push(Op { shape: .Image, x, y, w, h, radius, image, alpha: b.fade, clip: b.clip })
+}
+
+/// Restreint le dessin à un rectangle. Renvoie de quoi revenir en arrière.
+pub fn Brush.enclose(mut b: Brush, at: ui.Rect, radius: f32 = 0.0) -> u32 {
+    let old = b.clip
+    let c = b.clips[old.to_u64()].at
+    let x0 = std.num.max<f32>(at.x, c.x)
+    let y0 = std.num.max<f32>(at.y, c.y)
+    let x1 = std.num.min<f32>(at.x + at.w, c.x + c.w)
+    let y1 = std.num.min<f32>(at.y + at.h, c.y + c.h)
+    // Un coin arrondi n'a de sens que si le rectangle n'a pas été coupé.
+    let whole = x0 == at.x && y0 == at.y && x1 == at.x + at.w && y1 == at.y + at.h
+    b.clips.push(Clip { at: ui.Rect.new(x0, y0, std.num.max<f32>(x1 - x0, 0.0), std.num.max<f32>(y1 - y0, 0.0)), radius: if whole { radius } else { 0.0 } })
+    b.clip = (b.clips.len() - 1).to_u32()
+    old
+}
+
+pub fn Brush.sees(b: Brush, y: f32, h: f32) -> bool {
+    let c = b.clips[b.clip.to_u64()].at
+    y < c.y + c.h && y + h > c.y
+}
+
+// ------------------------------------------------------------------------------------- Arbre
+
+/// Un lien à l'écran : sa place, son adresse et le texte qui le porte.
+@derive(Copy) struct Zone { at: ui.Rect, link: u32, node: u32 }
+
+pub struct Tree {
+    pub keep: Keep = Keep {}
+    pub brush: Brush = Brush {}
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    nodes: Vec<Node> = []
+    bytes: str = ""
+    marks: Vec<prose.Mark> = []
+    acts: Vec<desk.Msg> = []
+    tips: Vec<str> = []
+    links: Vec<str> = []
+    zones: Vec<Zone> = []
+    /// Boîte ouverte.
+    at: u32 = 0
+    /// Pointeur, et bouton enfoncé.
+    pub px: f32 = -1.0
+    pub py: f32 = -1.0
+    pub held: bool = false
+    /// Le pointeur est sur un lien d'un brouillon.
+    pub hand: bool = false
+    /// Boîtes sous le pointeur, de l'arrière vers l'avant.
+    hots: Vec<u32> = []
+}
+
+/// Vide l'arbre pour une nouvelle image et ouvre la racine.
+pub fn Tree.begin(mut t: Tree, now: u64, w: f32, h: f32) {
+    t.keep.begin(now)
+    t.w = w
+    t.h = h
+    t.nodes.clear()
+    t.bytes = ""
+    t.marks.clear()
+    t.acts.clear()
+    t.tips.clear()
+    t.links.clear()
+    t.nodes.push(Node { b: Box { w, h }, kind: .Col, id: 1, parent: NIL })
+    t.at = 0
+}
+
+priv fn add(mut t: Tree, b: Box, kind: Kind) -> u32 {
+    let i = t.nodes.len().to_u32()
+    let up = t.at.to_u64()
+    let nth = t.nodes[up].kids
+    let id = if b.id != 0 { b.id } else { mixed(t.nodes[up].id, nth.to_u64() + 1) }
+    let n = Node { b, kind, id, parent: t.at }
+    if b.rise_ms > 0.0 { n.rise = t.keep.enter(mixed(id, 77), b.rise_ms) }
+    t.nodes.push(n)
+    t.nodes[up].kids = nth + 1
+    if t.nodes[up].first == NIL { t.nodes[up].first = i } else {
+        let last = t.nodes[up].last.to_u64()
+        t.nodes[last].next = i
+    }
+    t.nodes[up].last = i
+    i
+}
+
+/// Des enfants côte à côte, centrés en hauteur.
+pub fn Tree.row(mut t: Tree, b: Box, body: |mut Tree| -> ()) {
+    let old = t.at
+    t.at = add(mut t, b, .Row)
+    body(mut t)
+    t.at = old
+}
+
+/// Des enfants l'un sous l'autre, sur toute la largeur.
+pub fn Tree.col(mut t: Tree, b: Box, body: |mut Tree| -> ()) {
+    let old = t.at
+    t.at = add(mut t, b, .Col)
+    body(mut t)
+    t.at = old
+}
+
+/// Une boîte sans contenu : un fond, un trait, un espace.
+pub fn Tree.rect(mut t: Tree, b: Box) { let _ = add(mut t, b, .Col) }
+/// Un échantillon de couleur.
+pub fn Tree.dot(mut t: Tree, rgba: u32, size: f32, radius: f32, rim: u32 = 0, b: Box = Box {}) { t.rect(Box { w: size, h: size, radius, bg: rgba, raw: true, rim, ..b }) }
+/// Une barre dont la part pleine suit la largeur de sa boîte.
+pub fn Tree.level(mut t: Tree, part: f32, h: f32, back: u32, ink: u32) {
+    let i = add(mut t, Box { flex: 1.0, h }, .Level).to_u64()
+    t.nodes[i].part = part
+    t.nodes[i].ty = Type { size: h, ink, hot: back }
+}
+pub fn Tree.space(mut t: Tree) { t.rect(Box { flex: 1.0 }) }
+
+pub fn Tree.text(mut t: Tree, text: str, ty: Type, b: Box = Box {}) {
+    let i = add(mut t, b, .Text).to_u64()
+    let from = t.bytes.len().to_u32()
+    t.bytes.push(text)
+    t.nodes[i].ty = ty
+    t.nodes[i].from = from
+    t.nodes[i].to = t.bytes.len().to_u32()
+}
+
+/// Un texte dont les passages ont leur propre style. Il va toujours à la ligne.
+pub fn Tree.rich(mut t: Tree, text: str, marks: [prose.Mark], ty: Type, b: Box = Box {}) {
+    let i = t.nodes.len()
+    t.text(text, Type { wrap: true, ..ty }, b)
+    t.nodes[i].marks = t.marks.len().to_u32()
+    for m in marks { t.marks.push(m) }
+    t.nodes[i].marks_to = t.marks.len().to_u32()
+}
+
+/// Un message : passages stylés, liens et logos. `links` donne l'adresse de chaque numéro de lien.
+pub fn Tree.prose(mut t: Tree, text: str, marks: [prose.Mark], links: [str], ty: Type, b: Box = Box {}) {
+    if text == "" { return }
+    let i = t.nodes.len()
+    t.rich(text, marks, ty, b)
+    t.nodes[i].links = t.links.len().to_u32()
+    for l in links { t.links.push(l.clone()) }
+}
+
+pub fn Tree.icon(mut t: Tree, code: u32, size: f32, ink: u32, hot: u32 = 0, b: Box = Box {}) {
+    let i = add(mut t, Box { w: size, h: size, ..b }, .Icon).to_u64()
+    t.nodes[i].code = code
+    t.nodes[i].ty = Type { size, ink, hot }
+}
+
+/// Une icône qui passe à sa version en deux tons quand son groupe est survolé, ou choisi.
+pub fn Tree.control(mut t: Tree, code: u32, size: f32, ink: u32, on: bool = false, b: Box = Box {}) {
+    let i = add(mut t, Box { w: size, h: size, ..b }, .Control).to_u64()
+    t.nodes[i].code = code
+    t.nodes[i].ty = Type { size, ink }
+    t.nodes[i].on = on
+}
+
+/// Un chevron qui tourne quand on ouvre : vers le bas, ou vers le haut si `up`.
+pub fn Tree.chevron(mut t: Tree, open: bool, up: bool, size: f32, b: Box = Box {}) {
+    let i = add(mut t, Box { w: size, h: size, ..b }, .Chevron).to_u64()
+    t.nodes[i].ty = Type { size }
+    t.nodes[i].on = open
+    t.nodes[i].code = if up { 1 } else { 0 }
+}
+
+/// Un cercle fin rempli de `part`, dans un carré de `size` points.
+pub fn Tree.gauge(mut t: Tree, radius: f32, thick: f32, part: f32, ink: u32, size: f32, b: Box = Box {}) {
+    let i = add(mut t, Box { w: size, h: size, ..b }, .Gauge).to_u64()
+    t.nodes[i].ty = Type { size: radius, line: thick, ink }
+    t.nodes[i].part = part
+}
+
+pub fn Tree.orb(mut t: Tree, m: orbe.Morph, tint: u32, size: f32, b: Box = Box {}) {
+    let i = add(mut t, Box { w: size, h: size, ..b }, .Orb).to_u64()
+    t.nodes[i].ty = Type { size, ink: tint }
+    t.nodes[i].morph = m
+}
+
+/// Un texte qu'une lumière douce traverse, pour une étape en cours.
+pub fn Tree.sheen(mut t: Tree, text: str, size: f32, face: u8, b: Box = Box {}) {
+    let i = t.nodes.len()
+    t.text(text, Type { size, face }, b)
+    t.nodes[i].on = true
+}
+
+/// Une surface dessinée par l'appelant, reconnue par `code`.
+pub fn Tree.hole(mut t: Tree, code: u32, b: Box) {
+    let i = add(mut t, b, .Hole).to_u64()
+    t.nodes[i].code = code
+}
+
+pub fn Tree.picture(mut t: Tree, image: u32, w: f32, h: f32, b: Box = Box {}) {
+    let i = add(mut t, Box { w, h, ..b }, .Picture).to_u64()
+    t.nodes[i].code = image
+}
+
+priv fn keep_act(mut t: Tree, move m: desk.Msg) -> u32 {
+    t.acts.push(move m)
+    t.acts.len().to_u32()
+}
+
+/// Ce que fait un clic sur la boîte ouverte. Le pointeur y devient une main.
+pub fn Tree.on(mut t: Tree, move m: desk.Msg) {
+    let a = keep_act(mut t, move m)
+    let i = t.at.to_u64()
+    t.nodes[i].act = a
+    if t.nodes[i].b.cursor == .Default { t.nodes[i].b.cursor = .Pointer }
+}
+/// Ce que fait un clic du bouton droit, ou avec ⌃.
+pub fn Tree.on_alt(mut t: Tree, move m: desk.Msg) { let a = keep_act(mut t, move m); t.nodes[t.at.to_u64()].alt = a }
+/// Ce que fait un appui, avant le relâchement.
+pub fn Tree.on_down(mut t: Tree, move m: desk.Msg) { let a = keep_act(mut t, move m); t.nodes[t.at.to_u64()].down = a }
+/// Ce que fait le pointeur en passant sur la boîte ouverte, sans clic.
+pub fn Tree.on_over(mut t: Tree, move m: desk.Msg) { let a = keep_act(mut t, move m); t.nodes[t.at.to_u64()].over = a }
+/// La boîte ouverte se déplace à la souris ; `m` part au premier mouvement.
+pub fn Tree.on_drag(mut t: Tree, move m: desk.Msg) { let a = keep_act(mut t, move m); t.nodes[t.at.to_u64()].drag = a }
+
+pub fn Tree.tip(mut t: Tree, text: str) {
+    t.tips.push(text.clone())
+    t.nodes[t.at.to_u64()].tip = t.tips.len().to_u32()
+}
+
+/// La boîte ouverte était-elle sous le pointeur à la dernière image ?
+pub fn Tree.over(t: Tree) -> bool { t.hot(t.nodes[t.at.to_u64()].id) }
+pub fn Tree.hot(t: Tree, id: u64) -> bool {
+    let .Some(r) = t.keep.rects.lookup(id) else { return false }
+    t.px >= r.x && t.px < r.x + r.w && t.py >= r.y && t.py < r.y + r.h
+}
+/// Nom de la boîte ouverte, pour ses transitions.
+pub fn Tree.here(t: Tree) -> u64 { t.nodes[t.at.to_u64()].id }
+
+/// Une valeur propre à la boîte ouverte qui rejoint `goal` en douceur.
+pub fn Tree.slide(mut t: Tree, nth: u64, goal: f32, ms: f32) -> f32 { t.keep.slide(mixed(t.here(), nth + 500), goal, ms) }
+
+// ------------------------------------------------------------------------------------- Mesure
+
+priv fn bounded(v: f32, lo: f32, hi: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(v, hi), lo) }
+
+priv fn edge_w(b: Box) -> f32 {
+    let r = if b.rim != 0 { b.rim_w * 2.0 } else { (if b.rim_l != 0 { b.rim_w } else { 0.0 }) + (if b.rim_r != 0 { b.rim_w } else { 0.0 }) }
+    b.px * 2.0 + b.pl + b.pr + r
+}
+priv fn edge_h(b: Box) -> f32 {
+    let r = if b.rim != 0 { b.rim_w * 2.0 } else { (if b.rim_t != 0 { b.rim_w } else { 0.0 }) + (if b.rim_b != 0 { b.rim_w } else { 0.0 }) }
+    b.py * 2.0 + b.pt + b.pb + r
+}
+priv fn edge_l(b: Box) -> f32 { b.px + b.pl + (if b.rim != 0 || b.rim_l != 0 { b.rim_w } else { 0.0 }) }
+priv fn edge_t(b: Box) -> f32 { b.py + b.pt + (if b.rim != 0 || b.rim_t != 0 { b.rim_w } else { 0.0 }) }
+
+pub fn leading(ty: Type) -> f32 { if ty.line > 0.0 { ty.line } else { std.f32.round(ty.size * 1.618034) } }
+
+/// Répartit un texte sur des lignes, une seule fois par largeur.
+priv fn flow_key(mut t: Tree, i: u64, room: f32) -> u64 needs { prose.Ruler } {
+    let n = t.nodes[i]
+    let text: view str = t.bytes[n.from.to_u64()..n.to.to_u64()]
+    let key = name(text, (n.ty.size * 64.0).to_u64() * 65536 + n.ty.face.to_u64() * 256 + (room * 4.0).to_u64() * 16777216)
+    for m in n.marks..n.marks_to {
+        let k = t.marks[m.to_u64()]
+        key = mixed(key, k.to * 512 + k.face.to_u64() * 2 + (if k.chip { 1 } else { 0 }))
+    }
+    if t.keep.flows.contains(key) { return key }
+    let frags: Vec<prose.Frag> = []
+    let marks: Vec<prose.Mark> = []
+    if n.marks == n.marks_to { marks.push(prose.Mark { to: text.len(), face: n.ty.face }) }
+    for m in n.marks..n.marks_to { marks.push(t.marks[m.to_u64()]) }
+    let lines = prose.flow(text, marks, n.ty.size, room, mut frags)
+    let w: f32 = 0.0
+    for f in frags { w = std.num.max<f32>(w, f.x + f.w) }
+    t.keep.flows.insert(key, Flow { lines, w: std.num.min<f32>(w, room), frags: move frags })
+    key
+}
+
+/// Taille d'une boîte avec ses bordures, sans ses marges, quand `room` points sont disponibles.
+priv fn measure(mut t: Tree, i: u64, room: f32) -> (f32, f32) needs { prose.Ruler } {
+    let n = t.nodes[i]
+    if n.tried == room { return (n.nat_w, n.nat_h) }
+    let b = n.b
+    let fixed = if b.w >= 0.0 { b.w } else if b.w == FULL && room < HUGE { room } else { AUTO }
+    let most = std.num.min<f32>(if fixed >= 0.0 { fixed } else { room }, b.max_w)
+    let inner = if most >= HUGE { HUGE } else { std.num.max<f32>(most - edge_w(b), 0.0) }
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    if n.kind == .Text {
+        let text: view str = t.bytes[n.from.to_u64()..n.to.to_u64()]
+        let one = if n.marks == n.marks_to { t.keep.width(text, n.ty.size, n.ty.face) } else { HUGE }
+        if n.ty.wrap && (one > inner || n.marks != n.marks_to || text.contains("\n")) {
+            let key = flow_key(mut t, i, inner)
+            if t.keep.flows.get_view(key) is .Some(f) {
+                w = f.w
+                h = f.lines.to_f32() * leading(n.ty)
+            }
+        } else {
+            w = if n.ty.cut || n.ty.melt { std.num.min<f32>(one, inner) } else { one }
+            h = leading(n.ty)
+        }
+    } else if n.kind == .Row {
+        w = spread(mut t, i, inner)
+        let c = n.first
+        while c != NIL {
+            let k = t.nodes[c.to_u64()]
+            if !k.b.abs {
+                let tall = if k.b.h >= 0.0 { k.b.h } else { let (_, kh) = measure(mut t, c.to_u64(), k.w); kh }
+                h = std.num.max<f32>(h, bounded(tall, k.b.min_h, k.b.max_h) + k.b.mt + k.b.mb)
+            }
+            c = k.next
+        }
+    } else if n.kind == .Col {
+        let c = n.first
+        let count: u64 = 0
+        while c != NIL {
+            let k = t.nodes[c.to_u64()]
+            if !k.b.abs {
+                let side = k.b.ml + k.b.mr
+                let have = if inner >= HUGE { HUGE } else { std.num.max<f32>(inner - side, 0.0) }
+                let (kw, kh) = measure(mut t, c.to_u64(), have)
+                w = std.num.max<f32>(w, kw + side)
+                h += kh + k.b.mt + k.b.mb
+                count += 1
+            }
+            c = k.next
+        }
+        if count > 1 { h += b.gap * (count - 1).to_f32() }
+    }
+    w = bounded(if fixed >= 0.0 { fixed } else { w + edge_w(b) }, b.min_w, b.max_w)
+    h = bounded(if b.h >= 0.0 { b.h } else { h + edge_h(b) }, b.min_h, b.max_h)
+    t.nodes[i].tried = room
+    t.nodes[i].nat_w = w
+    t.nodes[i].nat_h = h
+    (w, h)
+}
+
+/// Donne leur largeur aux enfants d'une rangée de `inner` points ; renvoie la largeur occupée.
+priv fn spread(mut t: Tree, i: u64, inner: f32) -> f32 needs { prose.Ruler } {
+    let gap = t.nodes[i].b.gap
+    let used: f32 = 0.0
+    let greed: f32 = 0.0
+    let give: f32 = 0.0
+    let count: u64 = 0
+    let c = t.nodes[i].first
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        if !k.b.abs {
+            let side = k.b.ml + k.b.mr
+            let w = if k.b.flex > 0.0 && inner < HUGE { k.b.min_w } else {
+                let (kw, _) = measure(mut t, c.to_u64(), if inner >= HUGE { HUGE } else { std.num.max<f32>(inner - side, 0.0) })
+                kw
+            }
+            t.nodes[c.to_u64()].w = w
+            used += w + side
+            greed += k.b.flex + k.b.grow
+            if k.b.soft { give += w }
+            count += 1
+        }
+        c = k.next
+    }
+    if count > 1 { used += gap * (count - 1).to_f32() }
+    if inner >= HUGE { return used }
+    let left = inner - used
+    if left > 0.0 && greed > 0.0 {
+        // Une boîte qui atteint sa largeur maximale laisse le reste aux autres.
+        for _ in 0..3u64 {
+            let again: f32 = 0.0
+            let still: f32 = 0.0
+            c = t.nodes[i].first
+            while c != NIL {
+                let k = t.nodes[c.to_u64()]
+                let part = k.b.flex + k.b.grow
+                if !k.b.abs && part > 0.0 && k.w < k.b.max_w {
+                    let want = k.w + left * part / greed
+                    let got = std.num.min<f32>(want, k.b.max_w)
+                    again += want - got
+                    if got < k.b.max_w { still += part }
+                    t.nodes[c.to_u64()].w = got
+                }
+                c = k.next
+            }
+            if again <= 0.01 || still <= 0.0 { left = again; break }
+            left = again
+            greed = still
+        }
+        return inner - left
+    }
+    if left < -0.01 && give > 0.0 {
+        c = t.nodes[i].first
+        while c != NIL {
+            let k = t.nodes[c.to_u64()]
+            if !k.b.abs && k.b.soft { t.nodes[c.to_u64()].w = std.num.max<f32>(k.w + left * k.w / give, k.b.min_w) }
+            c = k.next
+        }
+        return inner
+    }
+    used
+}
+
+// ----------------------------------------------------------------------------------- Placement
+
+priv fn spot(at: Align, room: f32, size: f32) -> f32 {
+    match at { .Center => (room - size) * 0.5, .End => room - size, _ => 0.0 }
+}
+
+/// Donne à une boîte sa place définitive, puis à tout ce qu'elle contient.
+priv fn place(mut t: Tree, i: u64, x: f32, y: f32, w: f32, h: f32) needs { prose.Ruler } {
+    let n = t.nodes[i]
+    let b = n.b
+    let y = y + b.rise * (1.0 - n.rise)
+    t.nodes[i].x = x
+    t.nodes[i].y = y
+    t.nodes[i].w = w
+    t.nodes[i].h = h
+    if b.id != 0 { t.keep.rects.insert(b.id, ui.Rect.new(x, y, w, h)) }
+    if n.kind != .Row && n.kind != .Col { return }
+    let ix = x + edge_l(b)
+    let iy = y + edge_t(b)
+    let iw = std.num.max<f32>(w - edge_w(b), 0.0)
+    let ih = std.num.max<f32>(h - edge_h(b), 0.0)
+    if b.scroll {
+        let (_, full) = tall(mut t, i, iw, HUGE)
+        let most = std.num.max<f32>(full - ih, 0.0)
+        let at = bounded(t.keep.scroll(b.id), 0.0, most)
+        t.keep.scrolls.insert(b.id, at)
+        t.keep.rooms.insert(b.id, ih)
+        t.nodes[i].full = full
+        t.nodes[i].slip = at
+        iy -= at
+        ih = std.num.max<f32>(full, ih)
+    }
+    if n.kind == .Row { place_row(mut t, i, ix, iy, iw, ih) } else { place_col(mut t, i, ix, iy, iw, ih) }
+    place_free(mut t, i, x, y, w, h)
+}
+
+priv fn place_row(mut t: Tree, i: u64, ix: f32, iy: f32, iw: f32, ih: f32) needs { prose.Ruler } {
+    let b = t.nodes[i].b
+    let slip: f32 = 0.0
+    let used: f32 = 0.0
+    if b.scroll_x {
+        used = spread(mut t, i, HUGE)
+        slip = bounded(t.keep.scroll(b.id), 0.0, std.num.max<f32>(used - iw, 0.0))
+        t.keep.scrolls.insert(b.id, slip)
+        t.nodes[i].full = used
+        t.nodes[i].slip = slip
+    } else { used = spread(mut t, i, iw) }
+    let count: u64 = 0
+    let c = t.nodes[i].first
+    while c != NIL { let k = t.nodes[c.to_u64()]; if !k.b.abs { count += 1 }; c = k.next }
+    let free = std.num.max<f32>(iw - used, 0.0)
+    let gap = b.gap + (if b.justify == .Between && count > 1 { free / (count - 1).to_f32() } else { 0.0 })
+    let cx = ix - slip + (match b.justify { .Center => (iw - used) * 0.5, .End => iw - used, _ => 0.0 })
+    let way = if b.align == .Auto { Align.Center } else { b.align }
+    c = t.nodes[i].first
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        if !k.b.abs {
+            let own = if k.b.own == .Auto { way } else { k.b.own }
+            let room = ih - k.b.mt - k.b.mb
+            let kh = if k.b.h >= 0.0 { k.b.h } else if k.b.h == FULL || own == .Stretch { room } else { let (_, nat) = measure(mut t, c.to_u64(), k.w); nat }
+            kh = bounded(kh, k.b.min_h, k.b.max_h)
+            place(mut t, c.to_u64(), cx + k.b.ml, iy + k.b.mt + spot(own, room, kh), k.w, kh)
+            cx += k.w + k.b.ml + k.b.mr + gap
+        }
+        c = k.next
+    }
+}
+
+/// Largeurs et hauteurs des enfants d'une colonne. Renvoie la largeur et la hauteur occupées.
+priv fn tall(mut t: Tree, i: u64, iw: f32, ih: f32) -> (f32, f32) needs { prose.Ruler } {
+    let b = t.nodes[i].b
+    if t.nodes[i].kind == .Row {
+        let (w, h) = measure(mut t, i, t.nodes[i].w)
+        return (w, h - edge_h(b))
+    }
+    let used: f32 = 0.0
+    let greed: f32 = 0.0
+    let give: f32 = 0.0
+    let count: u64 = 0
+    let c = t.nodes[i].first
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        if !k.b.abs {
+            let side = k.b.ml + k.b.mr
+            let own = if k.b.own != .Auto { k.b.own } else if b.align == .Auto { Align.Stretch } else { b.align }
+            let have = std.num.max<f32>(iw - side, 0.0)
+            let w = if k.b.w >= 0.0 { k.b.w } else if k.b.w == FULL || own == .Stretch { have } else { let (kw, _) = measure(mut t, c.to_u64(), have); kw }
+            w = bounded(w, k.b.min_w, k.b.max_w)
+            let h = if k.b.flex > 0.0 && ih < HUGE { k.b.min_h } else if k.b.h >= 0.0 { k.b.h } else if k.b.h == FULL && ih < HUGE { ih } else { let (_, kh) = measure(mut t, c.to_u64(), w); kh }
+            h = bounded(h, k.b.min_h, k.b.max_h)
+            t.nodes[c.to_u64()].w = w
+            t.nodes[c.to_u64()].h = h
+            used += h + k.b.mt + k.b.mb
+            greed += k.b.flex + k.b.grow
+            if k.b.soft { give += h }
+            count += 1
+        }
+        c = k.next
+    }
+    if count > 1 { used += b.gap * (count - 1).to_f32() }
+    if ih >= HUGE { return (iw, used) }
+    let left = ih - used
+    if left > 0.0 && greed > 0.0 {
+        c = t.nodes[i].first
+        while c != NIL {
+            let k = t.nodes[c.to_u64()]
+            let part = k.b.flex + k.b.grow
+            if !k.b.abs && part > 0.0 { t.nodes[c.to_u64()].h = std.num.min<f32>(k.h + left * part / greed, k.b.max_h) }
+            c = k.next
+        }
+        return (iw, ih)
+    }
+    if left < -0.01 && give > 0.0 {
+        c = t.nodes[i].first
+        while c != NIL {
+            let k = t.nodes[c.to_u64()]
+            if !k.b.abs && k.b.soft { t.nodes[c.to_u64()].h = std.num.max<f32>(k.h + left * k.h / give, k.b.min_h) }
+            c = k.next
+        }
+        return (iw, ih)
+    }
+    (iw, used)
+}
+
+priv fn place_col(mut t: Tree, i: u64, ix: f32, iy: f32, iw: f32, ih: f32) needs { prose.Ruler } {
+    let b = t.nodes[i].b
+    let (_, used) = tall(mut t, i, iw, if b.scroll { HUGE } else { ih })
+    let count: u64 = 0
+    let c = t.nodes[i].first
+    while c != NIL { let k = t.nodes[c.to_u64()]; if !k.b.abs { count += 1 }; c = k.next }
+    let free = std.num.max<f32>(ih - used, 0.0)
+    let gap = b.gap + (if b.justify == .Between && count > 1 { free / (count - 1).to_f32() } else { 0.0 })
+    let cy = iy + (match b.justify { .Center => (ih - used) * 0.5, .End => ih - used, _ => 0.0 })
+    c = t.nodes[i].first
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        if !k.b.abs {
+            let own = if k.b.own != .Auto { k.b.own } else { b.align }
+            let room = iw - k.b.ml - k.b.mr
+            place(mut t, c.to_u64(), ix + k.b.ml + spot(own, room, k.w), cy + k.b.mt, k.w, k.h)
+            cy += k.h + k.b.mt + k.b.mb + gap
+        }
+        c = k.next
+    }
+}
+
+/// Les enfants absolus se placent depuis l'intérieur de la bordure du parent.
+priv fn place_free(mut t: Tree, i: u64, x: f32, y: f32, w: f32, h: f32) needs { prose.Ruler } {
+    let b = t.nodes[i].b
+    let bl = if b.rim != 0 || b.rim_l != 0 { b.rim_w } else { 0.0 }
+    let br = if b.rim != 0 || b.rim_r != 0 { b.rim_w } else { 0.0 }
+    let bt = if b.rim != 0 || b.rim_t != 0 { b.rim_w } else { 0.0 }
+    let bb = if b.rim != 0 || b.rim_b != 0 { b.rim_w } else { 0.0 }
+    let pw = w - bl - br
+    let ph = h - bt - bb
+    let c = t.nodes[i].first
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        if k.b.abs {
+            let both_x = k.b.left != FREE && k.b.right != FREE
+            let both_y = k.b.top != FREE && k.b.bottom != FREE
+            let kw = if k.b.w >= 0.0 { k.b.w } else if k.b.w == FULL { pw } else if both_x { pw - k.b.left - k.b.right } else {
+                let (nat, _) = measure(mut t, c.to_u64(), std.num.max<f32>(pw - (if k.b.left != FREE { k.b.left } else { 0.0 }) - (if k.b.right != FREE { k.b.right } else { 0.0 }), 0.0))
+                nat
+            }
+            kw = bounded(kw, k.b.min_w, k.b.max_w)
+            let kh = if k.b.h >= 0.0 { k.b.h } else if k.b.h == FULL { ph } else if both_y { ph - k.b.top - k.b.bottom } else { let (_, nat) = measure(mut t, c.to_u64(), kw); nat }
+            kh = bounded(kh, k.b.min_h, k.b.max_h)
+            let kx = if k.b.left != FREE { k.b.left } else if k.b.right != FREE { pw - k.b.right - kw } else { k.b.ml }
+            let ky = if k.b.top != FREE { k.b.top } else if k.b.bottom != FREE { ph - k.b.bottom - kh } else { k.b.mt }
+            place(mut t, c.to_u64(), x + bl + kx, y + bt + ky, kw, kh)
+        }
+        c = k.next
+    }
+}
+
+// ------------------------------------------------------------------------------------ Pointeur
+
+priv fn cut(r: ui.Rect, c: ui.Rect) -> ui.Rect {
+    let x0 = std.num.max<f32>(r.x, c.x)
+    let y0 = std.num.max<f32>(r.y, c.y)
+    let x1 = std.num.min<f32>(r.x + r.w, c.x + c.w)
+    let y1 = std.num.min<f32>(r.y + r.h, c.y + c.h)
+    ui.Rect.new(x0, y0, std.num.max<f32>(x1 - x0, 0.0), std.num.max<f32>(y1 - y0, 0.0))
+}
+
+priv fn scan(mut t: Tree, i: u64, clip: ui.Rect) {
+    let n = t.nodes[i]
+    let seen = cut(ui.Rect.new(n.x, n.y, n.w, n.h), clip)
+    let inside = t.px >= seen.x && t.px < seen.x + seen.w && t.py >= seen.y && t.py < seen.y + seen.h
+    if inside {
+        if n.b.block {
+            for h in t.hots { t.nodes[h.to_u64()].hot = false }
+            t.hots.clear()
+        }
+        t.nodes[i].hot = true
+        t.hots.push(i.to_u32())
+    }
+    let next = if n.b.clip || n.b.scroll || n.b.scroll_x { seen } else { clip }
+    let c = n.first
+    while c != NIL {
+        scan(mut t, c.to_u64(), next)
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+/// Place tout l'arbre et retrouve ce qui est sous le pointeur.
+pub fn Tree.settle(mut t: Tree) needs { prose.Ruler } {
+    place(mut t, 0, 0.0, 0.0, t.w, t.h)
+    t.hots.clear()
+    scan(mut t, 0, ui.Rect.new(0.0, 0.0, t.w, t.h))
+}
+
+/// Déplace le pointeur sans refaire l'arbre. Vrai si le survol change quelque chose à l'écran.
+pub fn Tree.point(mut t: Tree, x: f32, y: f32) -> bool {
+    t.px = x
+    t.py = y
+    let old: Vec<u32> = []
+    for h in t.hots { old.push(h); t.nodes[h.to_u64()].hot = false }
+    t.hots.clear()
+    if t.nodes.len() > 0 { scan(mut t, 0, ui.Rect.new(0.0, 0.0, t.w, t.h)) }
+    if old.len() != t.hots.len() { return true }
+    for k in 0..old.len() { if old[k] != t.hots[k] { return true } }
+    false
+}
+
+/// Ce qu'il faut faire pour un geste à cet endroit : la boîte la plus proche de l'avant qui le
+/// demande répond seule.
+@derive(Copy, Eq) pub enum Hand { Click, Alt, Down, Drag, Over }
+
+/// Le pointeur est-il dans cette boîte, à l'image affichée ?
+pub fn Tree.inside(t: Tree, id: u64) -> bool { for h in t.hots { if t.nodes[h.to_u64()].id == id { return true } }; false }
+
+/// Le lien sous le pointeur dans ce texte.
+priv fn link_in(t: Tree, node: u32) -> Option<u32> {
+    for z in t.zones { if z.node == node && t.px >= z.at.x && t.px < z.at.x + z.at.w && t.py >= z.at.y && t.py < z.at.y + z.at.h { return .Some(z.link) } }
+    .None
+}
+
+pub fn Tree.reach(t: Tree, hand: Hand) -> Option<(u64, desk.Msg)> {
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        if hand == .Click && link_in(t, t.hots[k]) is .Some(l) { return .Some((900000 + l.to_u64(), .Browse(t.links[l.to_u64()].clone()))) }
+        let n = t.nodes[t.hots[k].to_u64()]
+        let a = match hand { .Click => n.act, .Alt => n.alt, .Down => n.down, .Drag => n.drag, .Over => n.over }
+        if a > 0 { return .Some((n.id, t.acts[(a - 1).to_u64()].clone())) }
+    }
+    .None
+}
+
+/// La boîte qui défile sous le pointeur, si elle a de quoi.
+pub fn Tree.wheel(mut t: Tree, dx: f32, dy: f32) -> bool {
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        let n = t.nodes[t.hots[k].to_u64()]
+        let by = if n.b.scroll { dy } else if n.b.scroll_x { if dx != 0.0 { dx } else { 0.0 } } else { 0.0 }
+        if by == 0.0 { continue }
+        let room = if n.b.scroll { n.h - edge_h(n.b) } else { n.w - edge_w(n.b) }
+        if n.full <= room { continue }
+        let now = t.keep.scroll(n.b.id)
+        let to = bounded(now + by, 0.0, n.full - room)
+        if to == now { return false }
+        t.keep.scroll_to(n.b.id, to)
+        return true
+    }
+    false
+}
+
+pub fn Tree.cursor(t: Tree) -> ui.PointerCursor {
+    if t.hand { return .Pointer }
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        if link_in(t, t.hots[k]) is .Some(_) { return .Pointer }
+        let c = t.nodes[t.hots[k].to_u64()].b.cursor
+        if c != .Default { return c }
+    }
+    .Default
+}
+
+/// La surface sous le pointeur, avec sa place.
+pub fn Tree.surface(t: Tree) -> Option<(u32, ui.Rect)> {
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        let n = t.nodes[t.hots[k].to_u64()]
+        if n.kind == .Hole { return .Some((n.code, ui.Rect.new(n.x, n.y, n.w, n.h))) }
+        if n.act > 0 || n.b.block { return .None }
+    }
+    .None
+}
+
+/// L'étiquette de ce qui est survolé.
+pub fn Tree.hint(t: Tree) -> Option<(u64, str)> {
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        if link_in(t, t.hots[k]) is .Some(l) { return .Some((900000 + l.to_u64(), t.links[l.to_u64()].clone())) }
+        let n = t.nodes[t.hots[k].to_u64()]
+        if n.tip > 0 { return .Some((n.id, t.tips[(n.tip - 1).to_u64()].clone())) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------------------------ Peinture
+
+/// Peint l'arbre. `fill` dessine les surfaces de l'appelant.
+pub fn Tree.paint(mut t: Tree, fill: |u32, ui.Rect, mut Keep, mut Brush| -> ()) needs { prose.Ruler } {
+    t.brush.reset(t.w, t.h)
+    t.zones.clear()
+    draw(mut t, 0, false, fill)
+}
+
+priv fn draw(mut t: Tree, i: u64, warm: bool, fill: |u32, ui.Rect, mut Keep, mut Brush| -> ()) needs { prose.Ruler } {
+    let n = t.nodes[i]
+    let b = n.b
+    let fade = b.fade * n.rise
+    if b.fade_hover >= 0.0 && (n.hot || warm) { fade = b.fade_hover * n.rise }
+    if fade <= 0.001 { return }
+    let old = (t.brush.fade, t.brush.under, t.brush.solid, t.brush.clip)
+    t.brush.fade = old.0 * fade
+    let warm = if b.group || n.act > 0 { n.hot } else { warm }
+    // Le fond, puis ce qu'il devient au survol.
+    let bg = b.bg
+    if n.hot && b.hover != 0 { bg = b.hover }
+    let edge = b.rim != 0
+    let c = t.brush.clips[t.brush.clip.to_u64()].at
+    let shown = n.x < c.x + c.w && n.x + n.w > c.x && n.y < c.y + c.h && n.y + n.h > c.y
+    if shown && n.w > 0.0 && n.h > 0.0 {
+        if b.veil { t.brush.shroud(bg) } else if (bg & 255) != 0 || edge || b.shadow > 0 {
+            let fill = if b.raw { linear(bg) } else if (bg & 255) != 0 { t.brush.ink(bg) } else { ui.Color.clear() }
+            let under = t.brush.under
+            if (bg & 255) != 0 {
+                let c = look.tone(bg, t.brush.accent, t.brush.base)
+                t.brush.under = over(thin(c, t.brush.fade), t.brush.under)
+                if (c & 255) == 255 { t.brush.solid = true }
+            }
+            // Une bordure translucide se pose sur le fond de sa propre boîte, comme en CSS.
+            let rim = if edge { t.brush.ink(b.rim) } else { ui.Color.clear() }
+            let _ = under
+            t.brush.ops.push(Op { shape: .Plate, x: n.x, y: n.y, w: n.w, h: n.h, fill, rim, rim_w: if edge { b.rim_w } else { 0.0 }, radius: b.radius, shadow: b.shadow, clip: t.brush.clip })
+        }
+        if b.glide != 0 {
+            let on = t.keep.slide(mixed(n.id, 3), if n.hot { 1.0 } else { 0.0 }, 145.0)
+            if on > 0.0 { t.brush.plate(n.x, n.y, n.w, n.h, thin(b.glide, on), b.radius) }
+        }
+        if b.rim_t != 0 { t.brush.plate(n.x, n.y, n.w, b.rim_w, b.rim_t) }
+        if b.rim_b != 0 { t.brush.plate(n.x, n.y + n.h - b.rim_w, n.w, b.rim_w, b.rim_b) }
+        if b.rim_l != 0 { t.brush.plate(n.x, n.y, b.rim_w, n.h, b.rim_l) }
+        if b.rim_r != 0 { t.brush.plate(n.x + n.w - b.rim_w, n.y, b.rim_w, n.h, b.rim_r) }
+        match n.kind {
+            .Text => draw_text(mut t, i, warm)
+            .Icon => t.brush.icon(n.code, n.x, n.y, n.ty.size, if warm && n.ty.hot != 0 { n.ty.hot } else { n.ty.ink })
+            .Control => {
+                let on = t.keep.slide(mixed(n.id, 9), if n.on || warm { 1.0 } else { 0.0 }, 150.0)
+                let duo = icones.duo(n.code)
+                if duo == n.code { t.brush.icon(n.code, n.x, n.y, n.ty.size, blend(n.ty.ink, look.ICE, on)) } else {
+                    if on < 1.0 { t.brush.icon(n.code, n.x, n.y, n.ty.size, thin(n.ty.ink, 1.0 - on)) }
+                    if on > 0.0 { t.brush.icon(duo, n.x, n.y, n.ty.size, thin(look.ICE, on)) }
+                }
+            }
+            .Gauge => {
+                let part = t.keep.slide(mixed(n.id, 7), std.num.clamp<f32>(n.part, 0.0, 1.0), 260.0)
+                t.brush.arc(n.x + n.w * 0.5, n.y + n.h * 0.5, n.ty.size, n.ty.line, 0.0, 1.0, 0xffffff26)
+                if part > 0.004 { t.brush.arc(n.x + n.w * 0.5, n.y + n.h * 0.5, n.ty.size, n.ty.line, 0.0, part, n.ty.ink) }
+            }
+            .Orb => orbe.paint(n.morph, n.ty.ink, n.x, n.y, n.ty.size, mut t.keep, mut t.brush)
+            .Chevron => {
+                let on = t.keep.slide(mixed(n.id, 8), if n.on { 1.0 } else { 0.0 }, 175.0)
+                let up = n.code == 1
+                let turn = if up { 0.25 - 0.5 * on } else { 0.25 * on }
+                t.brush.chevron(n.x, n.y, n.ty.size, turn, blend(0xb5c1ceff, if up { look.ICE } else { 0xd6d6d8ff }, on))
+            }
+            .Level => {
+                let part = t.keep.slide(mixed(n.id, 6), std.num.clamp<f32>(n.part, 0.0, 1.0), 420.0)
+                t.brush.plate(n.x, n.y, n.w, n.h, n.ty.hot, n.h * 0.5)
+                t.brush.plate(n.x, n.y, n.w * part, n.h, n.ty.ink, std.num.min<f32>(n.h * 0.5, 2.0))
+            }
+            .Picture => t.brush.image(n.code, n.x, n.y, n.w, n.h, b.radius)
+            .Hole => fill(n.code, ui.Rect.new(n.x, n.y, n.w, n.h), mut t.keep, mut t.brush)
+            _ => {}
+        }
+    }
+    let clipped = b.clip || b.scroll || b.scroll_x
+    if shown || !clipped {
+        if clipped {
+            let e = if edge { b.rim_w } else { 0.0 }
+            let _ = t.brush.enclose(ui.Rect.new(n.x + e, n.y + e, n.w - e * 2.0, n.h - e * 2.0), std.num.max<f32>(b.radius - e, 0.0))
+        }
+        let c = n.first
+        while c != NIL {
+            draw(mut t, c.to_u64(), warm, fill)
+            c = t.nodes[c.to_u64()].next
+        }
+    }
+    t.brush.fade = old.0
+    t.brush.under = old.1
+    t.brush.solid = old.2
+    t.brush.clip = old.3
+}
+
+priv fn draw_text(mut t: Tree, i: u64, warm: bool) needs { prose.Ruler } {
+    let n = t.nodes[i]
+    let ty = n.ty
+    let ink = if warm && ty.hot != 0 { ty.hot } else { ty.ink }
+    let x = n.x + edge_l(n.b)
+    let y = n.y + edge_t(n.b)
+    let room = std.num.max<f32>(n.w - edge_w(n.b), 0.0)
+    let line = leading(ty)
+    let text: str = t.bytes[n.from.to_u64()..n.to.to_u64()].clone()
+    if ty.wrap {
+        let one = if n.marks == n.marks_to { t.keep.width(text, ty.size, ty.face) } else { HUGE }
+        if one > room + 0.01 || n.marks != n.marks_to || text.contains("\n") {
+            let key = flow_key(mut t, i, if n.tried > 0.0 && n.tried < HUGE && n.nat_w == n.w { std.num.max<f32>(std.num.min<f32>(n.tried, n.b.max_w) - edge_w(n.b), room) } else { room })
+            let .Some(f) = t.keep.flows.get_cloned(key) else { return }
+            draw_flow(mut t, i, f, text, x, y, room, line, ink, warm)
+            return
+        }
+    }
+    let w = t.keep.width(text, ty.size, ty.face)
+    if w > room + 0.5 && ty.cut {
+        let short = prose.fit(text, ty.size, ty.face, room)
+        t.brush.word(short, x, y, line, room, ty.size, ty.face, ink)
+        return
+    }
+    if w > room + 0.5 && ty.melt { melted(mut t.brush, text, x, y, line, room, ty, ink); return }
+    let at = x + (room - w) * ty.at
+    if n.on && !t.keep.still {
+        // Le repos entre deux passages dure autant pour un texte court ou long.
+        let count = prose.count(text).to_f32()
+        let head = look.turn(t.keep.pulse() * 15.0, count + 26.0) - 5.0
+        let stops: Vec<u64> = []
+        for k in 0..text.len() { if ui.utf8_is_lead(text.byte(k)) { stops.push(k) } }
+        stops.push(text.len())
+        let pens: Vec<f32> = []
+        prose.Ruler.offsets(text, ty.size, ty.face, stops, mut pens)
+        for k in 0..stops.len() - 1 {
+            let near = 1.0 - std.num.min<f32>((k.to_f32() - head).abs() / 5.0, 1.0)
+            t.brush.word(text[stops[k]..stops[k + 1]], at + pens[k], y, line, pens[k + 1] - pens[k], ty.size, ty.face, blend(look.SOFT, look.WHITE, near * near * (3.0 - 2.0 * near)))
+        }
+        return
+    }
+    t.brush.word(text, at, y, line, w, ty.size, ty.face, ink)
+    if ty.struck { t.brush.plate(at, y + line * 0.5, w, 1.0, ink) }
+    if ty.under { t.brush.plate(at, y + line * 0.5 + ty.size * 0.5, w, 1.0, ink) }
+}
+
+priv fn draw_flow(mut t: Tree, i: u64, f: Flow, text: str, x: f32, y: f32, room: f32, line: f32, ink: u32, _warm: bool) {
+    let n = t.nodes[i]
+    for g in f.frags {
+        let top = y + g.line.to_f32() * line
+        let part: view str = text[g.from..g.to]
+        let left = x + g.x
+        if n.ty.at > 0.0 {
+            // Une ligne centrée se mesure entière.
+            let end: f32 = 0.0
+            for o in f.frags { if o.line == g.line { end = std.num.max<f32>(end, o.x + o.w) } }
+            left += (room - end) * n.ty.at
+        }
+        if n.marks == n.marks_to { t.brush.word(part, left, top, line, g.w, n.ty.size, n.ty.face, ink); continue }
+        let m = t.marks[(n.marks + g.mark).to_u64()]
+        if m.link > 0 { t.zones.push(Zone { at: ui.Rect.new(left, top, g.w, line), link: n.links + m.link - 1, node: i.to_u32() }) }
+        if m.logo {
+            // La place laissée par `https://` montre le logo du site.
+            let url = t.links[(n.links + m.link - 1).to_u64()].clone()
+            let sure = !t.keep.photos.writing || g.to < text.len() || url[liens.scheme(url)..].contains("/")
+            liens.paint(url, sure, left, top, line, mut t.keep, mut t.brush)
+            continue
+        }
+        if m.chip { t.brush.plate(left, top, g.w, line, 0x22262aff) }
+        if m.paper != 0 { t.brush.plate(left, top, g.w, line, m.paper) }
+        t.brush.word(part, left, top, line, g.w, n.ty.size, m.face, if m.ink != 0 { m.ink } else { ink })
+        if m.struck { t.brush.plate(left, top + line * 0.5, g.w, 1.0, m.ink) }
+    }
+}
+
+/// Un texte trop long, qui s'efface vers la droite.
+pub fn melted(mut b: Brush, text: str, x: f32, y: f32, line: f32, room: f32, ty: Type, ink: u32) needs { prose.Ruler } {
+    let stops: Vec<u64> = []
+    for i in 0..text.len() { if ui.utf8_is_lead(text.byte(i)) { stops.push(i) } }
+    stops.push(text.len())
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(text, ty.size, ty.face, stops, mut pens)
+    let shown: u64 = 0
+    while shown + 1 < stops.len() && pens[shown + 1] <= room { shown += 1 }
+    let k = shown.saturating_sub(7)
+    if k > 0 { b.word(text[..stops[k]], x, y, line, pens[k], ty.size, ty.face, ink) }
+    while k < shown {
+        b.word(text[stops[k]..stops[k + 1]], x + pens[k], y, line, pens[k + 1] - pens[k], ty.size, ty.face, thin(ink, (shown - k).to_f32() / 8.0))
+        k += 1
+    }
+}

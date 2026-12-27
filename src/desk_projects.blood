@@ -1,0 +1,114 @@
+/// Ce que l'on fait d'un projet depuis son dossier. Ses fichiers ne changent jamais.
+namespace desk
+
+priv fn perform_in(mut d: Desk, path: str, act: menus.Act) needs { World } {
+    match act {
+        .New => launch(mut d, path)
+        .Read => { for i in menus.under(d, path) { d.chats[i].unread = false; d.chats[i].held = false }; stir(mut d) }
+        .CopyFolder => copy(d, path)
+        .Reveal => if d.free { natif.reveal(path) }
+        .Fix => fix(mut d, path)
+        .Rename => { let _ = lift(mut d); lay(mut d, .Project, path) }
+        .Move => ask_place(mut d, path)
+        .Archive => for i in menus.under(d, path) { archive(mut d, i) }
+        .Forget => forget(mut d, path)
+        .Serve => serveur.start(mut d, path)
+        .Halt => serveur.halt(mut d, path)
+        .Visit => if serveur.of(d, path) is .Some(s) { let url = s.url(d.now); if url != "" && d.free { let _ = try ui.desktop.open_url(url) } }
+        .Output => { let _ = lift(mut d); lay(mut d, .Server, path) }
+        .CopyOutput => if serveur.of(d, path) is .Some(s) { copy(d, s.shell.screen()) }
+        _ => {}
+    }
+}
+
+/// Un projet sans nom ni épingle n'a rien à retenir.
+priv fn keep_project(mut d: Desk, p: vault.Project) {
+    let known = false
+    for q in mut d.projects { if q.path == p.path { q.name = p.name.clone(); q.pinned = p.pinned; known = true } }
+    if !known { d.projects.push(p.clone()) }
+    d.projects.retain { q => q.name != "" || q.pinned }
+    stir(mut d)
+}
+
+/// Épingle un projet sous ceux qui le sont déjà, ou lui rend sa place.
+priv fn fix(mut d: Desk, path: str) {
+    let p = vault.Project { path: path.clone(), pinned: !projets.pinned(d, path) }
+    for q in d.projects { if q.path == path { p.name = q.name.clone() } }
+    d.projects.retain { q => q.path != path }
+    keep_project(mut d, p)
+}
+
+/// Donne un nom à un projet. Vide, ou le même que son dossier, il reprend celui-là.
+priv fn name_project(mut d: Desk, path: str, name: str) {
+    let said = if name == chat.project(path) { "" } else { prose.take(name, 96) }
+    keep_project(mut d, vault.Project { path: path.clone(), name: said, pinned: projets.pinned(d, path) })
+}
+
+/// Le projet quitte la liste, et ses fils vont aux archives. Son nom reste, pour son retour.
+priv fn forget(mut d: Desk, path: str) needs { World } {
+    let ids = menus.under(d, path)
+    if ids.any({ i => d.chats[i].busy() }) { return }
+    for i in ids { archive(mut d, i) }
+    if projets.pinned(d, path) { fix(mut d, path) }
+    d.recent.retain { p => p != path }
+    vault.keep_recents(d.dir, d.recent)
+    serveur.halt(mut d, path)
+}
+
+// ------------------------------------------------------------------------------ Changer de dossier
+
+priv fn ask_place(mut d: Desk, path: str) needs { World } {
+    if !d.free { return }
+    let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choisir ce dossier"), can_choose_files: false, can_choose_directories: true })
+    if got is .Ok(.Some(paths)) && paths.len() > 0 { relocate(mut d, path, paths[0]) }
+}
+
+/// Le projet a changé de place : ses fils, son nom et son rang le suivent. Rend les fils dont l'agent tourne.
+priv fn follow(mut d: Desk, from: str, to: str) -> Vec<u64> {
+    let awake: Vec<u64> = []
+    for i in 0..d.chats.len() {
+        if d.chats[i].path != from { continue }
+        d.chats[i].path = to.clone()
+        d.chats[i].saved.path = to.clone()
+        d.chats[i].paths.clear()
+        d.chats[i].facts = git.Facts {}
+        d.chats[i].trouble = ""
+        if !d.chats[i].asleep() { awake.push(i) }
+    }
+    // Le nouveau dossier a pu déjà servir : ce que l'on savait de l'ancien passe devant.
+    d.projects.retain { p => p.path != to }
+    for p in mut d.projects { if p.path == from { p.path = to.clone() } }
+    d.collapsed.retain { p => p != to }
+    for p in mut d.collapsed { if p == from { p = to.clone() } }
+    if d.recent.contains(from) { d.recent.retain { p => p != to } }
+    for p in mut d.recent { if p == from { p = to.clone() } }
+    stir(mut d)
+    awake
+}
+
+priv fn relocate(mut d: Desk, from: str, to: str) needs { World } {
+    if from == to || chat.loose(to) || d.chats.any({ c => c.path == from && c.busy() }) { return }
+    serveur.halt(mut d, from)
+    let awake = follow(mut d, from, to)
+    vault.keep_recents(d.dir, d.recent)
+    blason.seek(mut d, to)
+    // Un agent ne change pas de dossier en route : il repart dans le nouveau, sur la même session.
+    for i in awake { relais.close(mut d, i); relaunch(mut d, i); reload_panel(mut d, i) }
+}
+
+test "un projet déplacé garde ses fils, son nom et sa place" {
+    let d = Desk.new()
+    for path in ["/vieux", "/autre", "/vieux"] { d.chats.push(chat.open(vault.Entry { path: path.clone() })) }
+    d.chats[2].phase = .Ready
+    d.recent = ["/autre", "/vieux", "/neuf"]
+    d.collapsed = ["/vieux"]
+    fix(mut d, "/vieux")
+    name_project(mut d, "/vieux", "Boutique")
+    assert follow(mut d, "/vieux", "/neuf") == [2]
+    assert d.chats[0].path == "/neuf" && d.chats[0].saved.path == "/neuf" && d.chats[1].path == "/autre"
+    assert d.recent == ["/autre", "/neuf"] && d.collapsed == ["/neuf"] && projets.name(d, "/neuf") == "Boutique" && projets.pinned(d, "/neuf")
+    // Sans nom ni épingle, il ne reste rien à retenir.
+    name_project(mut d, "/neuf", "neuf")
+    fix(mut d, "/neuf")
+    assert d.projects.len() == 0
+}

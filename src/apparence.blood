@@ -1,0 +1,41 @@
+/// Les goûts de l'utilisateur : accent, fond, taille de lecture, largeur, raccourcis.
+namespace apparence
+
+@derive(std.Json)
+pub struct Interface {
+    pub accent: str = "glacier"
+    pub base: str = "graphite"
+    pub text: str = "normal"
+    pub width: str = "normal"
+}
+
+pub fn accent(i: Interface) -> u64 { for k in 0..look.ACCENTS.len() { if look.ACCENTS[k].0 == i.accent { return k } }; 0 }
+pub fn base(i: Interface) -> u64 { for k in 0..look.BASES.len() { if look.BASES[k].0 == i.base { return k } }; 0 }
+pub fn scale(i: Interface) -> f32 { for s in look.SIZES { if s.0 == i.text { return s.2 } }; 1.0 }
+pub fn column(i: Interface) -> f32 { for w in look.WIDTHS { if w.0 == i.width { return w.2 } }; 686.0 }
+
+pub fn load(dir: str) -> (Interface, Vec<(str, str)>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/interface.json") ?? "{}"
+    let look = std.json.decode<Interface>(raw) ?? Interface {}
+    let keys: Vec<(str, str)> = []
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return (look, keys) }
+    if v.get_view("keys") is .Some(k) { for (id, _, _) in raccourcis.LIST { let own = acp.text_at(k, [id.clone()]); if own != "" { keys.push((id.clone(), own)) } } }
+    (look, keys)
+}
+
+pub fn save(dir: str, i: Interface, keys: Vec<(str, str)>) needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for (id, key) in keys { rows.push("${acp.quote(id)}:${acp.quote(key)}") }
+    let head = std.json.encode(i)
+    let _ = try std.sys.Fs.write_atomic("$dir/interface.json", "${head[..head.len() - 1]},\"keys\":{${std.text.join(rows, ",")}}}")
+}
+
+test "l'apparence et les raccourcis se relisent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/e")?
+        assert load("/e").0.accent == "glacier"
+        save("/e", Interface { accent: "rose", text: "grand" }, [("review", "cmd-y")])
+        let (i, k) = load("/e")
+        assert accent(i) == 5 && scale(i) == 1.13 && k == [("review", "cmd-y")]
+    }
+}

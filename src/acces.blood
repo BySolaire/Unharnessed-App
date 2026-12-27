@@ -1,0 +1,103 @@
+/// Ce que l'agent d'un fil a le droit d'écrire. Le CLI n'a pas ce réglage : c'est macOS qui refuse,
+/// pour l'agent et tout ce qu'il lance. Un garde-fou contre les erreurs, pas une prison : le réseau
+/// reste ouvert et les fichiers restent lisibles.
+namespace acces
+
+const AMBER: u32 = 0xf2a55cff
+pub const ALL: [str; 3] = ["read", "project", "full"]
+
+pub fn label(a: str) -> str { if a == "read" { "Lecture seule" } else if a == "project" { "Projet" } else { "Accès complet" } }
+priv fn explain(a: str) -> str { if a == "read" { "Lit et répond, sans modifier tes fichiers" } else if a == "project" { "Modifie seulement le dossier de ce fil" } else { "Modifie tout ce que tu peux modifier" } }
+priv fn icon(a: str) -> u32 { if a == "read" { icones.BOOK } else if a == "project" { icones.SHIELD } else { icones.SHIELD_OFF } }
+
+/// Sans cela, un agent prend un refus pour une panne et cherche à le contourner.
+pub fn brief(a: str) -> str {
+    if a == "read" { return "\n\nThe user gave you read-only access: macOS refuses every write outside temporary folders. Do not work around it. If a change is needed, describe it and tell the user to change the access next to the reasoning effort." }
+    if a == "project" { return "\n\nThe user limited your writes to the working directory: macOS refuses them elsewhere, except in temporary folders and package caches. Do not work around it. If a write elsewhere is needed, tell the user to change the access next to the reasoning effort." }
+    ""
+}
+
+/// La dernière règle qui convient l'emporte. Les dossiers sont des paramètres, jamais collés dans
+/// les règles : aucun nom ne peut en changer le sens.
+pub fn rules(a: str, folders: Vec<(str, str)>) -> str {
+    let out = "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") (subpath \"/private/var/tmp\") (subpath \"/private/var/folders\"))"
+    for (name, _) in folders { out.push("(${if name == "PROJECT" && a == "read" { "deny" } else { "allow" }} file-write* (subpath (param \"$name\")))") }
+    out
+}
+
+/// Les données Git d'un sous-dossier ou d'un arbre de travail sont hors du dossier lui-même.
+priv fn repository(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        let git = "$at/.git"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(git)
+        if st is .Some(s) {
+            if s.kind is .Dir { return .Some(git) }
+            let text = std.sys.Fs.read_text(git) ?? ""
+            if !text.starts_with("gitdir:") { return .None }
+            let own = text[7..].trim()
+            if !own.starts_with("/") { own = std.path.normalize("$at/$own") }
+            let cut = std.text.rfind(own, "/worktrees/") catch { NotFound {} => return .Some(own) }
+            return .Some(own[..cut].clone())
+        }
+        let up = std.path.parent(at) ?? "/"
+        if up == at || up == "/" { return .None }
+        at = up
+    }
+}
+
+priv fn real(p: str) -> str needs { std.sys.Fs } { std.path.resolve(p) ?? p }
+
+/// Les arguments à donner à `sandbox-exec`, ou rien pour un accès complet.
+pub fn sandbox(a: str, dir: str, home: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if a != "read" && a != "project" { return .None }
+    let folders: Vec<(str, str)> = [("PROJECT", real(dir))]
+    if a == "project" {
+        let more: Vec<str> = []
+        if repository(dir) is .Some(g) { more.push(g) }
+        for c in ["Library/Caches", ".cache", ".npm", ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache"] { more.push("$home/$c") }
+        for k in 0..more.len() { folders.push(("MORE$k", real(more[k]))) }
+    }
+    // En dernier : le CLI doit enregistrer sa session même si le projet est un dossier parent.
+    folders.push(("CLI", real("$home/.unharnessed")))
+    let out: Vec<str> = ["-p", rules(a, folders)]
+    for (name, path) in folders { out.push("-D"); out.push("$name=$path") }
+    .Some(out)
+}
+
+pub fn button(d: desk.Desk, c: chat.Chat, compact: bool, mut t: toile.Tree) {
+    let now = c.meta.access
+    t.row(toile.Box { mr: -4.0 }) { mut t =>
+        t.row(toile.Box { h: 25.0, px: 6.0, gap: 6.0, radius: 7.0, bg: if d.access_open { 0xffffff17 } else { 0 }, hover: 0xffffff0f, fade: if c.access_due { 0.6 } else { 1.0 } }) { mut t =>
+            t.on(.Access)
+            if !d.access_open { t.tip(if c.access_due { "${label(now)} · dès la fin du tour" } else { "${label(now)} · ${explain(now)}" }) }
+            t.icon(icon(now), 14.0, if now == "full" { AMBER } else { look.DIM })
+            if !compact { t.text(label(now), toile.Type { size: 12.5, ink: look.DIM }) }
+        }
+        if d.access_open { choices(c, mut t) }
+    }
+}
+
+priv fn choices(c: chat.Chat, mut t: toile.Tree) {
+    t.col(toile.Box { abs: true, right: 0.0, bottom: 33.0, w: 318.0, px: 6.0, py: 6.0, rise: 4.0, rise_ms: 150.0, ..bouts.popover() }) { mut t =>
+        for a in ALL {
+            t.row(toile.Box { h: 48.0, px: 10.0, gap: 11.0, radius: 9.0, hover: 0xffffff0e }) { mut t =>
+                t.on(.SetAccess(a.clone()))
+                t.icon(icon(a), 17.0, if a == "full" { AMBER } else { look.TEXT })
+                t.col(toile.Box { flex: 1.0, gap: 1.0 }) { mut t =>
+                    t.text(label(a), toile.Type { size: 13.0 })
+                    t.text(explain(a), toile.Type { size: 12.0, ink: look.DIM })
+                }
+                if a == c.meta.access { t.icon(icones.CHECK, 14.0, look.SOFT) }
+            }
+        }
+        t.text(if c.busy() { "Appliqué à la fin du tour · arrête les tâches de fond" } else { "L’agent redémarre · ses tâches de fond s’arrêtent" }, toile.Type { size: 11.5, ink: look.DIM }, toile.Box { mt: 4.0, px: 10.0, py: 6.0 })
+    }
+}
+
+test "une lecture seule interdit le projet, et les chemins restent des paramètres" {
+    let r = rules("read", [("PROJECT", "/p"), ("CLI", "/h/.unharnessed")])
+    assert r.contains("(deny file-write* (subpath (param \"PROJECT\")))") && r.contains("(allow file-write* (subpath (param \"CLI\")))")
+    assert !r.contains("/h/") && rules("project", [("PROJECT", "/p")]).contains("(allow file-write* (subpath (param \"PROJECT\")))")
+    provide { std.sys.MemFs } { assert sandbox("full", "/p", "/h") is .None && (sandbox("read", "/p", "/h") is .Some(v) && v[0] == "-p" && v[3] == "PROJECT=/p") }
+}

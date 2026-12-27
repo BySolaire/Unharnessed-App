@@ -1,0 +1,134 @@
+/// Les rôles : des agents Unharnessed avec leur modèle et leurs consignes, appelés avec `@`.
+namespace equipe
+
+@derive(std.Json, Eq)
+pub struct Role {
+    /// Ce que l'on tape après `@`, en minuscules.
+    pub id: str = ""
+    pub name: str = ""
+    /// `["provider","model"]`, une famille comme `latest:claude`, ou rien pour le choix du CLI.
+    pub model: str = ""
+    pub effort: str = ""
+    /// Une consigne, pas une prison.
+    pub read: bool = false
+    pub instructions: str = ""
+}
+
+pub const PLAIN: str = "unharnessed"
+pub const LATEST: str = "latest:"
+
+pub fn plain() -> Role { Role { id: PLAIN, name: "Unharnessed" } }
+pub fn Role.is_plain(r: Role) -> bool { r.id == PLAIN }
+
+pub fn defaults() -> Vec<Role> {
+    [
+        Role { id: "architecte", name: "Architecte", model: "latest:claude", read: true, instructions: "Tu conçois la solution avant le code. Lis le projet, compare les options utiles, puis propose un plan court : fichiers touchés, étapes, risques et façon de vérifier." }
+        Role { id: "codeur", name: "Codeur", model: "latest:openai", instructions: "Tu réalises la demande ou le plan validé. Fais les changements les plus simples qui répondent au besoin, suis les conventions du projet et lance les tests concernés." }
+        Role { id: "relecteur", name: "Relecteur", model: "latest:claude", read: true, instructions: "Tu relis les changements en cours. Cherche les erreurs réelles, les cas oubliés et les régressions. Donne le fichier et la ligne, le problème, puis la correction. Dis-le simplement si tout est bon." }
+        Role { id: "eclaireur", name: "Éclaireur", model: "latest:openai", read: true, instructions: "Tu explores vite : trouve où se passent les choses dans le code et réponds aux questions de documentation ou d’actualité technique avec tes sources." },
+    ]
+}
+
+pub fn valid(id: str) -> bool {
+    if id.len() < 2 || id.len() > 24 || id.starts_with("-") { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    true
+}
+
+/// « Éclaireur UI » devient « eclaireur-ui ».
+pub fn slug(name: str) -> str {
+    let out = ""
+    for c in cherche.fold(name).chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { std.text.push_scalar(mut out, c) } else if out != "" && !out.ends_with("-") { out.push("-") } }
+    if out.len() > 24 { out = out[..24].clone() }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+pub fn load(dir: str) -> Vec<Role> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/roles.json") ?? ""
+    if raw == "" { return defaults() }
+    let list = std.json.decode<Vec<Role>>(raw) catch { std.json.Bad { .. } => return defaults() }
+    list.retain { r => valid(r.id) }
+    list
+}
+pub fn save(dir: str, list: Vec<Role>) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic("$dir/roles.json", std.json.encode(list))) is .Ok(_) }
+
+pub fn everyone(roles: Vec<Role>) -> Vec<Role> { let out = roles.clone(); out.retain { r => !r.is_plain() }; out.push(plain()); out }
+pub fn find(roles: Vec<Role>, id: str) -> Option<Role> { for r in everyone(roles) { if r.id == id.lower() { return .Some(r.clone()) } }; .None }
+
+/// Les agents à qui un message s'adresse, dans l'ordre. « quel mot @codeur a-t-il ajouté » ne fait
+/// que parler de lui, sauf si personne d'autre n'est appelé. Un chemin n'est pas un agent.
+pub fn mentions(roles: Vec<Role>, text: str) -> Vec<Role> {
+    let called: Vec<Role> = []
+    let cited: Vec<Role> = []
+    for line in text.lines() {
+        let before = ""
+        let first = true
+        for word in line.replace("\t", " ").split(" ") {
+            if word == "" { continue }
+            if handle(roles, word) is .Some(r) {
+                let last = if before == "" { 0u8 } else { before.byte(before.len() - 1) }
+                let calls = first || last == ',' || last == ';' || last == '.' || last == ':' || last == '!' || last == '?' || handle(roles, before) is .Some(_)
+                for w in ["puis", "et", "ensuite", "enfin", "a", "avec", "demande", "then", "and", "to", "with", "ask", "-", "+"] { calls = calls || cherche.fold(before) == w }
+                if calls { if !called.any({ x => x.id == r.id }) { called.push(r.clone()) } } else if !cited.any({ x => x.id == r.id }) { cited.push(r.clone()) }
+            }
+            before = word.clone()
+            first = false
+        }
+    }
+    if called.len() == 0 { cited } else { called }
+}
+priv fn handle(roles: Vec<Role>, word: str) -> Option<Role> {
+    if !word.starts_with("@") { return .None }
+    let id = word[1..].clone()
+    while id != "" && (",:.;!?)").contains(id[id.floor_char_boundary(id.len() - 1)..]) { id = id[..id.len() - 1].clone() }
+    find(roles, id)
+}
+/// Une seule mention en tête est une adresse, pas une partie de la demande.
+pub fn request(roles: Vec<Role>, text: str, targets: u64) -> str {
+    let t = text.trim()
+    let end = std.bytes.find_byte(t, 0, t.len(), ' ')
+    if targets != 1 || end >= t.len() || handle(roles, t[..end]) is .None { return text.clone() }
+    let rest = t[end..].trim()
+    if rest == "" { text.clone() } else { rest }
+}
+
+/// Ce que l'agent sait de son rôle.
+pub fn Role.brief(r: Role, guide: str) -> str {
+    if r.is_plain() { return guide.clone() }
+    "Tu es « ${r.name} » (@${r.id}) dans une conversation partagée entre l’utilisateur et plusieurs agents de code, qui interviennent chacun leur tour dans le même projet. Les messages des autres te sont transmis entre balises <conversation>.\n\n${r.instructions.trim()}${if r.read { "\n\nNe modifie aucun fichier du projet." } else { "" }}\n\n$guide"
+}
+
+// -------------------------------------------------------------------------- Le modèle d'un rôle
+
+priv fn pick(l: modeles.Library, wanted: str) -> Option<modeles.Model> {
+    let brand = if wanted.starts_with(LATEST) { wanted[LATEST.len()..].clone() } else { "" }
+    for m in modeles.sort(l) { if if brand != "" { marques.key(m.mark.icon) == brand } else { m.id == wanted } { return .Some(m.clone()) } }
+    .None
+}
+/// Le modèle exact à lancer. Rien veut dire celui du CLI, aussi quand le modèle n'est plus là.
+pub fn resolve(l: modeles.Library, wanted: str) -> str {
+    if l.catalog.len() == 0 && !wanted.starts_with(LATEST) { return wanted.clone() }
+    if pick(l, wanted) is .Some(m) { m.id.clone() } else { "" }
+}
+pub fn caption(l: modeles.Library, wanted: str) -> str {
+    if wanted == "" { return "Modèle par défaut" }
+    let recent = wanted.starts_with(LATEST)
+    if pick(l, wanted) is .Some(m) { return if recent { "${m.name} · le plus récent" } else { m.name.clone() } }
+    if recent { "${modeles.family(marques.known(wanted[LATEST.len()..]).icon)} · le plus récent" } else { "Modèle indisponible · modèle par défaut" }
+}
+pub fn mark(l: modeles.Library, wanted: str) -> marques.Mark {
+    if pick(l, wanted) is .Some(m) { return m.mark }
+    if wanted == "latest:claude" || wanted == "latest:openai" { return marques.known(wanted[LATEST.len()..]) }
+    marques.Mark { icon: icones.GLYPH, ink: look.ICE }
+}
+
+test "un nom devient un appel, et un rôle garde ses champs d'une version à l'autre" {
+    assert slug("Éclaireur UI") == "eclaireur-ui" && slug("  ") == "" && valid("codeur") && !valid("-x") && !valid("É")
+    let one = std.json.decode<Vec<Role>>(r#"[{"id":"a1","name":"A","model":"","effort":"","read":true,"instructions":"x"}]"#)?
+    let r = defaults()
+    assert mentions(r, "@architecte propose, puis @codeur réalise").len() == 2 && mentions(r, "quel mot @codeur a-t-il ajouté")[0].id == "codeur" && mentions(r, "lis @src/main.rs").len() == 0
+    let two = mentions(r, "@relecteur, dis si @codeur a fini")
+    assert two.len() == 1 && two[0].id == "relecteur" && request(r, "@codeur fais-le", 1) == "fais-le" && request(r, "@codeur", 1) == "@codeur"
+    assert one[0].read && one[0].name == "A" && defaults().len() == 4 && find(defaults(), "Codeur") is .Some(_) && find([], "unharnessed") is .Some(_)
+}

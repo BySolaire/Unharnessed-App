@@ -1,0 +1,235 @@
+/// La recherche dans les conversations. Elle ne lit que les échanges visibles, jamais les sorties
+/// d'outils, et avance par petits morceaux pour ne jamais retenir l'interface.
+namespace cherche
+
+pub const LIMIT: u64 = 60
+
+/// Sans majuscules ni accents.
+pub fn fold(text: str) -> str {
+    let plain = true
+    for i in 0..text.len() { if text.byte(i) >= 128 { plain = false } }
+    if plain { return text.lower() }
+    let out = ""
+    for c in text.lower().chars() {
+        if c >= 0x300 && c <= 0x36f { continue }
+        let k: u32 = match c {
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 => 'a', 0xe7 => 'c', 0xe8 | 0xe9 | 0xea | 0xeb => 'e', 0xec | 0xed | 0xee | 0xef => 'i'
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 => 'o', 0xf9 | 0xfa | 0xfb | 0xfc => 'u', 0xff => 'y', 0x2019 => 39
+            _ => c
+        }
+        std.text.push_scalar(mut out, k)
+    }
+    out
+}
+
+/// Un extrait autour de ce qui a été trouvé, avec les passages à surligner.
+pub struct Passage { pub mine: bool, pub text: str, pub spans: Vec<(u64, u64)>, pub entry: Option<u64>, needle: str }
+
+pub struct Found { pub index: u64, pub rank: u64, pub passage: Option<Passage> }
+
+priv fn words(q: str) -> Vec<str> { let out: Vec<str> = []; for w in q.split(" ") { if w != "" { out.push(w.clone()) } }; out }
+priv fn squeeze(t: str) -> str { std.text.join(words(t.replace("\n", " ").replace("\t", " ")), " ") }
+
+/// Les octets d'un texte replié ne tombent pas au même endroit : on cherche dans l'extrait lui-même.
+priv fn mark(text: str, terms: Vec<str>) -> Vec<(u64, u64)> {
+    let place: Vec<u64> = []
+    let flat = ""
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i + 1
+        while end < text.len() && !ui.utf8_is_lead(text.byte(end)) { end += 1 }
+        let f = fold(text[i..end])
+        for _ in 0..f.len() { place.push(i); ends.push(end) }
+        flat.push(f)
+        i = end
+    }
+    let out: Vec<(u64, u64)> = []
+    for t in terms {
+        let from: u64 = 0
+        loop {
+            let at = flat.find_from(t, from) catch { NotFound {} => break }
+            out.push((place[at], ends[at + t.len() - 1]))
+            from = at + t.len()
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let joined: Vec<(u64, u64)> = []
+    for r in out {
+        let n = joined.len()
+        if n > 0 && (joined[n - 1].1 >= r.0 || text[joined[n - 1].1..r.0] == " ") { if r.1 > joined[n - 1].1 { joined[n - 1].1 = r.1 } } else { joined.push(r) }
+    }
+    joined
+}
+
+/// Prépare l'extrait qui montre la première occurrence.
+pub fn passage(text: str, mine: bool, entry: Option<u64>, phrase: str, terms: Vec<str>) -> Passage {
+    let hit: u64 = 0
+    let flat = fold(text)
+    let at = flat.find(phrase) ?? (flat.find(terms[0]) ?? 0)
+    // Rang de caractère, le même dans les deux textes à quelques accents près.
+    let nth: u64 = 0
+    for i in 0..at { if ui.utf8_is_lead(flat.byte(i)) { nth += 1 } }
+    for i in 0..text.len() { if ui.utf8_is_lead(text.byte(i)) { if nth == 0 { hit = i; break }; nth -= 1 } }
+    let first = text.floor_char_boundary(hit.saturating_sub(26))
+    while first > 0 && first < hit && text.byte(first) != ' ' && text.byte(first) != '\n' { first += 1 }
+    first = text.floor_char_boundary(first)
+    let end = text.floor_char_boundary(std.num.min<u64>(first + 110, text.len()))
+    let needle = text[first..end].trim()
+    let shown = squeeze(needle.replace("**", "").replace("`", ""))
+    if first > 0 { shown = "… $shown" }
+    if end < text.len() { shown.push("…") }
+    let spans = mark(shown, terms)
+    Passage { mine, text: shown, spans, entry, needle }
+}
+
+/// Le rang d'un texte pour une recherche : 0 exact, 1 début, puis selon les mots. Rien s'il manque un mot.
+pub fn rank(q: str, title: str, detail: str) -> Option<u64> {
+    let t = fold(title)
+    if q == t { return .Some(0) }
+    if t.starts_with(q) { return .Some(1) }
+    let d = fold(detail)
+    let score: u64 = 2
+    for w in words(q) {
+        let lead = false
+        for x in t.split(" ") { lead = lead || x.starts_with(w) }
+        score += if lead { 0 } else if t.contains(w) { 1 } else if d.contains(w) { 2 } else { return .None }
+    }
+    .Some(score)
+}
+
+/// Une recherche en cours : les fils qui restent, et ce qui a été trouvé.
+pub struct Job {
+    pub query: str = ""
+    pub favorites: bool = false
+    pub left: Vec<u64> = []
+    pub rows: Vec<Found> = []
+    pub partial: bool = false
+    pub busy: bool = false
+    /// D'autres résultats existent, ou la demande est trop longue pour être cherchée.
+    pub more: bool = false
+    pub invalid: bool = false
+}
+
+const TOOL: str = "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\""
+
+/// Les échanges d'une session enregistrée, du plus récent au plus ancien.
+pub fn talk(file: str, id: str) -> Option<Vec<(bool, str)>> needs { std.sys.Fs } {
+    if file == "" || !file.ends_with(".jsonl") { return .None }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(file, 268_435_456)
+    let bytes = raw?
+    let all = bytes.view_of()
+    let out: Vec<(bool, str)> = []
+    let from: u64 = 0
+    let first = true
+    while from < all.len() {
+        let end = std.bytes.find_byte(all, from, all.len(), '\n')
+        let line = all[from..end]
+        from = end + 1
+        if line.len() > TOOL.len() && std.bytes.starts_with(line, TOOL) { continue }
+        if line.len() == 0 || line.len() > 33_554_432 { continue }
+        let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => continue }
+        if first {
+            // Un chemin ne prouve pas à lui seul l'identité d'une session.
+            if acp.text_at(v, ["type"]) != "session" || (id != "" && acp.text_at(v, ["id"]) != id) { return .None }
+            first = false
+            continue
+        }
+        if acp.text_at(v, ["type"]) != "message" { continue }
+        let role = acp.text_at(v, ["message", "role"])
+        if role != "user" && role != "assistant" { continue }
+        let text = acp.text_at(v, ["message", "content"])
+        if text == "" && acp.dig(v, ["message", "content"]) is .Some(parts) {
+            let list: Vec<str> = []
+            for i in 0..parts.len() { if parts.at_view(i) is .Some(p) && acp.text_at(p, ["type"]) == "text" { list.push(acp.text_at(p, ["text"])) } }
+            text = std.text.join(list, "\n")
+        }
+        if text.trim() != "" { out.push((role == "user", text)) }
+    }
+    out.reverse()
+    .Some(out)
+}
+
+/// Cherche dans un fil. Rien s'il ne convient pas.
+priv fn one(d: desk.Desk, i: u64, phrase: str, terms: Vec<str>, mut partial: bool) -> Option<Found> needs { std.sys.Fs } {
+    let c: view chat.Chat = d.chats[i]
+    let title = fold(c.title())
+    // Un projet renommé se trouve aussi par le nom de son dossier.
+    let place = fold("${projets.name(d, c.path)} ${chat.project(c.path)}")
+    let missing: Vec<str> = []
+    for t in terms { if !title.contains(t) && !place.contains(t) { missing.push(t.clone()) } }
+    let best: u64 = if title == phrase { 0 } else if title.starts_with(phrase) { 1 } else if missing.len() == 0 { 2 } else { 9 }
+    let need = if missing.len() == 0 { terms.clone() } else { missing.clone() }
+    let lines: Vec<(bool, str, Option<u64>)> = []
+    if c.is_empty() {
+        if talk(c.meta.file ?? "", c.id) is .Some(t) { for x in t { lines.push((x.0, x.1.clone(), .None)) } } else if c.meta.has_messages { partial = true }
+    } else {
+        let k = c.thread.entries.len()
+        while k > 0 { k -= 1; let e: view fil.Entry = c.thread.entries[k]; if e.role == .You || e.role == .Agent { lines.push((e.role == .You, e.text.clone(), .Some(k))) } }
+    }
+    let found: Option<Passage> = .None
+    let high: u64 = 9
+    for l in lines {
+        let flat = fold(l.1)
+        if !need.all({ t => flat.contains(t) }) { continue }
+        let p: u64 = if flat.contains(phrase) { 3 } else if terms.all({ t => flat.contains(t) }) { 4 } else { 5 }
+        if p >= high { continue }
+        high = p
+        best = std.num.min<u64>(best, p)
+        found = .Some(passage(l.1, l.0, l.2, phrase, terms))
+        if p == 3 { break }
+    }
+    if best < 9 { .Some(Found { index: i, rank: best, passage: found }) } else { .None }
+}
+
+pub fn begin(d: desk.Desk, query: str, favorites: bool) -> Job {
+    let j = Job { query: query.trim(), favorites }
+    j.invalid = j.query.len() > 512 || words(fold(j.query)).len() > 24
+    if j.invalid { return j }
+    let i = d.chats.len()
+    while i > 0 { i -= 1; let c: view chat.Chat = d.chats[i]; if !c.meta.archived && !c.meta.deleted && (!favorites || c.meta.pinned) { j.left.push(i) } }
+    if j.query == "" {
+        // Sans recherche : la liste, sans rien lire sur le disque.
+        let ids = j.left.clone()
+        ids.sort_by { a, b => d.chats[b].meta.pinned.cmp(d.chats[a].meta.pinned) }
+        for k in ids { if j.rows.len() < LIMIT { j.rows.push(Found { index: k, rank: 0, passage: .None }) } }
+        j.left.clear()
+        return j
+    }
+    j.busy = j.left.len() > 0
+    j
+}
+
+/// Avance pendant `ms` millisecondes au plus.
+pub fn advance(d: desk.Desk, mut j: Job, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let phrase = fold(j.query)
+    let terms = words(phrase)
+    if terms.len() == 0 || terms.len() > 24 { j.busy = false; return }
+    let stop = std.sys.Clock.now() + ms * 1_000_000
+    while j.left.len() > 0 {
+        let i = j.left.remove(0) ?? 0
+        if one(d, i, phrase, terms, mut j.partial) is .Some(f) { j.rows.push(f) }
+        if std.sys.Clock.now() > stop { break }
+    }
+    if j.left.len() == 0 {
+        j.busy = false
+        j.rows.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else { d.chats[b.index].meta.pinned.cmp(d.chats[a.index].meta.pinned) } }
+        if j.rows.len() > LIMIT { j.more = true; j.rows.truncate(LIMIT) }
+    }
+}
+
+/// Où se trouve un extrait dans un fil rejoué depuis.
+pub fn locate(p: Passage, t: fil.Thread) -> Option<u64> {
+    let want: fil.Role = if p.mine { .You } else { .Agent }
+    if p.entry is .Some(i) && i < t.entries.len() && t.entries[i].role == want && t.entries[i].text.contains(p.needle) { return .Some(i) }
+    let k = t.entries.len()
+    while k > 0 { k -= 1; if t.entries[k].role == want && t.entries[k].text.contains(p.needle) { return .Some(k) } }
+    .None
+}
+
+test "accents et casse ne comptent pas, et l'extrait surligne les mots trouvés" {
+    assert fold("ÉTÉ à l’Œuvre") == "ete a l'œuvre" && fold("Plain") == "plain"
+    assert rank("reg", "Réglages", "") == .Some(1) && rank("ouvrir projet", "Ouvrir un projet", "") == .Some(2) && rank("zzz", "a", "b") is .None
+    let p = passage("Bonjour, voici un très long début de message qui parle ensuite de l'Été dernier et de la mer.", true, .None, "ete dernier", ["ete", "dernier"])
+    assert p.text.starts_with("… ") && p.spans.len() == 1 && p.text[p.spans[0].0..p.spans[0].1] == "Été dernier"
+}

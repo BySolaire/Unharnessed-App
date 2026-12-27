@@ -1,0 +1,64 @@
+# Unharnessed Blood
+
+Unharnessed Perso, réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.5, pour macOS 15 ou plus récent sur Apple Silicon.
+
+## Lancer
+
+Ouvre `dist/Unharnessed Blood.app`. Pour la refabriquer :
+
+```sh
+./bundle.sh
+```
+
+L'app utilise le CLI fourni par Unharnessed Perso, dans `/Applications`. Sans lui, elle cherche `unharnessed` dans `~/.local/bin`, `/opt/homebrew/bin` et `/usr/local/bin`. Le guide de démarrage permet aussi d'en choisir un.
+
+Au premier lancement, elle reprend les fils, les favoris, les rôles et l'apparence de Perso. Elle ne fait que lire ses fichiers. Ensuite, chaque app garde les siens, dans `~/Library/Application Support/Unharnessed Blood`.
+
+**N'ouvre pas le même fil dans les deux apps en même temps** : leurs agents écriraient dans la même session.
+
+## Ce qui change par rapport à Perso
+
+- Un projet montre son logo à la place du dossier, quand l'app en trouve un dans ses fichiers : `logo`, `icon`, `favicon`, `AppIcon`… Rien ne quitte ton Mac.
+- Clic droit sur un projet :
+  - **Démarrer le serveur** lance celui que le projet déclare : le script `dev`, `develop`, `start` ou `serve` de `package.json` ou `deno.json`, sinon `bin/dev`. Un globe vert apparaît sur sa ligne quand il répond, et le menu devient **Ouvrir localhost:…**. Le serveur s'arrête avec l'app.
+  - **Épingler** le garde en haut, **Renommer…** change le nom affiché, pas celui du dossier.
+  - **Changer de dossier…** sert quand tu as déplacé ou renommé le dossier : les fils, le nom et l'épingle suivent. L'historique du projet, lui, ne montre que les sessions ouvertes dans le nouveau dossier.
+  - **Retirer de la liste** envoie ses fils aux archives. Aucun fichier n'est touché.
+- Pas de mises à jour automatiques : `./bundle.sh` refabrique l'app.
+- L'app n'embarque pas son propre moteur.
+- macOS seulement, pas Windows.
+
+Le guide de Perso (`desktop-perso/GUIDE.md`) vaut pour tout le reste.
+
+Si l'app se ferme toute seule, la raison est écrite à la fin de `~/Library/Application Support/Unharnessed Blood/journal.txt`.
+
+## Développer
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check
+blood test                     # dont des échanges avec un faux agent
+blood build -o dist/atelier
+```
+
+L'app peut rejouer des gestes sans ouvrir de fenêtre et garder l'image finale :
+
+```sh
+UNHARNESSED_BIN=$PWD/scripts/faux_agent.py UH_BLOOD_STATE_DIR=/tmp/essai \
+  ./dist/atelier --capture image.png 1200x790 "wait 700;key k cmd;wait 400"
+```
+
+| Variable | Rôle |
+|---|---|
+| `UNHARNESSED_BIN` | Un autre CLI, par exemple `scripts/faux_agent.py` |
+| `UH_BLOOD_STATE_DIR` | Un autre dossier de sauvegarde |
+| `UH_BLOOD_CLI_ARGS` | Options ajoutées au CLI, comme `--session-dir` |
+| `UH_BLOOD_DEMO` | Les mêmes gestes, dans une vraie fenêtre |
+| `UH_BLOOD_SEUL` | N'ouvre ni navigateur, ni boîte du système, et ne contacte aucun site |
+| `UH_BLOOD_OUI` | Répond oui aux confirmations pendant un essai, à réserver aux projets jetables |
+
+`PORTAGE.md` décrit la structure et la correspondance avec les fichiers Rust.
+
+Blood change souvent sans compatibilité : le compilateur est épinglé à la version 0.0.23 dans `package.blood`.
+
+Icônes [Lunicons](https://lunicons.app) et police Overused Grotesk, aux mêmes conditions que dans Perso. Logos : voir `assets/LICENSE-Icons`. Code sous [licence MIT](LICENSE).

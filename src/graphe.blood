@@ -1,0 +1,79 @@
+/// Les commits autour d'une pull request, du plus récent au plus ancien, sur trois voies : la branche
+/// qui la reçoit, la sienne, et la dernière branche active de quelqu'un d'autre.
+namespace graphe
+
+pub const BASE: u64 = 0
+pub const OWN: u64 = 1
+pub const OTHER: u64 = 2
+
+@derive(Eq, std.Json)
+pub struct Commit { pub id: str = "", pub title: str = "", pub author: str = "", pub mine: bool = false, pub at: u64 = 0, pub lane: u64 = 0, pub merge: bool = false }
+
+@derive(std.Json)
+pub struct Graph {
+    pub rows: Vec<Commit> = []
+    pub other: str = ""
+    /// Les commits de la branche, avec ceux qui ne sont pas montrés.
+    pub own: u64 = 0
+}
+
+/// Tient la place des commits qui ne sont pas montrés.
+pub const MORE: str = "more"
+
+/// Chaque voie garde son ordre, quoi que disent les horloges.
+pub fn weave(own: Vec<Commit>, base: Vec<Commit>, other: Vec<Commit>, start: Vec<Commit>, hidden: u64, name: str) -> Graph {
+    let count = own.len() + hidden
+    let mine = own.clone()
+    if hidden > 0 && own.len() > 0 { mine.push(Commit { id: MORE, title: if hidden == 1 { "1 autre commit" } else { "$hidden autres commits" }, at: own[own.len() - 1].at, lane: OWN }) }
+    let lanes: Vec<Vec<Commit>> = [mine, base.clone(), other.clone()]
+    let at: Vec<u64> = [0, 0, 0]
+    let rows: Vec<Commit> = []
+    loop {
+        let best: Option<u64> = .None
+        for k in 0..3u64 {
+            if at[k] >= lanes[k].len() { continue }
+            if best is .Some(b) && lanes[b][at[b]].at >= lanes[k][at[k]].at { continue }
+            best = .Some(k)
+        }
+        let .Some(k) = best else { break }
+        rows.push(lanes[k][at[k]].clone())
+        at[k] += 1
+    }
+    for c in start { rows.push(c.clone()) }
+    Graph { rows, other: name.clone(), own: count }
+}
+
+/// Un trait entre deux lignes, ou d'une ligne à la fin du graphe.
+@derive(Copy, Eq, Show)
+pub struct Edge { pub from: u64, pub to: u64, pub lane: u64, pub goal: u64 }
+
+/// Tous les traits : le long de chaque voie, puis jusqu'au commit où elle commence.
+pub fn edges(lanes: Vec<u64>, merges: Vec<bool>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    if lanes.len() == 0 { return out }
+    let last = lanes.len() - 1
+    for lane in 0..3u64 {
+        let on: Vec<u64> = []
+        for i in 0..last { if lanes[i] == lane { on.push(i) } }
+        for k in 1..on.len() { out.push(Edge { from: on[k - 1], to: on[k], lane, goal: lane }) }
+        if on.len() > 0 { out.push(Edge { from: on[on.len() - 1], to: last, lane, goal: BASE }) }
+    }
+    // La base est entrée dans la branche : son commit le plus récent à ce moment-là.
+    for i in 0..last {
+        if !merges[i] || lanes[i] != OWN { continue }
+        for j in i + 1..last { if lanes[j] == BASE { out.push(Edge { from: i, to: j, lane: OWN, goal: BASE }); break } }
+    }
+    out
+}
+
+priv fn seed(id: str, at: u64, lane: u64) -> Commit { Commit { id: id.clone(), at, lane } }
+
+test "chaque voie garde son ordre, et rejoint le commit où elle commence" {
+    let g = weave([seed("a", 50, OWN), seed("b", 90, OWN)], [seed("m", 60, BASE)], [seed("x", 50, OTHER)], [seed("s", 1, BASE)], 2, "autre")
+    let ids: Vec<str> = []
+    for r in g.rows { ids.push(r.id.clone()) }
+    assert ids == ["m", "a", "b", MORE, "x", "s"] && g.own == 4 && g.rows[3].title == "2 autres commits"
+    let all = edges([0, 1, 1, 0], [false, true, false, false])
+    assert all == [Edge { from: 0, to: 3, lane: 0, goal: 0 }, Edge { from: 1, to: 2, lane: 1, goal: 1 }, Edge { from: 2, to: 3, lane: 1, goal: 0 }]
+    assert edges([1, 0, 0], [true, false, false]).len() == 3 && edges([], []).len() == 0
+}

@@ -1,0 +1,345 @@
+/// Tous les avis partagent une seule place, juste au-dessus du brouillon. La pastille change de
+/// contenu au lieu de s'empiler : travail, autorisation, question, limite, erreur.
+namespace pastille
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Listening, Transcribing, Permission, Question, Limit, Error, Offline, Working, Queue, Low }
+
+pub const FOOT: f32 = 34.0
+const ROW: f32 = 29.0
+const AMBER: u32 = 0xf2a55cff
+
+// --------------------------------------------------------------------------------------- Limites
+
+/// « 2026-12-24T11:09:00Z » en secondes Unix.
+pub fn iso(text: str) -> Option<u64> {
+    if text.len() < 16 || text.byte(4) != '-' || text.byte(7) != '-' || !(text.byte(10) == 'T' || text.byte(10) == ' ') { return .None }
+    let n = std.num.parse_u64(text[0..4]).to_i64() catch { _ => return .None }
+    let m = std.num.parse_u64(text[5..7]).to_i64() catch { _ => return .None }
+    let d = std.num.parse_u64(text[8..10]).to_i64() catch { _ => return .None }
+    let h = std.num.parse_u64(text[11..13]).to_i64() catch { _ => return .None }
+    let min = std.num.parse_u64(text[14..16]).to_i64() catch { _ => return .None }
+    let sec: i64 = if text.len() >= 19 { (std.num.parse_u64(text[17..19]) ?? 0).to_i64() } else { 0 }
+    let y = if m <= 2 { n - 1 } else { n }
+    let era = y / 400
+    let year = y - era * 400
+    let day = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d - 1
+    let days = era * 146097 + year * 365 + year / 4 - year / 100 + day - 719468
+    let out = days * 86400 + h * 3600 + min * 60 + sec
+    if out < 0 { .None } else { .Some(out.to_u64()) }
+}
+
+/// Lit l'erreur d'un fournisseur. Seule une heure écrite dans le message est montrée.
+pub fn limit(reason: str, now: u64) -> Option<chat.Limit> {
+    let text = reason.lower()
+    let hit = false
+    for k in ["usage limit", "rate limit", "limit reached", "quota", "resource has been exhausted"] { hit = hit || text.contains(k) }
+    if !hit { return .None }
+    let words: Vec<str> = []
+    let one = ""
+    for i in 0..text.len() + 1 {
+        let c = if i < text.len() { text.byte(i) } else { ' ' }
+        if c <= ' ' || c == ',' || c == '(' || c == ')' || c == '"' || c == ';' || c == '|' { if one != "" { words.push(one.clone()); one = "" }; continue }
+        one.push(text[i..(if c < 128 { i + 1 } else { i + 1 })] )
+    }
+    let resets: Option<u64> = .None
+    let wait: u64 = 0
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        while w.ends_with(".") { w = w[..w.len() - 1].clone() }
+        if iso(w.upper()) is .Some(at) { resets = .Some(at) } else if w.len() == 10 && (std.num.parse_u64(w) ?? 0) > 0 { resets = .Some(std.num.parse_u64(w) ?? 0) }
+        // « in 3h 20m », « after 45 seconds », « retry in 2 hours ».
+        let cut: u64 = 0
+        while cut < w.len() && w.byte(cut) >= '0' && w.byte(cut) <= '9' { cut += 1 }
+        let led = false
+        for k in (if i > 4 { i - 4 } else { 0 })..i { led = led || words[k] == "in" || words[k] == "after" }
+        if cut == 0 || !led { continue }
+        let n = std.num.parse_u64(w[..cut]) catch { _ => continue }
+        let unit = if cut < w.len() { w[cut..].clone() } else if i + 1 < words.len() { words[i + 1].replace(".", "") } else { "" }
+        wait += n * (match unit {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1u64
+            "m" | "min" | "mins" | "minute" | "minutes" => 60
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600
+            "d" | "day" | "days" => 86400
+            _ => 0
+        })
+    }
+    if resets is .None && wait > 0 { resets = .Some(now + wait) }
+    if resets is .Some(t) && (t <= now || t >= now + 1296000) { resets = .None }
+    .Some(chat.Limit { resets })
+}
+
+// ------------------------------------------------------------------------------------------ Vue
+
+/// L'avis à montrer pour ce fil, s'il y en a un.
+pub fn kind_of(c: chat.Chat) -> Option<Kind> {
+    if c.gate is .Some(_) { return .Some(.Permission) }
+    if c.error != "" { return .Some(.Error) }
+    if c.limit is .Some(_) { return .Some(.Limit) }
+    if c.asks() is .Some(_) { return .Some(.Question) }
+    if c.phase == .Lost { return .Some(.Offline) }
+    if c.busy() || c.phase == .Opening || c.phase == .Waiting { return .Some(.Working) }
+    if c.queue.waiting() || c.queue.edit is .Some(_) { return .Some(.Queue) }
+    .None
+}
+priv fn asks(k: Kind) -> bool { k == .Permission || k == .Question }
+
+priv fn two(v: u64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// « 4s », « 2m 45s », « 1h 03m ».
+pub fn brief(ns: u64) -> str {
+    let n = ns / 1_000_000_000
+    if n < 60 { "${n}s" } else if n < 3600 { "${n / 60}m ${two(n % 60)}s" } else { "${n / 3600}h ${two(n % 3600 / 60)}m" }
+}
+
+/// Le pied de la pastille : une icône ou un orbe, un titre, une note et des boutons.
+struct Foot { icon: u32 = 0, ink: u32 = 0xf2a55cff, orb: Option<orbe.Morph> = .None, tint: u32 = 0, title: str = "", note: str = "", tools: f32 = 0.0, live: bool = false }
+
+priv fn soft(mut t: toile.Tree, text: str, b: toile.Box = toile.Box {}, ink: u32 = 0x909091ff) { t.text(text, toile.Type { size: 12.5, ink, cut: true }, b) }
+
+/// Une ligne dans la pastille ouverte.
+priv fn line(mut t: toile.Tree, bg: u32, body: |mut toile.Tree| -> ()) { t.row(toile.Box { h: 25.0, mb: 4.0, px: 8.0, gap: 8.0, radius: 7.0, bg, clip: true }) { mut t => body(mut t) } }
+
+/// Nombre de lignes de détail pour un travail en cours ou une file.
+priv fn lines(c: chat.Chat) -> u64 {
+    let n: u64 = c.steering.len() + c.queue.items.len() + c.team.relay.len()
+    if c.thread.step() is .Some(_) { n += 1 }
+    if c.thread.command() is .Some(_) { n += 1 }
+    if c.queue.edit is .Some(_) { n += 1 }
+    if c.queue.waiting() && c.phase == .Ready { n += 1 }
+    n
+}
+
+/// Largeur d'une question ouverte, quand la colonne le permet.
+const WIDE: f32 = 440.0
+
+/// Hauteur d'une question : son texte, puis une ligne par réponse.
+priv fn asked(q: (str, Vec<str>), room: f32, mut k: toile.Keep) -> f32 needs { prose.Ruler } {
+    14.0 + std.f32.ceil(k.width(q.0, 13.5, ui.FACE_SEMIBOLD) / (std.num.min<f32>(WIDE, room) - 40.0)) * 19.0 + 8.0 + q.1.len().to_f32() * 33.0 + 8.0
+}
+
+/// Ce qu'une question ouverte prend en plus de la pastille, ou rien sans question. Le fil lui laisse
+/// cette place : ce qu'il faut lire pour répondre reste au-dessus. Perso la pose sur le message.
+pub fn rise(c: chat.Chat, room: f32, mut k: toile.Keep) -> Option<f32> needs { prose.Ruler } {
+    if c.busy() { return .None }
+    let .Some(q) = c.thread.question() else { return .None }
+    // Une réponse choisie part à l'image suivante : rien ne bouge en attendant.
+    let sent = c.ready() && c.answered == .Some(c.thread.entries.len())
+    if c.turned == .Some(.Question) || !(sent || kind_of(c) == .Some(.Question)) { return .Some(0.0) }
+    .Some(1.0 + asked(q, room, mut k))
+}
+
+/// `lead` : la place prise à gauche. La pastille reste au milieu de `column` tant qu'elle le peut.
+pub fn view(d: desk.Desk, i: u64, room: f32, column: f32, lead: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    let lack: Option<(str, str, str)> = if c.phase == .Ready && !c.busy() { quotas.low(d, c) } else { .None }
+    let found = if d.voice is .Some(v) { Option.Some(if v.finishing { Kind.Transcribing } else { Kind.Listening }) } else { kind_of(c) }
+    if found is .None && lack is .Some(_) { found = .Some(.Low) }
+    let other: Option<(str, str)> = if found == .Some(.Low) || found == .Some(.Limit) { quotas.relay(d, c) } else { .None }
+    let shown = t.keep.slide(4001, if found is .Some(_) { 1.0 } else { 0.0 }, 200.0)
+    if shown <= 0.01 && found is .None { return }
+    let k = found ?? Kind.Working
+    let open = asks(k) != (c.turned == .Some(k))
+    let foot = foot_of(d, c, k, open)
+    if k == .Low && lack is .Some(l) { foot = Foot { icon: icones.GAUGE, title: l.1.clone(), note: l.2.clone(), tools: 24.0 } }
+    if other is .Some(o) { foot.tools += std.f32.ceil(t.keep.width("Passer à ${o.1}", 12.5, 0)) + 26.0 }
+    let body_w: f32 = if k == .Permission { 400.0 } else if k == .Question { std.num.min<f32>(WIDE, room) } else { 420.0 }
+    let body_h: f32 = 0.0
+    if k == .Permission { body_h = permission.height(c) }
+    if k == .Question && c.asks() is .Some(q) { body_h = asked(q, room, mut t.keep) }
+    if k == .Working || k == .Queue { let n = lines(c); if n > 0 { body_h = 14.0 + n.to_f32() * ROW } }
+    let fold = body_h > 0.0
+    let title_w = std.f32.ceil(t.keep.width(foot.title, 12.5, ui.FACE_SEMIBOLD))
+    let note_w: f32 = if foot.note == "" { 0.0 } else { std.f32.ceil(t.keep.width(foot.note, 12.5, 0)) + 7.0 }
+    let fixed = 13.0 + 18.0 + 7.0 + foot.tools + (if fold { 20.0 } else { 0.0 }) + 13.0 + (if foot.tools > 0.0 { 2.0 } else { 0.0 })
+    let least = if k == .Listening { 148.0 } else { std.num.min<f32>(fixed + title_w + note_w, room) }
+    note_w = std.num.max<f32>(least - fixed - title_w, 0.0)
+    let up = fold && open
+    let w = if up { std.num.min<f32>(std.num.max<f32>(body_w, least), room) } else { least }
+    let h = if up { FOOT + 1.0 + body_h } else { FOOT }
+    if shown < 0.02 {
+        // Elle naît d'une petite graine, pas de l'avis précédent.
+        t.keep.seat(4002, w * 0.72)
+        t.keep.seat(4003, h * 0.72)
+    }
+    let sw = t.keep.spring(4002, if found is .None { w * 0.8 } else { w })
+    let sh = t.keep.spring(4003, if found is .None { FOOT } else { h })
+    t.rect(toile.Box { w: std.num.max<f32>((column - std.num.max<f32>(sw, 20.0)) * 0.5, lead), h: 1.0 })
+    t.col(toile.Box { w: std.num.max<f32>(sw, 20.0), h: std.num.max<f32>(sh, 12.0), clip: true, radius: std.num.min<f32>(sh * 0.5, 17.0), rim: 0xffffff1f, bg: 0x212123ff, shadow: 2, block: true, fade: shown }) { mut t =>
+        if found is .None { return }
+        // Le contenu garde sa taille finale : seule la coque s'étire autour.
+        t.col(toile.Box { id: toile.name("avis", k.rank() * 2 + (if up { 1 } else { 0 })), abs: true, bottom: 0.0, left: (sw - 2.0 - (w - 2.0)) * 0.5, w: w - 2.0, h: h - 2.0, rise_ms: 210.0 }) { mut t =>
+            if up {
+                t.col(toile.Box { flex: 1.0 }) { mut t =>
+                    if k == .Permission { permission.view(d, i, mut t) } else if k == .Question { if c.asks() is .Some(q) { choices(q.0, q.1, mut t) } } else { details(d, c, mut t) }
+                }
+                t.rect(toile.Box { h: 1.0, bg: 0xffffff12 })
+            }
+            t.row(toile.Box { h: FOOT - (if up { 0.0 } else { 2.0 }), justify: .Center, gap: 7.0, hover: if fold { 0xffffff07 } else { 0 } }) { mut t =>
+                if k == .Listening { if d.voice is .Some(v) { voix.meter(v, mut t) }; return }
+                if fold { t.on(.Turn(k)) }
+                t.row(toile.Box { w: 18.0, h: 18.0, justify: .Center }) { mut t => if foot.orb is .Some(m) { t.orb(m, foot.tint, 20.0) } else { t.icon(foot.icon, 15.0, foot.ink) } }
+                if foot.live { t.sheen(foot.title, 12.5, ui.FACE_SEMIBOLD) } else { t.text(foot.title, toile.Type { size: 12.5, face: ui.FACE_SEMIBOLD }) }
+                if note_w > 12.0 { soft(mut t, foot.note, toile.Box { max_w: note_w - 7.0 }) }
+                if other is .Some(o) { round(mut t, "Passer à ${o.1}", false, .Relay { model: o.0.clone(), again: k == .Limit }) }
+                if k == .Low && lack is .Some(l) { close(mut t, .Quieten(l.0.clone())) }
+                buttons(d, c, k, mut t)
+                if fold { t.chevron(open, true, 12.0) }
+            }
+        }
+    }
+}
+
+priv fn foot_of(d: desk.Desk, c: chat.Chat, k: Kind, open: bool) -> Foot {
+    match k {
+        .Listening => Foot { title: "" }
+        .Transcribing => Foot { orb: .Some(orbe.still(.Fold)), tint: look.ICE, title: "Transcription…", live: true }
+        .Permission => Foot { icon: icones.SHIELD, title: "Autorisation", note: if !open && c.gate is .Some(g) { g.title.clone() } else { "" } }
+        .Question => Foot { icon: icones.QUESTION, title: "Question", note: if !open && c.asks() is .Some(q) { q.0 } else { "" } }
+        .Limit => {
+            let l = c.limit ?? chat.Limit {}
+            let note = if l.resets is .Some(at) { "${if l.resume { "Reprise" } else { "Retour" }} ${chat.clock(at, d.clock, d.zone)}" } else { "" }
+            Foot { icon: icones.GAUGE, title: "Limite atteinte", note, tools: (if l.resets is .None { 80.0 } else if l.resume { 74.0 } else { 148.0 }) + 28.0 }
+        }
+        .Low => Foot { icon: icones.GAUGE }
+        .Error => Foot { icon: icones.ALERT, ink: 0xff7a7aff, title: "Erreur", note: c.error.clone(), tools: 24.0 }
+        .Offline => Foot { icon: icones.OFFLINE, title: "Agent déconnecté", tools: 72.0 }
+        .Queue => Foot { icon: icones.QUEUE, title: if c.queue.edit is .Some(_) { "Message en modification" } else { "File en pause" }, note: if c.queue.items.len() > 0 { "${c.queue.items.len()}" } else { "" } }
+        .Working => {
+            let opening = c.phase == .Opening || c.phase == .Waiting
+            let (_, words) = if opening { (orbe.Orb.Wake, if c.thread.loading { "Reprise" } else if c.shared() { "Connexion à ${relais.speaker(c).name}" } else { "Connexion" }) } else { c.live() }
+            let note = if c.thread.run is .Some(_) { brief(c.lasted(d.now)) } else { "" }
+            let more = c.queue.items.len() + c.steering.len()
+            if more > 0 { note.push("  ·  $more en attente") }
+            Foot { orb: .Some(c.thread.orb), tint: c.tint(), title: prose.take(words, 48), note, live: true }
+        }
+    }
+}
+
+priv fn round(mut t: toile.Tree, text: str, bright: bool, m: desk.Msg) {
+    t.row(toile.Box { h: 26.0, px: 11.0, radius: 13.0, justify: .Center, bg: if bright { 0xf6f6f7ff } else { 0xffffff14 }, hover: if bright { 0xdcdcdeff } else { 0xffffff24 } }) { mut t =>
+        t.on(m.clone())
+        t.text(text, toile.Type { size: 12.5, ink: if bright { 0x161617ff } else { look.TEXT } })
+    }
+}
+priv fn close(mut t: toile.Tree, m: desk.Msg) {
+    t.row(toile.Box { w: 24.0, h: 24.0, radius: 12.0, justify: .Center, hover: 0xffffff14 }) { mut t => t.on(m.clone()); t.icon(icones.CLOSE, 17.0, look.SOFT) }
+}
+
+priv fn buttons(_d: desk.Desk, c: chat.Chat, k: Kind, mut t: toile.Tree) {
+    if k == .Error { close(mut t, .ClearError) }
+    if k == .Offline { round(mut t, "Relancer", false, .Relaunch) }
+    if k == .Limit {
+        let l = c.limit ?? chat.Limit {}
+        round(mut t, if l.resets is .None { "Réessayer" } else if l.resume { "Annuler" } else { "Reprendre au retour" }, !l.resume, .Resume)
+        close(mut t, .ClearLimit)
+    }
+}
+
+/// Une question : des choix, un clic ou un chiffre.
+priv fn choices(title: str, options: Vec<str>, mut t: toile.Tree) {
+    t.col(toile.Box { px: 14.0, pt: 14.0 }) { mut t =>
+        t.text(title, toile.Type { size: 13.5, line: 19.0, face: ui.FACE_SEMIBOLD, wrap: true }, toile.Box { mb: 8.0 })
+        for k in 0..options.len() {
+            t.row(toile.Box { h: 33.0, px: 6.0, ml: -6.0, mr: -6.0, gap: 10.0, radius: 8.0, hover: 0xffffff0d, group: true }) { mut t =>
+                t.on(.Answer(k))
+                t.row(toile.Box { w: 15.0, h: 15.0, radius: 7.5, justify: .Center, rim: 0x85858cff }) { mut t => t.rect(toile.Box { w: 7.0, h: 7.0, radius: 3.5, bg: look.TEXT, fade: 0.0, fade_hover: 1.0 }) }
+                t.text(options[k], toile.Type { size: 13.0, ink: look.SOFT, cut: true }, toile.Box { flex: 1.0 })
+                bouts.keycap(mut t, "${k + 1}")
+            }
+        }
+    }
+}
+
+priv fn few(text: str) -> str { let w: Vec<str> = []; for x in text.replace("\n", " ").split(" ") { if x != "" && w.len() < 24 { w.push(x.clone()) } }; std.text.join(w, " ") }
+
+/// Ce que fait l'agent, les messages qu'il n'a pas encore lus, puis la file.
+priv fn details(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
+    t.col(toile.Box { px: 8.0, pt: 8.0, pb: 2.0 }) { mut t =>
+        if c.thread.step() is .Some(s) {
+            line(mut t, 0xffffff0b) { mut t =>
+                t.icon(icones.GOAL, 13.0, look.DIM)
+                soft(mut t, "Étape ${s.0}/${s.1}")
+                soft(mut t, s.2, toile.Box { flex: 1.0 }, look.SOFT)
+            }
+        }
+        if c.thread.command() is .Some(code) {
+            line(mut t, 0xffffff0b) { mut t =>
+                t.icon(icones.TERMINAL, 13.0, look.DIM)
+                t.text(code, toile.Type { size: 11.5, face: ui.FACE_MONO, ink: look.SOFT, cut: true }, toile.Box { flex: 1.0 })
+            }
+        }
+        for s in c.steering {
+            line(mut t, 0x86defc14) { mut t =>
+                t.icon(icones.SEND, 12.0, look.ICE)
+                t.text(few(s.text), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
+                t.text("Lu à la prochaine étape", toile.Type { size: 11.5, ink: look.DIM })
+            }
+        }
+        for name in relais.waiting(c) {
+            line(mut t, 0xffffff0b) { mut t =>
+                t.icon(icones.RIGHT, 13.0, look.DIM)
+                soft(mut t, "Ensuite : $name", toile.Box { flex: 1.0 })
+            }
+        }
+        if c.queue.edit is .Some(_) {
+            line(mut t, 0xffffff0b) { mut t =>
+                soft(mut t, "↵ remet le message en file", toile.Box { flex: 1.0 })
+                t.row(toile.Box {}) { mut t => t.on(.KeepDraft); soft(mut t, "Garder en brouillon", toile.Box {}, look.ICE) }
+            }
+        }
+        for k in 0..c.queue.items.len() {
+            let q = c.queue.items[k]
+            line(mut t, 0xffffff0b) { mut t =>
+                t.icon(icones.QUEUE, 12.0, look.DIM)
+                for k in 0..std.num.min<u64>(q.files.len(), 3) { if q.files[k].size is .Some(_) { images.small(mut t, q.files[k], 18.0) } else { t.icon(icones.CLIP, 12.0, look.DIM) } }
+                t.text(few(q.text), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
+                if c.busy() { bouts.action(mut t, icones.BOLT, "Envoyer maintenant à l’agent qui travaille", .Hurry(q.id), 22.0) }
+                if k > 0 { bouts.action(mut t, icones.UP, "Remonter d’une place", .Raise(q.id), 22.0) }
+                bouts.action(mut t, icones.RENAME, "Retirer et modifier", .EditQueued(q.id), 22.0)
+                bouts.action(mut t, icones.CLOSE, "Retirer de la file", .DropQueued(q.id), 22.0)
+            }
+        }
+        if c.queue.waiting() && c.phase == .Ready {
+            t.row(toile.Box { h: 25.0, mb: 4.0, px: 8.0, gap: 8.0, radius: 7.0, justify: .Center, hover: 0xffffff0b }) { mut t =>
+                t.on(.HoldQueue)
+                t.icon(if c.queue.paused { icones.PLAY } else { icones.PAUSE }, 12.0, look.DIM)
+                soft(mut t, if c.queue.paused { "Reprendre l’envoi" } else { "Suspendre la file" })
+            }
+        }
+    }
+    let _ = d
+}
+
+pub fn Kind.rank(k: Kind) -> u64 { match k { .Listening => 0, .Transcribing => 1, .Permission => 2, .Question => 3, .Limit => 4, .Error => 5, .Offline => 6, .Working => 7, .Queue => 8, .Low => 9 } }
+
+test "une question ouverte garde sa place sous le message, jusqu'à la réponse" {
+    provide { prose.Ruler.Even } {
+        let k = toile.Keep {}
+        let c = chat.open(vault.Entry { path: "/p" })
+        c.phase = .Ready
+        let _ = c.thread.take(.Text { id: "m", text: "Voilà la phrase." }, 1)
+        assert rise(c, 600.0, mut k) is .None
+        let _ = c.thread.take(.Text { id: "m", text: "\n\n```question\nJe l'ajoute ?\n- Oui\n- Non\n```" }, 1)
+        assert rise(c, 600.0, mut k) == .Some(1.0 + 14.0 + 19.0 + 8.0 + 66.0 + 8.0)
+        c.turned = .Some(.Question)
+        assert rise(c, 600.0, mut k) == .Some(0.0)
+        c.turned = .None
+        c.answered = .Some(1)
+        assert kind_of(c) is .None && rise(c, 600.0, mut k) == .Some(116.0)
+        c.thread.say("Oui", 2)
+        assert rise(c, 600.0, mut k) is .None
+    }
+}
+
+test "une heure de retour se lit, mais ne se devine jamais" {
+    let now: u64 = 1798100000
+    assert limit("Connection reset by peer", now) is .None
+    assert limit("429 Resource has been exhausted (e.g. check quota).", now) is .Some(l) && l.resets is .None
+    assert limit("Usage limit reached, resets in 3h 20m", now) is .Some(l) && l.resets == .Some(now + 12000)
+    assert limit("rate limit: retry after 45 seconds", now) is .Some(l) && l.resets == .Some(now + 45)
+    assert limit("usage limit reached|1798103600 1798103600", now) is .Some(l) && l.resets == .Some(1798103600)
+    assert iso("2026-12-24T11:09:00Z") == .Some(1798110540)
+    assert limit("quota exceeded until 2026-12-24T11:09:00Z.", now) is .Some(l) && l.resets == .Some(1798110540)
+    assert limit("quota exceeded until 2020-01-01T00:00:00Z", now) is .Some(l) && l.resets is .None
+}

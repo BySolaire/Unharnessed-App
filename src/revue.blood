@@ -1,0 +1,580 @@
+/// La revue des changements : l'état du dépôt, le dernier tour de l'agent, les branches et les
+/// arbres de travail. Garder un fichier est un avis, jamais une opération Git.
+namespace revue
+
+@derive(Copy, Eq) pub enum Page { Repo, Turn, Branches }
+
+/// Une ligne de `git status` : un fichier, dans l'index ou dans le dossier de travail.
+@derive(Eq) pub struct Row { pub path: str, pub index: bool, pub status: u8 }
+
+pub struct Catalog { pub head: str = "", pub branches: Vec<str> = [], pub trees: Vec<(str, str)> = [], pub base: str = "" }
+
+/// Une ligne commentée : fichier, bloc, côté et numéro.
+@derive(Copy, Eq) pub struct Anchor { pub file: u64, pub block: u64, pub new: bool, pub line: u64 }
+pub struct Note { pub at: Anchor, pub text: draft.Draft }
+
+pub struct Line { pub n: u64, pub text: str, pub marks: Vec<prose.Mark> }
+pub struct Preview { pub old: Vec<Line> = [], pub new: Vec<Line> = [], pub lead: u64 = 0, pub tail: u64 = 0, pub cols: f32 = 0.0 }
+
+pub struct State {
+    pub page: Page = .Repo
+    // Le dépôt
+    pub branch: str = ""
+    pub rows: Vec<Row> = []
+    pub selected: Option<Row> = .None
+    pub patch: str = ""
+    pub error: str = ""
+    pub log: str = ""
+    pub remote: str = ""
+    pub catalog: Option<Result<Catalog, str>> = .None
+    pub reading: bool = false
+    pub graph: bool = false
+    // Le dernier tour
+    pub report: Option<tour.Report> = .None
+    pub file: u64 = 0
+    pub block: u64 = 0
+    pub all: bool = false
+    pub confirm: bool = false
+    pub split: bool = false
+    pub notes: Vec<Note> = []
+    pub editing: Option<Anchor> = .None
+    pub preview: Option<Preview> = .None
+    pub busy: bool = false
+    pub notice: str = ""
+    pub bad: bool = false
+    // Les branches
+    pub name: draft.Draft = draft.Draft.from("")
+    pub tree: bool = false
+}
+
+pub const NAME: u32 = 12
+pub const NOTE: u32 = 13
+pub const GRID: u64 = 0x6772696c6c65
+pub const FILES: u64 = 0x66696368
+pub const PATCH: u64 = 0x7061746368
+
+const GREEN: u32 = 0x94dfbdff
+const RED: u32 = 0xf5aaaaff
+
+/// Ce que demande un bouton de la revue.
+pub enum Act {
+    Page(Page)
+    Graph
+    Commit
+    Select(Row)
+    Stage(Option<u64>)
+    File(u64)
+    Step(bool)
+    Split(bool)
+    All
+    Keep
+    Reject
+    Restore
+    Cancel
+    Note(Anchor)
+    EndNote(bool)
+    Join
+    Tree(bool)
+    Create(str)
+    OpenTree(str)
+}
+
+/// Fichiers du dernier tour que l'utilisateur n'a pas encore revus.
+pub fn pending(c: chat.Chat) -> u64 { if c.review.report is .Some(r) { r.pending() } else { 0 } }
+
+pub fn State.said(s: State) -> u64 { let n: u64 = 0; for k in s.notes { if k.text.text.trim() != "" { n += 1 } }; n }
+pub fn State.current(s: State) -> Option<view tour.Change> { if s.report is .Some(r) { r.rows.get_view(s.file) } else { .None } }
+
+/// Un tour commence : la comparaison du précédent disparaît.
+pub fn State.begin(mut s: State) { s.report = .None; s.preview = .None; s.file = 0; s.block = 0; s.notes.clear(); s.editing = .None; s.confirm = false; s.notice = "" }
+
+// ------------------------------------------------------------------------------------- Lecture
+
+pub fn status(out: [u8], prefix: str) -> (str, Vec<Row>) {
+    let branch = ""
+    let rows: Vec<Row> = []
+    let from: u64 = 0
+    for i in 0..=out.len() {
+        if i < out.len() && out[i] != 0 { continue }
+        let row = std.text.from_utf8_lossy(out[from..i])
+        from = i + 1
+        if row.len() < 4 { continue }
+        if row.starts_with("## ") { branch = row[3..].clone(); continue }
+        let path = row[3..].clone()
+        if prefix != "" { if !path.starts_with(prefix) { continue }; path = path[prefix.len()..].clone() }
+        for k in 0..2u64 { let flag = row.byte(k); if flag != ' ' && !(k == 0 && flag == '?') { rows.push(Row { path: path.clone(), index: k == 0, status: flag }) } }
+    }
+    rows.sort_by { a, b => b.index.cmp(a.index) }
+    (branch, move rows)
+}
+
+pub fn valid(name: str) -> bool {
+    if name == "" || name.len() > 96 || name == "HEAD" || name.starts_with("-") || name.starts_with("/") || name.ends_with("/") || name.contains("//") || name.contains("..") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-') { return false } }
+    name.split("/").all({ p => !p.starts_with(".") && !p.ends_with(".") && !p.ends_with(".lock") })
+}
+
+pub fn github(url: str) -> str {
+    let raw = url.trim()
+    let path = ""
+    for lead in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] { if raw.starts_with(lead) { path = raw[lead.len()..].clone() } }
+    if path.ends_with(".git") { path = path[..path.len() - 4].clone() }
+    let parts = path.split("/")
+    if parts.len() != 2 || !parts.all({ p => p != "" && p != "." && p != ".." && valid(p) }) { return "" }
+    "https://github.com/$path"
+}
+
+/// Seul un diff complet et sans ambiguïté peut changer l'index.
+pub fn stageable(r: Row, patch: str) -> bool {
+    if !(r.status == 'M' || r.status == 'A' || r.status == 'D') || !patch.starts_with("diff --git ") || patch.contains("\0") { return false }
+    let heads: u64 = 0
+    let hunks = false
+    let all = patch.lines()
+    if all.len() > 1200 { return false }
+    for l in all {
+        if l.starts_with("diff --git ") { heads += 1 }
+        if l.starts_with("@@ ") { hunks = true }
+        if l.starts_with("old mode ") || l.starts_with("new mode ") || l.len() > 4800 || (l.starts_with("index ") && l.contains("160000")) { return false }
+    }
+    heads == 1 && hunks
+}
+
+/// Un seul bloc du diff, avec son en-tête, ou tout le diff.
+pub fn hunk(patch: str, which: Option<u64>) -> str {
+    let .Some(k) = which else { return patch.clone() }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    loop { let p = patch.find_from("\n@@ ", at) catch { NotFound {} => break }; starts.push(p + 1); at = p + 1 }
+    if k >= starts.len() { return "" }
+    "${patch[..starts[0]]}${patch[starts[k]..(if k + 1 < starts.len() { starts[k + 1] } else { patch.len() })]}"
+}
+
+pub fn counts(patch: str) -> (u64, u64) {
+    let on = false
+    let plus: u64 = 0
+    let minus: u64 = 0
+    for l in patch.lines() { if l.starts_with("@@") { on = true }; if on && l.starts_with("+") { plus += 1 }; if on && l.starts_with("-") { minus += 1 } }
+    (plus, minus)
+}
+
+pub fn catalog(parts: Vec<str>) -> Result<Catalog, str> {
+    if parts.len() < 6 || parts[2].trim() == "" { return .Err("Dépôt Git indisponible") }
+    let head = parts[3].trim()
+    if head.len() != 40 && head.len() != 64 { return .Err("Crée un premier commit avant de créer une branche.") }
+    let c = Catalog { head, base: parts[2].trim() }
+    for b in parts[4].lines() { if b != "" { c.branches.push(b.clone()) } }
+    for f in parts[5].split("\0") {
+        if f.starts_with("worktree ") { c.trees.push((f[9..].clone(), "HEAD détachée")) } else if f.starts_with("branch refs/heads/") && c.trees.len() > 0 { c.trees[c.trees.len() - 1].1 = f[18..].clone() }
+    }
+    .Ok(c)
+}
+
+/// Les deux côtés d'un bloc, avec deux lignes autour.
+pub fn preview(f: tour.Change, k: u64) -> Preview {
+    let b = f.blocks[k]
+    let a = tour.lines(f.before ?? "")
+    let z = tour.lines(f.after ?? "")
+    let lead = std.num.min<u64>(b.a - (if k > 0 { f.blocks[k - 1].b } else { 0 }), 2)
+    let tail = std.num.min<u64>((if k + 1 < f.blocks.len() { f.blocks[k + 1].a } else { a.len() }) - b.b, 2)
+    let parts = f.path.split(".")
+    let lang = parts[parts.len() - 1].clone()
+    let old = side(a, b.a - lead, b.b + tail, f.limited, lang)
+    let new = side(z, b.c - lead, b.d + tail, f.limited, lang)
+    let most: u64 = 0
+    for l in old { most = std.num.max<u64>(most, prose.count(l.text)) }
+    for l in new { most = std.num.max<u64>(most, prose.count(l.text)) }
+    Preview { old: move old, new: move new, lead, tail, cols: most.to_f32() * 7.3 + 104.0 }
+}
+
+priv fn side(all: Vec<str>, from: u64, to: u64, limited: bool, lang: str) -> Vec<Line> {
+    let end = std.num.min<u64>(std.num.min<u64>(to, all.len()), from + (if limited { 70 } else { 1204 }))
+    let out: Vec<Line> = []
+    let src = ""
+    for n in from..end {
+        let l = all[n].clone()
+        let body = prose.take(l.replace("\r", "").replace("\n", ""), 1200).replace("\t", "    ")
+        if !l.ends_with("\n") { body.push("  ∅ LF") } else if l.ends_with("\r\n") { body.push("  ↵") }
+        src.push(body)
+        src.push("\n")
+        out.push(Line { n, text: body, marks: [] })
+    }
+    // Les couleurs se calculent sur tout l'extrait : un commentaire peut couvrir plusieurs lignes.
+    let marks = folio.paint(src, lang)
+    let at: u64 = 0
+    let k: u64 = 0
+    for l in mut out {
+        let stop = at + l.text.len()
+        while k > 0 && marks[k - 1].to > at { k -= 1 }
+        while k < marks.len() && marks[k].to <= at { k += 1 }
+        let j = k
+        while j < marks.len() && l.text.len() > 0 {
+            let to = std.num.min<u64>(marks[j].to, stop)
+            l.marks.push(prose.Mark { to: to - at, ink: marks[j].ink, face: look.FACE_MENLO })
+            if to >= stop { break }
+            j += 1
+        }
+        if l.marks.len() == 0 { l.marks.push(prose.Mark { to: l.text.len(), ink: look.TEXT, face: look.FACE_MENLO }) }
+        at = stop + 1
+    }
+    out
+}
+
+pub fn Preview.count(p: Preview, split: bool) -> u64 { if split { std.num.max<u64>(p.old.len(), p.new.len()) } else { p.old.len() + p.new.len() - p.lead - p.tail } }
+
+/// Ce que montre la rangée `i` : la ligne d'avant, celle d'après, et si elles ont changé.
+pub fn Preview.pair(p: Preview, i: u64, split: bool) -> (Option<u64>, Option<u64>, bool) {
+    let tail = p.count(split) - p.tail
+    if i < p.lead { return (.Some(i), .Some(i), false) }
+    if i >= tail { return (.Some(p.old.len() - p.tail + i - tail), .Some(p.new.len() - p.tail + i - tail), false) }
+    let old = p.old.len() - p.tail
+    let new = p.new.len() - p.tail
+    if split { return (if i < old { .Some(i) } else { .None }, if i < new { .Some(i) } else { .None }, true) }
+    if i < old { (.Some(i), .None, true) } else { (.None, .Some(i - old + p.lead), true) }
+}
+
+/// Le commentaire tel que l'agent le lira, avec la ligne et ses voisines.
+pub fn quote(r: tour.Report, a: Anchor, text: str) -> str {
+    let f: view tour.Change = r.rows[a.file]
+    let all = tour.lines((if a.new { f.after } else { f.before }) ?? "")
+    let out = "${f.path} · ${title(a)} · bloc ${a.block + 1} (${f.blocks[a.block].decision.word()})"
+    for n in a.line.saturating_sub(1)..std.num.min<u64>(a.line + 2, all.len()) { out.push("\n${if n == a.line { ">" } else { " " }} ${n + 1} | ${all[n].replace("\r", "").replace("\n", "")}") }
+    out.push("\nCommentaire : ${text.trim()}")
+    out
+}
+pub fn title(a: Anchor) -> str { "${if a.new { "Après" } else { "Avant" }} · L${a.line + 1}" }
+
+// ----------------------------------------------------------------------------------------- Vue
+
+priv fn go(a: Act) -> desk.Msg { .Revue(a.clone()) }
+
+priv fn pill(mut t: toile.Tree, text: str, on: bool, m: desk.Msg) { t.row(toile.Box { px: 8.0, py: 8.0, radius: 6.0, glide: 0x303034ff, bg: if on { look.RAISED_2 } else { 0 } }) { mut t => t.on(m.clone()); t.text(text, toile.Type { size: 13.0, ink: if on { look.ICE } else { look.TEXT } }) } }
+
+/// Une longue liste dont seules les rangées visibles existent.
+priv fn rows(mut t: toile.Tree, id: u64, n: u64, tall: f32, w: f32, one: |u64, mut toile.Tree| -> ()) {
+    let from = std.num.min<u64>((t.keep.scroll(id) / tall).to_u64(), n)
+    let end = std.num.min<u64>(from + (t.keep.room(id) / tall).to_u64() + 2, n)
+    t.col(toile.Box { id, flex: 1.0, w: toile.FULL, scroll: true, radius: 6.0, bg: 0x0e1115ff }) { mut t =>
+        t.row(toile.Box { id: id + 1, scroll_x: true, w: toile.FULL, align: .Start }) { mut t =>
+            t.col(toile.Box { w }) { mut t =>
+                t.rect(toile.Box { h: from.to_f32() * tall })
+                for k in from..end { one(k, mut t) }
+                t.rect(toile.Box { h: (n - end).to_f32() * tall })
+            }
+        }
+    }
+}
+
+pub fn view(d: desk.Desk, i: u64, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let s: view State = d.chats[i].review
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, gap: 8.0 }) { mut t =>
+        t.row(toile.Box { gap: 4.0 }) { mut t =>
+            for (p, name, icon) in [(Page.Repo, "Dépôt", icones.FILES6), (Page.Turn, "Dernier tour", icones.DIFF), (Page.Branches, "Branches", icones.BRANCH6)] {
+                let on = p == s.page
+                t.row(toile.Box { px: 4.0, py: 8.0, gap: 4.0, radius: 6.0, group: true, bg: if on { look.RAISED_2 } else { 0 }, glide: if on { 0 } else { 0x303034ff } }) { mut t =>
+                    t.on(go(.Page(p)))
+                    t.control(icon, 15.0, look.DIM, on)
+                    t.text(name, toile.Type { size: 13.0, ink: if on { look.ICE } else { look.TEXT } })
+                }
+            }
+        }
+        if s.busy {
+            t.row(toile.Box { gap: 8.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, "Opération locale…") }
+        } else if s.notice != "" { t.text(s.notice, toile.Type { size: 12.0, ink: if s.bad { 0xffb69eff } else { 0x9bdac4ff }, wrap: true }, toile.Box { radius: 6.0, bg: 0x192028ff, px: 8.0, py: 8.0 }) }
+        match s.page { .Repo => repo(s, w, mut t), .Turn => turn(d, i, s, w, mut t), .Branches => branches(d, s, mut t) }
+    }
+}
+
+// --------------------------------------------------------------------------------------- Dépôt
+
+priv fn repo(s: State, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    if s.error != "" { bouts.label(mut t, s.error); return }
+    t.row(toile.Box { gap: 8.0 }) { mut t =>
+        t.icon(icones.BRANCH6, 15.0, 0xb5c1ceff)
+        t.text(s.branch, toile.Type { size: 12.0, ink: look.ICE, cut: true }, toile.Box { flex: 1.0 })
+        bouts.label(mut t, if s.reading { "Lecture…" } else { "${s.rows.len()} entrées" })
+    }
+    t.row(toile.Box { gap: 4.0 }) { mut t =>
+        bouts.icon_button(mut t, "Graphe", icones.BRANCH6, look.ICE, go(.Graph))
+        if s.rows.any({ r => r.index }) { t.row(toile.Box { px: 4.0, py: 8.0, radius: 6.0, glide: 0x303034ff }) { mut t => t.on(go(.Commit)); t.tip("Préparer une demande dans le brouillon, sans envoyer"); t.text("Commit IA", toile.Type { size: 13.0 }) } }
+        if s.remote != "" { for (name, tail) in [("PR ↗", "pulls"), ("+ PR ↗", "compare")] { t.row(toile.Box { px: 4.0, py: 8.0, radius: 6.0, glide: 0x303034ff }) { mut t => t.on(.Browse("${s.remote}/$tail")); t.text(name, toile.Type { size: 13.0 }) } } }
+    }
+    if s.graph {
+        bouts.label(mut t, "Historique local · 60 commits maximum")
+        let all = s.log.lines()
+        t.col(toile.Box { id: toile.name("graphe"), flex: 1.0, w: toile.FULL, scroll: true }) { mut t =>
+            t.row(toile.Box { id: toile.name("graphe-large"), scroll_x: true, w: toile.FULL, align: .Start }) { mut t =>
+                let most: u64 = 0
+                for l in all { most = std.num.max<u64>(most, prose.count(l)) }
+                t.col(toile.Box { w: std.num.max<f32>(most.to_f32() * 7.3, w) }) { mut t => for l in all { t.text(l, toile.Type { size: 12.0, line: 21.0, face: look.FACE_MENLO, ink: if l.contains("HEAD") { look.ICE } else { 0xd6d6d9ff } }) } }
+            }
+        }
+        return
+    }
+    if s.rows.len() == 0 { if !s.reading { bouts.label(mut t, "Aucune modification dans le projet") }; return }
+    t.col(toile.Box { id: FILES, max_h: 130.0, scroll: true }) { mut t =>
+        for k in 0..std.num.min<u64>(s.rows.len(), 500) {
+            let r: view Row = s.rows[k]
+            let on = s.selected is .Some(x) && x == r
+            t.row(toile.Box { radius: 6.0, h: 26.0, px: 8.0, gap: 8.0, bg: if on { 0x323539ff } else { 0 }, hover: 0x28313cff }) { mut t =>
+                t.on(go(.Select(r.to_owned())))
+                let flag = ""
+                std.text.push_scalar(mut flag, r.status.to_u32())
+                bouts.label(mut t, flag, 12.0, if r.status == 'D' { 0xffaaa9ff } else { 0x9bdac4ff })
+                bouts.small(mut t, marques.file(r.path), 15.0)
+                t.text(r.path, toile.Type { size: 12.0, ink: 0xe0e0e4ff, cut: true }, toile.Box { flex: 1.0 })
+                bouts.label(mut t, if r.index { "Index" } else if r.status == '?' { "Nouveau" } else { "Travail" })
+            }
+        }
+    }
+    if s.rows.len() > 500 { bouts.label(mut t, "Liste limitée à 500 entrées") }
+    let .Some(now) = s.selected else { return }
+    let (plus, minus) = counts(s.patch)
+    let free = !s.reading && !s.busy && stageable(now, s.patch)
+    t.row(toile.Box { gap: 8.0 }) { mut t =>
+        bouts.label(mut t, "+$plus", 12.0, 0x96ddb8ff)
+        bouts.label(mut t, "−$minus", 12.0, 0xf2a4a4ff)
+        bouts.small(mut t, marques.file(now.path), 15.0)
+        t.text(now.path, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+        if now.status != 'D' { bouts.icon_button(mut t, "Ouvrir", icones.EXTERNAL, look.DIM, .Panel(.Doc(now.path.clone()))) }
+        if free { t.row(toile.Box { px: 4.0, py: 8.0, radius: 6.0, glide: 0x303034ff }) { mut t => t.on(go(.Stage(.None))); t.text(if now.index { "Désindexer…" } else { "Indexer…" }, toile.Type { size: 13.0, ink: look.ICE }) } }
+    }
+    patch(s, now, free && now.status == 'M', w, mut t)
+}
+
+/// Le diff brut, avec ses numéros de ligne et un bouton par bloc.
+priv fn patch(s: State, now: Row, free: bool, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    struct_rows(s.patch, free, now.index, w, mut t)
+    let all = s.patch.lines()
+    let long = all.len() > 1200
+    for l in all { long = long || l.len() > 1200 }
+    if long { bouts.label(mut t, "Diff tronqué · limite de 1 200 lignes ou caractères par ligne") }
+}
+
+/// « -12,3 » commence à la ligne 12.
+priv fn start_of(part: str) -> u64 { let n: u64 = 0; for k in 1..part.len() { let b = part.byte(k); if b < '0' || b > '9' { break }; n = n * 10 + (b - '0').to_u64() }; n }
+
+priv fn four(n: u64) -> str { let s = "$n"; while s.len() < 4 { s = " $s" }; s }
+
+priv fn struct_rows(raw: str, free: bool, index: bool, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let top = t.keep.scroll(PATCH)
+    let room = t.keep.room(PATCH)
+    let most: u64 = 0
+    for l in raw.lines() { most = std.num.max<u64>(most, prose.count(l)) }
+    t.col(toile.Box { id: PATCH, flex: 1.0, w: toile.FULL, scroll: true, radius: 8.0, bg: 0x0e1115ff }) { mut t =>
+        t.row(toile.Box { id: PATCH + 1, scroll_x: true, w: toile.FULL, align: .Start }) { mut t =>
+            t.col(toile.Box { w: std.num.max<f32>(std.num.min<u64>(most, 1200).to_f32() * 7.3 + 100.0, w) }) { mut t =>
+                let y: f32 = 0.0
+                let hidden: f32 = 0.0
+                let inside = false
+                let block: u64 = 0
+                let a: u64 = 0
+                let b: u64 = 0
+                let count: u64 = 0
+                for l in raw.lines() {
+                    count += 1
+                    if count > 1200 { break }
+                    let head = l.starts_with("@@ ")
+                    if head {
+                        inside = true
+                        let f = l.split(" ")
+                        if f.len() > 2 { a = start_of(f[1]); b = start_of(f[2]) }
+                        if free {
+                            let k = block
+                            block += 1
+                            t.row(toile.Box { h: 37.0 }) { mut t => t.row(toile.Box { px: 12.0, py: 8.0, radius: 6.0, glide: 0x303034ff }) { mut t => t.on(go(.Stage(.Some(k)))); t.text(if index { "Désindexer ce bloc…" } else { "Indexer ce bloc…" }, toile.Type { size: 13.0, face: look.FACE_MENLO, ink: look.ICE }) } }
+                            y += 37.0
+                        }
+                    }
+                    if !inside && (l.starts_with("diff --") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ")) { continue }
+                    let first: u8 = if l == "" { ' ' } else { l.byte(0) }
+                    let (bg, fg): (u32, u32) = if first == '+' { (0x20332eff, 0xa0eac9ff) } else if first == '-' { (0x382629ff, 0xf5aaaaff) } else if first == '@' { (0x223039ff, look.ICE) } else { (0, 0xcacacfff) }
+                    let gutter = ""
+                    if inside && !head {
+                        if first == '-' { gutter = "${four(a)}     "; a += 1 } else if first == '+' { gutter = "     ${four(b)}"; b += 1 } else if first == ' ' { gutter = "${four(a)} ${four(b)}"; a += 1; b += 1 }
+                    }
+                    if y + 19.0 < top || y > top + room { hidden += 19.0 } else {
+                        if hidden > 0.0 { t.rect(toile.Box { h: hidden }); hidden = 0.0 }
+                        t.row(toile.Box { h: 19.0, px: 8.0, gap: 8.0, bg }) { mut t =>
+                            if gutter != "" { t.text(gutter, toile.Type { size: 12.0, line: 19.0, face: look.FACE_MENLO, ink: 0x83878eff }) }
+                            t.text(prose.take(l, 1200), toile.Type { size: 12.0, line: 19.0, face: look.FACE_MENLO, ink: fg })
+                        }
+                    }
+                    y += 19.0
+                }
+                if hidden > 0.0 { t.rect(toile.Box { h: hidden }) }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------- Dernier tour
+
+priv fn turn(d: desk.Desk, i: u64, s: State, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let tiny = w < 490.0
+    let .Some(r) = s.report else { t.text(if d.chats[i].busy() { "Comparaison à la fin du tour…" } else { "Envoie un message dans un projet Git pour comparer le prochain tour." }, toile.Type { size: 12.0, ink: look.DIM, wrap: true }); return }
+    if !r.available { t.text("Capture indisponible · dépôt Git requis ou inventaire trop grand.", toile.Type { size: 12.0, ink: look.DIM, wrap: true }); return }
+    let (plus, minus) = r.totals()
+    t.col(toile.Box { flex: 1.0, w: toile.FULL, gap: 4.0 }) { mut t =>
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            bouts.label(mut t, "${r.rows.len()} fichier${if r.rows.len() > 1 { "s" } else { "" }}")
+            bouts.label(mut t, "+$plus", 12.0, GREEN)
+            bouts.label(mut t, "−$minus", 12.0, RED)
+            t.space()
+            pill(mut t, "Unifié", !s.split, go(.Split(false)))
+            pill(mut t, if tiny { "Duo" } else { "Côte à côte" }, s.split, go(.Split(true)))
+        }
+        if r.partial { bouts.label(mut t, "Revue partielle · totaux hors fichiers exclus ou limités", 12.0, 0xf6c991ff) }
+        let .Some(f) = r.rows.get_view(s.file) else { bouts.label(mut t, "Aucun changement de texte détecté."); return }
+        t.col(toile.Box { id: FILES, max_h: 84.0, scroll: true }) { mut t =>
+            for k in 0..r.rows.len() {
+                let c: view tour.Change = r.rows[k]
+                let on = k == s.file
+                t.row(toile.Box { h: 28.0, px: 8.0, gap: 8.0, radius: 6.0, group: true, bg: if on { look.RAISED_2 } else { 0 }, glide: if on { 0 } else { 0x28313cff } }) { mut t =>
+                    t.on(go(.File(k)))
+                    bouts.label(mut t, if c.before is .None { "+" } else if c.after is .None { "−" } else { "M" }, 12.0, look.ICE)
+                    bouts.small(mut t, marques.file(c.path), 15.0)
+                    t.text(c.path, toile.Type { size: 13.0, cut: true }, toile.Box { flex: 1.0 })
+                    if !c.limited { bouts.label(mut t, "+${c.added}", 12.0, GREEN); bouts.label(mut t, "−${c.removed}", 12.0, RED) }
+                    bouts.label(mut t, c.verdict())
+                }
+            }
+        }
+        let b = f.blocks[s.block]
+        t.row(toile.Box { gap: 4.0 }) { mut t =>
+            bouts.action(mut t, icones.BACK, "Changement précédent  ⌥ ⌘ ↑", go(.Step(false)), 26.0)
+            bouts.label(mut t, "Bloc ${s.block + 1} / ${f.blocks.len()}", 12.0, 0xe0e0e5ff)
+            bouts.action(mut t, icones.RIGHT, "Changement suivant  ⌥ ⌘ ↓", go(.Step(true)), 26.0)
+            t.space()
+            if !tiny { bouts.label(mut t, "⌥⌘↑ ↓", 12.0, look.DIM, toile.Box { mr: 8.0 }) }
+            if f.after is .Some(_) && !s.busy { bouts.icon_button(mut t, "Ouvrir", icones.EXTERNAL, look.DIM, .Panel(.Doc(f.path.clone()))) }
+        }
+        if f.limited { bouts.label(mut t, "Extrait limité · décisions indisponibles", 12.0, 0xf6c991ff) } else if !s.busy && s.editing is .None { decisions(s, f, b, mut t) }
+        let wide = s.preview is .Some(p) && (p.cols - 40.0) * 2.0 > w - 26.0
+        if s.split && !wide { t.row(toile.Box {}) { mut t => bouts.label(mut t, "AVANT", 12.0, RED, toile.Box { pl: 8.0, flex: 1.0 }); bouts.label(mut t, "APRÈS", 12.0, GREEN, toile.Box { pl: 8.0, flex: 1.0 }) } }
+        if s.preview is .Some(p) { grid(s, f, p, w, mut t) } else { t.row(toile.Box { flex: 1.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0) } }
+        if s.editing is .Some(a) {
+            t.col(toile.Box { bg: 0x2a3035ff, radius: 6.0, px: 8.0, py: 8.0, gap: 4.0 }) { mut t =>
+                t.row(toile.Box {}) { mut t =>
+                    bouts.label(mut t, title(a), 12.0, look.ICE)
+                    t.space()
+                    bouts.button(mut t, "Effacer", go(.EndNote(true)), 0x303034ff, RED)
+                    pill(mut t, "Valider", true, go(.EndNote(false)))
+                }
+                t.hole(NOTE, toile.Box { w: toile.FULL, h: 30.0, cursor: .Text })
+            }
+        } else if s.said() > 0 {
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                bouts.label(mut t, "${s.said()} note${if s.said() > 1 { "s" } else { "" }}")
+                t.space()
+                bouts.icon_button(mut t, "Joindre au brouillon", icones.THREAD, look.ICE, go(.Join))
+            }
+        } else { t.text(if tiny { "± Cliquer pour annoter · éditions externes incluses" } else { "Clique une ligne ± pour commenter · éditions externes incluses · remplacé au prochain envoi" }, toile.Type { size: 11.0, ink: look.DIM, cut: true }) }
+    }
+}
+
+priv fn decisions(s: State, f: tour.Change, b: tour.Block, mut t: toile.Tree) {
+    if s.confirm {
+        t.text("Revenir au texte d’avant l’envoi ? Les éditions externes du tour sont incluses.", toile.Type { size: 12.0, ink: 0xf6c991ff, wrap: true })
+        t.row(toile.Box { gap: 4.0 }) { mut t =>
+            bouts.button(mut t, "Annuler", go(.Cancel))
+            bouts.button(mut t, if s.all { "Restaurer le reste" } else { "Restaurer ce bloc" }, go(.Restore), 0x303034ff, RED)
+        }
+        return
+    }
+    t.row(toile.Box { gap: 4.0 }) { mut t =>
+        if f.blocks.len() > 1 && f.pending() > 0 { t.row(toile.Box {}) { mut t => t.tip("Basculer entre le bloc et tous les blocs en attente du fichier"); pill(mut t, if s.all { "Tous les blocs" } else { "Ce bloc ⇄" }, s.all, go(.All)) } }
+        if (s.all && f.pending() > 0) || b.decision == .Pending {
+            pill(mut t, "Conserver", true, go(.Keep))
+            if f.reversible() { bouts.button(mut t, "Rejeter…", go(.Reject), 0x303034ff, RED) } else { bouts.label(mut t, "Sans restauration") }
+        } else { bouts.label(mut t, b.decision.word(), 12.0, GREEN) }
+    }
+}
+
+priv fn grid(s: State, f: tour.Change, p: Preview, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let n = p.count(s.split)
+    if n == 0 { bouts.label(mut t, "Fichier vide", 12.0, look.DIM, toile.Box { flex: 1.0 }); return }
+    let sides: f32 = if s.split { 2.0 } else { 1.0 }
+    let unit = std.num.max<f32>((w - 26.0) / sides, p.cols - (if s.split { 40.0 } else { 0.0 }))
+    rows(mut t, GRID, n, 23.0, unit * sides) { k, mut t =>
+        let (a, b, changed) = p.pair(k, s.split)
+        t.row(toile.Box { h: 23.0, w: unit * sides }) { mut t =>
+            if s.split { cell(s, f, p, a, b, false, a is .Some(_), changed, unit, mut t); cell(s, f, p, a, b, true, b is .Some(_), changed, unit, mut t) } else { cell(s, f, p, a, b, b is .Some(_), true, changed, unit, mut t) }
+        }
+    }
+}
+
+priv fn cell(s: State, f: tour.Change, p: Preview, a: Option<u64>, b: Option<u64>, right: bool, any: bool, changed: bool, unit: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    if !any { t.rect(toile.Box { w: unit, h: 23.0, bg: 0x11161bff }); return }
+    let l: view Line = if right { p.new[b ?? 0] } else { p.old[a ?? 0] }
+    let key = Anchor { file: s.file, block: s.block, new: right, line: l.n }
+    let marked = s.editing == .Some(key)
+    for n in s.notes { if n.at == key && n.text.text.trim() != "" { marked = true } }
+    let ink = if marked { look.ICE } else if changed { if right { GREEN } else { RED } } else { 0x818188ff }
+    let can = changed && !f.limited && !s.confirm && !s.busy
+    t.row(toile.Box { w: unit, h: 23.0, px: 4.0, gap: 4.0, clip: true, rim_l: if right && s.split { 0x3e3e41ff } else { 0 }, bg: if !changed { 0 } else if marked { 0x223d4cff } else if right { 0x20332eff } else { 0x382629ff }, hover: if can { 0x2d424dff } else { 0 } }) { mut t =>
+        if can { t.on(go(.Note(key))) }
+        if !s.split || !right { number(if a is .Some(x) { .Some(p.old[x].n) } else { .None }, ink, mut t) }
+        if !s.split || right { number(if b is .Some(x) { .Some(p.new[x].n) } else { .None }, ink, mut t) }
+        t.text(if marked { "●" } else if !changed { " " } else if right { "+" } else { "−" }, toile.Type { size: 11.0, line: 19.0, face: look.FACE_MENLO, ink }, toile.Box { w: 13.0 })
+        t.rich(l.text, l.marks, toile.Type { size: 12.0, line: 19.0, face: look.FACE_MENLO, ink: if changed { 0xe6e6e9ff } else { 0xb3b4baff } })
+    }
+}
+priv fn number(n: Option<u64>, ink: u32, mut t: toile.Tree) {
+    t.row(toile.Box { w: 34.0, justify: .End }) { mut t => if n is .Some(k) { t.text("${k + 1}", toile.Type { size: 11.0, line: 19.0, face: look.FACE_MENLO, ink }) } }
+}
+
+// ------------------------------------------------------------------------------------ Branches
+
+priv fn branches(d: desk.Desk, s: State, mut t: toile.Tree) {
+    let .Some(got) = s.catalog else { bouts.label(mut t, "Lecture du dépôt…"); return }
+    let cat = match got { .Err(e) => { t.text(e, toile.Type { size: 12.0, ink: look.DIM, wrap: true }); return }, .Ok(c) => c.clone() }
+    t.col(toile.Box { id: toile.name("branches"), flex: 1.0, w: toile.FULL, scroll: true, gap: 8.0 }) { mut t =>
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            t.icon(icones.BRANCH6, 16.0, look.ICE)
+            t.text(s.branch, toile.Type { size: 15.0, cut: true }, toile.Box { flex: 1.0 })
+            bouts.keycap(mut t, cat.head[..8])
+        }
+        t.col(toile.Box { px: 12.0, py: 12.0, bg: 0x28282bff, radius: 8.0, gap: 8.0 }) { mut t =>
+            t.row(toile.Box { gap: 4.0 }) { mut t => pill(mut t, "Branche seule", !s.tree, go(.Tree(false))); pill(mut t, "Worktree", s.tree, go(.Tree(true))) }
+            t.row(toile.Box { bg: 0x0e1115ff, radius: 6.0, px: 8.0 }) { mut t => t.hole(NAME, toile.Box { flex: 1.0, h: 30.0, cursor: .Text }) }
+            t.text(if s.tree { "Nouvelle branche et dossier voisin depuis le commit affiché, sans les modifications locales." } else { "Depuis le commit affiché, sans changer de branche ni toucher à tes fichiers." }, toile.Type { size: 12.0, ink: look.DIM, wrap: true })
+            t.row(toile.Box { justify: .End }) { mut t => if !s.busy && !s.reading { pill(mut t, if s.tree { "Créer le worktree" } else { "Créer la branche" }, true, go(.Create(""))) } }
+        }
+        bouts.label(mut t, "WORKTREES   ${cat.trees.len()}", 12.0, look.DIM, toile.Box { mt: 8.0 })
+        for k in 0..std.num.min<u64>(cat.trees.len(), 100) {
+            let (path, name) = (cat.trees[k].0.clone(), cat.trees[k].1.clone())
+            t.row(toile.Box { gap: 8.0, px: 4.0, py: 8.0 }) { mut t =>
+                t.icon(icones.FOLDER, 15.0, 0xb5c1ceff)
+                t.col(toile.Box { flex: 1.0 }) { mut t => t.text(name, toile.Type { size: 14.0, cut: true }); t.text(path, toile.Type { size: 12.0, ink: look.DIM, cut: true }) }
+                if path == cat.base { bouts.label(mut t, "Actif", 12.0, look.ICE) } else { bouts.icon_button(mut t, "Ouvrir", icones.EXTERNAL, look.DIM, go(.OpenTree(path.clone()))) }
+            }
+        }
+        bouts.label(mut t, "BRANCHES LOCALES   ${cat.branches.len()}", 12.0, look.DIM, toile.Box { mt: 8.0 })
+        for k in 0..std.num.min<u64>(cat.branches.len(), 200) {
+            let b = cat.branches[k].clone()
+            t.row(toile.Box { gap: 8.0, py: 4.0 }) { mut t =>
+                t.icon(icones.BRANCH6, 14.0, 0xb5c1ceff)
+                t.text(b, toile.Type { size: 13.0, cut: true }, toile.Box { flex: 1.0 })
+                if !s.busy && valid(b) && !cat.trees.any({ x => x.1 == b }) { bouts.icon_button(mut t, "Créer un worktree", icones.PLUS, look.ICE, go(.Create(b.clone()))) }
+            }
+        }
+    }
+    let _ = d
+}
+
+test "l'état du dépôt, les noms de branche et l'adresse GitHub se lisent sans surprise" {
+    let raw = std.bytes.of_str("## main...origin/main\0MM src/a.rs\0?? b c.txt\0 D z\0")
+    let (branch, rows) = status(raw, "")
+    assert branch == "main...origin/main" && rows.len() == 4 && rows[0].index && rows[0].path == "src/a.rs" && rows[2].status == '?' && rows[2].path == "b c.txt"
+    assert valid("feature/revue") && !valid("a..b") && !valid("-x") && !valid("a/.b") && !valid("é")
+    assert github("git@github.com:a/b.git") == "https://github.com/a/b" && github("https://github.com.evil/a/b") == "" && github("https://github.com/../x") == ""
+}
+
+test "un bloc de diff se découpe avec son en-tête, et un aperçu garde deux lignes autour" {
+    let p = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n@@ -9 +9 @@\n-z\n+Z\n"
+    assert hunk(p, .Some(1)).ends_with("+++ b/f\n@@ -9 +9 @@\n-z\n+Z\n") && counts(p).0 == 2 && counts(p).1 == 2
+    assert stageable(Row { path: "f", index: false, status: 'M' }, p) && !stageable(Row { path: "f", index: false, status: '?' }, p)
+    let f = tour.plan("a.txt", .Some("1\n2\n3\n4\n5\n"), .Some("1\n2\nX\nY\n4\n5\n"))
+    let v = preview(f, 0)
+    assert v.lead == 2 && v.tail == 2 && v.count(false) == 7 && v.count(true) == 6 && v.pair(2, false).0 == .Some(2) && v.pair(3, false).1 == .Some(2)
+}

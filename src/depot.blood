@@ -1,0 +1,455 @@
+/// Ce que Git sait, et le peu qu'on lui demande pour une pull request : une branche, un commit, un
+/// envoi, une fusion. Rien n'est jamais forcé ni annulé. Ces fonctions attendent leurs commandes : elles
+/// ne tournent que dans l'assistant (`ouvrier`), jamais dans la fenêtre.
+namespace depot
+
+pub bundle World = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+
+const QUICK: u64 = 20
+/// Les crochets du projet tournent sur un commit et sur un envoi : ils peuvent prendre du temps.
+const SLOW: u64 = 600
+const CAP: u64 = 4_194_304
+/// Un nouveau fichier plus gros reste de côté : GitHub le refuserait peu après.
+const HEAVY: u64 = 20_971_520
+
+pub struct Out { pub code: i32, pub text: str, pub error: str, pub raw: Vec<u8> = [] }
+
+/// Une commande, jusqu'au bout ou jusqu'à `limit` secondes. `input` passe par un fichier : un tube se
+/// bloquerait si la commande écrivait avant de tout lire.
+pub fn finish(dir: str, argv: Vec<str>, limit: u64, input: str = "") -> Result<Out, str> needs { World } {
+    let program = argv[0].clone()
+    let args: Vec<str> = []
+    let note = ""
+    if input != "" {
+        note = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/uh-pr-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        if (try std.sys.Fs.write_atomic(note, input)) is .Err(_) { return .Err("Dossier temporaire inaccessible") }
+        for a in ["-c", "f=$$1; shift; exec \"$$@\" < \"$$f\"", "uh", note.clone()] { args.push(a.clone()) }
+        args.push(move program)
+        program = "/bin/sh"
+    }
+    for k in 1..argv.len() { args.push(argv[k].clone()) }
+    let got = try std.sys.run_bytes(std.sys.Command { program, args, cwd: dir.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: limit * 1_000_000_000 }, CAP)
+    if note != "" { let _ = try std.sys.Fs.remove(note) }
+    let o = match move got { .Ok(o) => move o, .Err(e) => return .Err("Commande introuvable : ${argv[0]}") }
+    if o.timed_out { return .Err("Délai dépassé") }
+    let code: i32 = match o.status { .Code { code } => code.to_i32(), _ => 0 - 1 }
+    // Une sortie trop longue s'arrête là : elle a été lue jusqu'à la limite.
+    if o.truncated { code = 0 }
+    let text: str = std.text.from_utf8_lossy(o.stdout.view_of())
+    let error: str = std.text.from_utf8_lossy(o.stderr.view_of())
+    .Ok(Out { code, text, error, raw: move o.stdout })
+}
+
+/// La ligne qui dit pourquoi, sans les préfixes de Git.
+pub fn reason(o: Out) -> str {
+    let last = ""
+    let telling = ""
+    for part in [o.error.clone(), o.text.clone()] {
+        for raw in part.split("\n") {
+            let l = raw.trim()
+            if l == "" { continue }
+            last = l.clone()
+            if telling == "" && (l.starts_with("fatal:") || l.starts_with("error:") || l.starts_with("remote: error") || l.starts_with("! [")) { telling = l }
+        }
+    }
+    let line = if telling != "" { telling } else if last != "" { last } else { "Git n’a pas donné de raison" }
+    while line.starts_with("fatal:") { line = line[6..].trim() }
+    while line.starts_with("error:") { line = line[6..].trim() }
+    prose.take(line, 220)
+}
+
+/// Comme l'utilisateur dans son terminal, crochets compris, mais sans jamais rien demander.
+priv fn git(root: str, args: Vec<str>, limit: u64 = QUICK, input: str = "") -> Result<Out, str> needs { World } {
+    let all: Vec<str> = [std.sys.Env.var("UH_GIT") ?? "/usr/bin/git", "--literal-pathspecs", "-c", "color.ui=false"]
+    for a in args { all.push(a.clone()) }
+    finish(root, all, limit, input)
+}
+priv fn run(root: str, args: Vec<str>) -> Result<str, str> needs { World } { match git(root, args) { .Ok(o) => if o.code == 0 { .Ok(o.text) } else { .Err(reason(o)) }, .Err(e) => .Err(e) } }
+priv fn one(root: str, args: Vec<str>) -> str needs { World } { match run(root, args) { .Ok(t) => t.trim(), .Err(_) => "" } }
+/// Ce qu'une commande a écrit, ou rien si elle a échoué.
+priv fn show(root: str, args: Vec<str>) -> str needs { World } { match run(root, args) { .Ok(t) => t.clone(), .Err(_) => "" } }
+priv fn done(got: Result<Out, str>) -> str { match got { .Ok(o) => if o.code == 0 { "" } else { reason(o) }, .Err(e) => e.clone() } }
+
+@derive(Eq, std.Json)
+pub struct Change {
+    pub path: str
+    pub new: bool = false
+    /// Déjà dans l'index tel qu'il est sur le disque.
+    pub staged: bool = false
+}
+
+/// La copie de travail, comparée à la branche où elle serait fusionnée.
+@derive(Eq, std.Json)
+pub struct Local {
+    pub root: str = ""
+    /// `propriétaire/nom` sur GitHub.
+    pub slug: str = ""
+    pub branch: str = ""
+    pub base: str = ""
+    pub ahead: u64 = 0
+    /// La branche existe sur GitHub, et ce nombre de commits n'y est pas encore.
+    pub published: bool = false
+    pub unsent: u64 = 0
+    pub head: str = ""
+    pub plus: u64 = 0
+    pub minus: u64 = 0
+    pub files: Vec<Change> = []
+    /// De nouveaux fichiers qui ressemblent à des secrets, ou trop gros : jamais envoyés.
+    pub aside: Vec<str> = []
+    /// Une fusion est en cours dans le dossier.
+    pub merging: bool = false
+}
+pub fn Local.on_base(l: Local) -> bool { l.branch == l.base }
+pub fn Local.worth(l: Local) -> bool { l.ahead > 0 || l.files.len() > 0 }
+
+/// Un nouveau fichier qui n'a pas sa place dans une pull request sans une décision claire.
+pub fn secret(path: str) -> bool {
+    let name = (std.path.file_name(path) ?? path).lower()
+    if name.starts_with(".env") {
+        for e in [".example", ".sample", ".template", ".dist"] { if name.ends_with(e) { return false } }
+        return true
+    }
+    for e in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".mobileprovision", ".ovpn"] { if name.ends_with(e) { return true } }
+    for n in ["id_rsa", "id_ed25519", "id_ecdsa", ".netrc", ".npmrc", ".pypirc", "credentials", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml"] { if name == n { return true } }
+    name.starts_with("service-account") && name.ends_with(".json")
+}
+
+/// Les morceaux séparés par un octet nul.
+priv fn cells(raw: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..raw.len() { if raw[i] == 0 { out.push(std.text.from_utf8_lossy(raw.view_of()[from..i])); from = i + 1 } }
+    if from < raw.len() { out.push(std.text.from_utf8_lossy(raw.view_of()[from..])) }
+    out
+}
+
+priv fn changes(root: str) -> Result<Vec<Change>, str> needs { World } {
+    let o = match git(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]) { .Ok(o) => o.clone(), .Err(e) => return .Err(e.clone()) }
+    if o.code != 0 { return .Err(reason(o)) }
+    let out: Vec<Change> = []
+    for row in cells(o.raw) { if row.len() > 3 { out.push(Change { path: row[3..].clone(), new: row.starts_with("??") || row.starts_with("A"), staged: row.byte(1) == ' ' }) } }
+    .Ok(out)
+}
+
+priv fn total(numstat: str) -> (u64, u64) {
+    let p: u64 = 0
+    let m: u64 = 0
+    for l in numstat.split("\n") { let c = l.split("\t"); if c.len() > 1 { p += std.num.parse_u64(c[0]) ?? 0; m += std.num.parse_u64(c[1]) ?? 0 } }
+    (p, m)
+}
+
+priv fn read(path: str) -> Vec<u8> needs { World } { let got: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, HEAVY); if got is .Some(b) { b.view_of().to_vec() } else { [] } }
+
+/// Rien sans un dépôt distant sur GitHub, ou sans branche.
+pub fn local(path: str, known: str) -> Option<Local> needs { World } {
+    let root = one(path, ["rev-parse", "--show-toplevel"])
+    if root == "" { return .None }
+    let slug = revue.github(one(root, ["remote", "get-url", "origin"]))
+    if slug == "" { return .None }
+    slug = slug["https://github.com/".len()..].clone()
+    let branch = one(root, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if branch == "" { return .None }
+    let base = known.clone()
+    if base == "" {
+        let head = one(root, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+        if !head.starts_with("refs/remotes/origin/") { return .None }
+        base = head["refs/remotes/origin/".len()..].clone()
+    }
+    let remote = "refs/remotes/origin/$base"
+    let fork = one(root, ["merge-base", "HEAD", remote.clone()])
+    if fork == "" { return .None }
+    let ahead = std.num.parse_u64(one(root, ["rev-list", "--count", "$remote..HEAD"])) catch { _ => return .None }
+    let sent = one(root, ["rev-list", "--count", "refs/remotes/origin/$branch..HEAD"])
+    let l = Local { root: root.clone(), slug, branch: branch.clone(), base, ahead, published: sent != "", unsent: std.num.parse_u64(sent) ?? ahead, head: one(root, ["rev-parse", "HEAD"]), merging: merging(root) }
+    let .Ok(list) = changes(root) else { return .None }
+    for c in list {
+        let big = if c.new { let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$root/${c.path}"); if st is .Some(s) { s.len > HEAVY } else { false } } else { false }
+        if c.new && (secret(c.path) || big) { l.aside.push(c.path.clone()) } else { l.files.push(c.clone()) }
+    }
+    let .Ok(stat) = run(root, ["diff", "--numstat", fork]) else { return .None }
+    let (plus, minus) = total(stat)
+    l.plus = plus
+    l.minus = minus
+    let seen: u64 = 0
+    for c in l.files {
+        if !c.new || seen >= 200 { continue }
+        seen += 1
+        let bytes = read("$root/${c.path}")
+        if std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0) < bytes.len() { continue }
+        for b in bytes { if b == '\n' { l.plus += 1 } }
+    }
+    .Some(l)
+}
+
+pub fn merging(root: str) -> bool needs { World } {
+    for p in ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD"] {
+        let f = one(root, ["rev-parse", "--git-path", p.clone()])
+        if f != "" && (std.sys.Fs.exists(if f.starts_with("/") { f } else { "$root/$f" }) ?? false) { return true }
+    }
+    false
+}
+
+/// GitHub signe avec une autre adresse, mais avec le même nom.
+struct Me { mail: str, name: str }
+
+priv fn commits(root: str, args: Vec<str>, most: u64, lane: u64, me: Me) -> Vec<graphe.Commit> needs { World } {
+    let all: Vec<str> = ["log", "--format=%H%x1f%P%x1f%ct%x1f%an%x1f%ae%x1f%s", "-n$most"]
+    for a in args { all.push(a.clone()) }
+    let out: Vec<graphe.Commit> = []
+    let .Ok(text) = run(root, all) else { return out }
+    for l in text.split("\n") {
+        let f = l.split("\u{1f}")
+        if f.len() < 6 { continue }
+        let title: Vec<str> = []
+        for k in 5..f.len() { title.push(f[k].clone()) }
+        out.push(graphe.Commit { id: f[0].clone(), title: std.text.join(title, " "), author: f[3].clone(), mine: me.mail != "" && (f[4].lower() == me.mail.lower() || f[3] == me.name), at: std.num.parse_u64(f[2]) ?? 0, lane, merge: f[1].trim().contains(" ") })
+    }
+    out
+}
+
+/// Les commits de la branche, ce qui est arrivé sur la base depuis, et la branche la plus récente de
+/// quelqu'un d'autre.
+pub fn graph(l: Local) -> graphe.Graph needs { World } { graph_from(l, "refs/remotes/origin/${l.base}") }
+
+/// Une fois fusionnée : la base telle qu'elle était juste avant.
+pub fn graph_before(l: Local, merge: str) -> graphe.Graph needs { World } {
+    let id = one(l.root, ["rev-parse", "--verify", "-q", "$merge^1"])
+    if id == "" { graphe.Graph {} } else { graph_from(l, id) }
+}
+
+priv fn graph_from(l: Local, base: str) -> graphe.Graph needs { World } {
+    let root = l.root.clone()
+    let me = Me { mail: one(root, ["config", "user.email"]), name: one(root, ["config", "user.name"]) }
+    let range = "$base..HEAD"
+    let own = commits(root, ["--first-parent", range.clone()], 7, graphe.OWN, me)
+    let all = std.num.parse_u64(one(root, ["rev-list", "--count", "--first-parent", range.clone()])) ?? 0
+    // La branche a pu recevoir la base depuis : on part de son premier commit.
+    let first = one(root, ["rev-list", "--first-parent", "--reverse", range]).split("\n")[0].clone()
+    let fork = if first != "" { one(root, ["rev-parse", "$first^"]) } else { "" }
+    if fork == "" { fork = one(root, ["merge-base", "HEAD", base.clone()]) }
+    if fork == "" { return graphe.Graph {} }
+    let news = commits(root, ["--first-parent", "$fork..$base"], 4, graphe.BASE, me)
+    let start = commits(root, [fork], 1, graphe.BASE, me)
+    let since = if start.len() > 0 { start[0].at } else { 0 }
+    let other: Vec<graphe.Commit> = []
+    let other_name = ""
+    for name in one(root, ["for-each-ref", "--sort=-committerdate", "--count=12", "--format=%(refname)", "refs/remotes/origin"]).split("\n") {
+        if !name.starts_with("refs/remotes/origin/") { continue }
+        let short = name["refs/remotes/origin/".len()..].clone()
+        if short == "HEAD" || short == l.base || short == l.branch { continue }
+        let found = commits(root, ["--first-parent", "$base..$name"], 2, graphe.OTHER, me)
+        // Un travail plus ancien ne ferait que s'asseoir sous le début de la branche.
+        found.retain { c => c.at > since && !own.any({ o => o.id == c.id }) }
+        if found.len() > 0 { other = found; other_name = short; break }
+    }
+    graphe.weave(own, news, other, start, all.saturating_sub(own.len()), other_name)
+}
+
+pub fn unique(l: Local, wanted: str) -> str needs { World } {
+    let k: u64 = 1
+    while k < 50 {
+        let name = if k == 1 { wanted.clone() } else { "$wanted-$k" }
+        let taken = run(l.root, ["show-ref", "--verify", "-q", "refs/heads/$name"]) is .Ok(_) || run(l.root, ["show-ref", "--verify", "-q", "refs/remotes/origin/$name"]) is .Ok(_)
+        if !taken { return name }
+        k += 1
+    }
+    wanted.clone()
+}
+
+/// Le travail non commité suit : les fichiers ne changent pas.
+pub fn branch(root: str, name: str) -> str needs { World } { done(git(root, ["switch", "-c", name.clone()])) }
+
+priv fn listed(files: Vec<Change>) -> str { let out: Vec<str> = []; for c in files { out.push(c.path.clone()) }; std.text.join(out, "\0") }
+
+priv fn add(root: str, files: Vec<Change>) -> str needs { World } {
+    // Tel qu'il est maintenant : un premier essai a pu remplir l'index, et Git ne trouve pas un
+    // retrait qui y est déjà.
+    let now = match changes(root) { .Ok(l) => l.clone(), .Err(e) => return e.clone() }
+    let left: Vec<Change> = []
+    for c in files { if now.any({ n => n.path == c.path && !n.staged }) { left.push(c.clone()) } }
+    if left.len() == 0 { return "" }
+    done(git(root, ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], QUICK, listed(left)))
+}
+
+priv fn record(root: str, only: Vec<Change>, message: str) -> str needs { World } {
+    let note = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/uh-message-${std.sys.Process.pid()}"
+    if (try std.sys.Fs.write_atomic(note, message)) is .Err(_) { return "Dossier temporaire inaccessible" }
+    let args: Vec<str> = ["commit", "-q", "-F", note.clone()]
+    if only.len() > 0 { for a in ["--only", "--pathspec-from-file=-", "--pathspec-file-nul"] { args.push(a.clone()) } }
+    let why = done(git(root, args, SLOW, listed(only)))
+    let _ = try std.sys.Fs.remove(note)
+    why
+}
+
+/// Exactement les fichiers qui ont été montrés, quoi qu'il y ait d'autre dans l'index.
+pub fn commit(root: str, files: Vec<Change>, message: str) -> str needs { World } {
+    let why = add(root, files)
+    if why != "" { return why }
+    record(root, files, message)
+}
+
+/// Avec le compte de `gh` pour une adresse `https` : ce n'est pas toujours celui que Git retient.
+priv fn online(root: str, args: Vec<str>, limit: u64) -> str needs { World } {
+    let all: Vec<str> = []
+    let gh = std.sys.Env.var("UH_GH") ?? ""
+    if gh != "" { for a in ["-c", "credential.https://github.com.helper=", "-c", "credential.https://github.com.helper=!'$gh' auth git-credential"] { all.push(a.clone()) } }
+    for a in args { all.push(a.clone()) }
+    done(git(root, all, limit))
+}
+pub fn push(root: str, branch: str) -> str needs { World } { online(root, ["push", "-q", "-u", "origin", "HEAD:refs/heads/$branch"], SLOW) }
+pub fn fetch(root: str, base: str) -> str needs { World } { online(root, ["fetch", "-q", "--no-tags", "origin", "+refs/heads/$base:refs/remotes/origin/$base"], 120) }
+
+@derive(Eq, std.Json)
+pub struct Conflict {
+    pub file: str = ""
+    /// Dans la version de la base.
+    pub line: u64 = 0
+    pub ours: Vec<str> = []
+    pub theirs: Vec<str> = []
+    /// Le commit de la base qui a écrit ces lignes, et son auteur.
+    pub commit: str = ""
+    pub author: str = ""
+}
+
+@derive(Eq) pub struct Hunk { pub ours: Vec<str> = [], pub theirs: Vec<str> = [] }
+
+pub fn hunks(text: str) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let part: u8 = 0
+    let now = Hunk {}
+    for raw in text.split("\n") {
+        let l = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if l.starts_with("<<<<<<< ") { part = 1 } else if part == 1 && l.starts_with("||||||| ") { part = 3 } else if (part == 1 || part == 3) && l == "=======" { part = 2 } else if part == 2 && l.starts_with(">>>>>>> ") {
+            out.push(std.mem.replace(mut now, Hunk {}))
+            part = 0
+        } else if part == 1 { now.ours.push(l) } else if part == 2 { now.theirs.push(l) }
+    }
+    out
+}
+
+/// Où des lignes se suivent dans un texte, à partir de 1. 0 si elles n'y sont pas.
+priv fn seat(all: Vec<str>, some: Vec<str>) -> u64 {
+    if some.len() == 0 || some.len() > all.len() { return 0 }
+    for i in 0..=all.len() - some.len() {
+        let same = true
+        for k in 0..some.len() { if all[i + k] != some[k] { same = false; break } }
+        if same { return i + 1 }
+    }
+    0
+}
+
+/// Qui a écrit ces lignes sur la base.
+priv fn writer(root: str, remote: str, file: str, line: u64) -> (str, str) needs { World } {
+    let id = ""
+    if line > 0 {
+        id = one(root, ["blame", "--porcelain", "-L", "$line,$line", remote.clone(), "--", file.clone()]).split(" ")[0].clone()
+        // Une ligne seulement retirée n'a pas été écrite par quelqu'un de récent.
+        if id != "" && run(root, ["merge-base", "--is-ancestor", id.clone(), "HEAD"]) is .Ok(_) { id = "" }
+    }
+    if id == "" { id = one(root, ["log", "-n1", "--format=%H", "HEAD..$remote", "--", file.clone()]) }
+    (id.clone(), if id == "" { "" } else { one(root, ["log", "-n1", "--format=%an", id]) })
+}
+
+/// La branche se fusionnerait-elle ? Tout se passe en mémoire : aucun fichier n'est touché.
+pub fn conflicts(root: str, base: str) -> Result<Vec<Conflict>, str> needs { World } {
+    let remote = "refs/remotes/origin/$base"
+    let o = match git(root, ["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", "HEAD", remote.clone()]) { .Ok(o) => o.clone(), .Err(e) => return .Err(e.clone()) }
+    let out: Vec<Conflict> = []
+    if o.code == 0 { return .Ok(out) }
+    if o.code != 1 { return .Err(reason(o)) }
+    let names = cells(o.raw)
+    names.retain { n => n != "" }
+    if names.len() == 0 { return .Err("Fusion illisible") }
+    let tree = names[0].clone()
+    for k in 1..names.len() {
+        let file = names[k].clone()
+        let list = hunks(show(root, ["show", "$tree:$file"]))
+        let theirs = show(root, ["show", "$remote:$file"]).split("\n")
+        if list.len() == 0 {
+            // Retiré d'un côté, changé de l'autre.
+            let (commit, author) = writer(root, remote, file, 0)
+            out.push(Conflict { file: file.clone(), commit, author })
+        }
+        for h in list {
+            let line = seat(theirs, h.theirs)
+            let (commit, author) = writer(root, remote, file, line)
+            out.push(Conflict { file: file.clone(), line, ours: h.ours.clone(), theirs: h.theirs.clone(), commit, author })
+        }
+    }
+    .Ok(out)
+}
+
+/// Commence la fusion dans la copie de travail. Les conflits restent dans les fichiers.
+pub fn merge(root: str, base: str) -> str needs { World } {
+    if merging(root) { return "Une fusion est déjà en cours dans ce dossier" }
+    match changes(root) { .Ok(l) => if l.any({ c => !c.new }) { return "Commite ou mets de côté tes changements avant de fusionner" }, .Err(e) => return e.clone() }
+    let got = git(root, ["merge", "--no-ff", "--no-commit", "-q", "refs/remotes/origin/$base"])
+    if merging(root) { "" } else { let why = done(got); if why == "" { "Git n’a pas donné de raison" } else { why } }
+}
+
+/// Les conflits encore dans les fichiers, par fichier.
+pub fn remaining(root: str, files: Vec<str>) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64)> = []
+    for f in files {
+        let got: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$root/$f", CAP)
+        let n = if got is .Some(b) { hunks(std.text.from_utf8_lossy(b.view_of())).len() } else { 0 }
+        if n > 0 { out.push((f.clone(), n)) }
+    }
+    out
+}
+
+/// Le commit de fusion, une fois qu'aucun fichier ne contient plus de conflit.
+pub fn seal(root: str, files: Vec<str>, message: str) -> str needs { World } {
+    if !merging(root) { return "La fusion n’est plus en cours" }
+    if remaining(root, files).len() > 0 { return "Il reste des conflits dans les fichiers" }
+    // Ce que l'agent a changé aussi : les fichiers suivis, et ceux du conflit.
+    let all = match changes(root) { .Ok(l) => l.clone(), .Err(e) => return e.clone() }
+    all.retain { c => !c.new || files.contains(c.path) }
+    let why = add(root, all)
+    if why != "" { return why }
+    // Git ne prend pas de liste de fichiers pour une fusion.
+    record(root, [], message)
+}
+pub fn abort(root: str) -> str needs { World } { done(git(root, ["merge", "--abort"])) }
+
+/// Les fichiers d'une fusion en cours que Git tient encore pour des conflits.
+pub fn unmerged(root: str) -> Vec<str> needs { World } {
+    let .Ok(o) = git(root, ["diff", "--name-only", "-z", "--diff-filter=U"]) else { return [] }
+    let out = cells(o.raw)
+    out.retain { n => n != "" }
+    out
+}
+
+/// De quoi écrire le texte de la pull request. Les nouveaux fichiers laissés de côté n'y sont pas.
+pub fn material(l: Local) -> str needs { World } {
+    let base = "refs/remotes/origin/${l.base}"
+    let recent = show(l.root, ["log", "-n8", "--first-parent", "--format=%s", base.clone()])
+    let own = show(l.root, ["log", "-n20", "--format=%s", "$base..HEAD"])
+    let fork = one(l.root, ["merge-base", "HEAD", base])
+    if fork == "" { fork = "HEAD" }
+    let stat = show(l.root, ["diff", "--stat=100", fork.clone()])
+    let diff = show(l.root, ["diff", "--no-ext-diff", "--no-textconv", "-U2", fork])
+    let new = ""
+    let seen: u64 = 0
+    for c in l.files {
+        if !c.new || seen >= 20 { continue }
+        seen += 1
+        let bytes = read("${l.root}/${c.path}")
+        if std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0) < bytes.len() { continue }
+        new.push("\n+++ new file ${c.path}\n${prose.take(std.text.from_utf8_lossy(bytes.view_of()[..std.num.min<u64>(bytes.len(), 8000)]), 1500)}\n")
+    }
+    let pending = if own.trim() == "" || l.files.len() == 0 { "" } else { show(l.root, ["diff", "--no-ext-diff", "--no-textconv", "-U2", "HEAD"]) }
+    "Current branch: ${l.branch}\nTarget branch: ${l.base}\n\nRecent titles on the target branch, for the style:\n$recent\nCommits of this branch:\n$own\nChanged files:\n${prose.take(stat, 4000)}\nDiff:\n${prose.take(diff, 20000)}${prose.take(new, 8000)}\nOnly the uncommitted changes, for \"commit\":\n${prose.take(pending, 8000)}"
+}
+
+test "les secrets restent de côté, et une raison de Git se lit" {
+    assert secret(".env") && secret("a/.env.local") && !secret(".env.example") && secret("x/cle.PEM") && secret("service-account-1.json") && !secret("src/key.rs")
+    assert reason(Out { code: 1, text: "", error: "bruit\nerror: fatal: pas ici\nfin" }) == "fatal: pas ici" && reason(Out { code: 1, text: "seule\n", error: "" }) == "seule"
+    assert total("3\t1\ta\n-\t-\tb.png\n2\t0\tc") == (5, 1)
+}
+
+test "les deux côtés d'un conflit, avec ou sans ancêtre" {
+    let h = hunks("a\n<<<<<<< HEAD\nmoi\n||||||| base\nvieux\n=======\nlui\net lui\n>>>>>>> autre\nb\n<<<<<<< HEAD\n=======\nx\n>>>>>>> autre")
+    assert h.len() == 2 && h[0].ours == ["moi"] && h[0].theirs == ["lui", "et lui"] && h[1].ours.len() == 0
+    assert seat(["a", "lui", "et lui"], h[0].theirs) == 2 && seat(["a"], ["b"]) == 0 && seat([], []) == 0
+}

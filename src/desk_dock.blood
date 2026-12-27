@@ -1,0 +1,324 @@
+/// Le volet de droite : ce que changent ses boutons, ses fichiers et son terminal.
+namespace desk
+
+/// Un bord en cours de déplacement : à droite ou à gauche, d'où, et la largeur de départ.
+@derive(Copy) pub struct Edge { pub right: bool, pub origin: f32, pub width: f32 }
+
+/// Le volet est-il à l'écran ?
+pub fn Desk.docked(d: Desk) -> bool { if d.at() is .Some(i) { d.chats[i].dock && !d.chats[i].browsing && !d.chats[i].asleep() } else { false } }
+
+priv fn toggle_dock(mut d: Desk) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].asleep() || d.chats[i].browsing { return }
+    d.chats[i].dock = !d.chats[i].dock
+    // Un volet avec des fichiers ou un terminal revient comme on l'a laissé.
+    d.chats[i].panel.choosing = d.chats[i].dock && !d.chats[i].panel.term && d.chats[i].panel.active is .None
+    d.focus = if d.chats[i].panel.choosing { Focus.None } else { Focus.Draft }
+    if d.chats[i].dock { reload_panel(mut d, i) }
+    stir(mut d)
+}
+
+priv fn toggle_term(mut d: Desk) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if d.chats[i].browsing || d.chats[i].asleep() { return }
+    let show = !d.chats[i].dock || !d.chats[i].panel.term
+    if show {
+        if !d.chats[i].dock { reload_panel(mut d, i) }
+        d.chats[i].dock = true
+        d.chats[i].panel.choosing = false
+        d.chats[i].panel.wide = true
+        let alive = d.chats[i].panel.shell is .Some(s) && s.running()
+        if !alive {
+            d.chats[i].panel.close()
+            d.chats[i].panel.shell = .Some(tty.start(d.chats[i].path, taches.environment(d)))
+        }
+        d.focus = .Shell
+    } else { d.focus = .Draft; d.chats[i].panel.zoom = false }
+    d.chats[i].panel.term = show
+    stir(mut d)
+}
+
+/// Relit ce que montre l'onglet du volet.
+priv fn reload_panel(mut d: Desk, i: u64) needs { World } {
+    match d.chats[i].panel.tab {
+        .Git => d.read_repo(i)
+        .Kernel => if d.chats[i].panel.selected != "" { d.chats[i].panel.tail = "Lecture…"; let id = d.chats[i].panel.selected.clone(); agent.tail(mut d, i, id) }
+        .Files => {
+            git.ask_facts(mut d, i)
+            match disque.list(d.chats[i].path, d.chats[i].panel.path) {
+                .Ok(rows) => { d.chats[i].panel.rows = rows.clone(); d.chats[i].panel.trouble = "" }
+                .Err(why) => { d.chats[i].panel.rows.clear(); d.chats[i].panel.trouble = why.clone() }
+            }
+        }
+    }
+}
+
+/// Une seule sorte de fin de ligne, gardée à l'écriture.
+priv fn decode(text: str) -> Result<(str, bool), str> {
+    let crlf = text.contains("\r\n")
+    let clean = text.replace("\r\n", "\n")
+    if clean.contains("\r") || (crlf && text.split("\r\n").any({ s => s.contains("\n") })) { return .Err("Fins de lignes mixtes ou non prises en charge") }
+    .Ok((clean, crlf))
+}
+
+priv fn open_at(mut d: Desk, path: str, line: u64) needs { World } {
+    let .Some(i) = d.at() else { return }
+    d.chats[i].dock = true
+    d.chats[i].browsing = false
+    d.chats[i].panel.choosing = false
+    d.chats[i].panel.zoom = false
+    d.chats[i].panel.tab = .Files
+    d.chats[i].panel.wide = true
+    d.chats[i].panel.notice = ""
+    d.focus = .Code
+    stir(mut d)
+    if d.chats[i].panel.find(path) is .Some(k) { choose_doc(mut d, i, k); d.chats[i].panel.docs[k].buf.jump(line); return }
+    if d.chats[i].panel.docs.len() >= 12 { d.chats[i].panel.notice = "Ferme un onglet · 12 fichiers maximum"; return }
+    match read_doc(d.chats[i].path, path) {
+        .Ok(doc) => {
+            d.chats[i].panel.docs.push(doc.clone())
+            let k = d.chats[i].panel.docs.len() - 1
+            d.chats[i].panel.active = .Some(k)
+            d.chats[i].panel.docs[k].buf.jump(line)
+        }
+        .Err(why) => { d.chats[i].panel.notice = why.clone(); d.focus = .Draft }
+    }
+}
+
+priv fn read_doc(root: str, path: str) -> Result<volet.Doc, str> needs { std.sys.Fs } {
+    match disque.load(root, path) {
+        .Ok(raw) => match decode(raw) { .Ok(t) => .Ok(volet.Doc { path: path.clone(), buf: code.open(t.0, path), base: t.0.clone(), crlf: t.1 }), .Err(e) => .Err(e.clone()) }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn choose_doc(mut d: Desk, i: u64, k: u64) {
+    // Le fichier choisi prend la place de l'autre moitié, pas les deux.
+    if d.chats[i].panel.other == .Some(d.chats[i].panel.docs[k].path.clone()) && d.chats[i].panel.active is .Some(a) { d.chats[i].panel.other = .Some(d.chats[i].panel.docs[a].path.clone()) }
+    d.chats[i].panel.active = .Some(k)
+}
+
+/// Rouvre les onglets d'un fil que l'on réveille.
+priv fn restore_docs(mut d: Desk, i: u64) needs { World } {
+    let .Some(l) = d.chats[i].panel.layout else { return }
+    let want = l.clone()
+    d.chats[i].panel.layout = .None
+    for p in want.paths {
+        if d.chats[i].panel.docs.len() >= 12 || d.chats[i].panel.find(p) is .Some(_) { continue }
+        match read_doc(d.chats[i].path, p) { .Ok(doc) => d.chats[i].panel.docs.push(doc.clone()), .Err(_) => d.chats[i].panel.notice = "Certains onglets n’ont pas pu être rouverts." }
+    }
+    if want.active is .Some(a) { d.chats[i].panel.active = d.chats[i].panel.find(a) }
+    if want.other is .Some(o) && d.chats[i].panel.find(o) is .Some(_) && want.active != .Some(o.clone()) { d.chats[i].panel.other = .Some(o.clone()) }
+}
+
+priv fn save_code(mut d: Desk) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if d.over is .Some(_) || !d.docked() || d.chats[i].panel.tab != .Files || d.chats[i].panel.zoom { return }
+    let .Some(k) = d.chats[i].panel.active else { return }
+    let doc = d.chats[i].panel.docs[k].clone()
+    if !doc.dirty() { return }
+    let now = doc.buf.d.text.clone()
+    let (base, text) = if doc.crlf { (doc.base.replace("\n", "\r\n"), now.replace("\n", "\r\n")) } else { (doc.base.clone(), now.clone()) }
+    d.serial += 1
+    match disque.save(d.chats[i].path, doc.path, base, text, d.serial) {
+        .Ok(_) => { d.chats[i].panel.docs[k].base = now; d.chats[i].panel.docs[k].error = ""; git.ask_facts(mut d, i) }
+        .Err(why) => d.chats[i].panel.docs[k].error = why.clone()
+    }
+}
+
+priv fn reload_doc(mut d: Desk, i: u64, k: u64) needs { World } {
+    let path = d.chats[i].panel.docs[k].path.clone()
+    match read_doc(d.chats[i].path, path) {
+        .Err(why) => d.chats[i].panel.docs[k].error = why.clone()
+        .Ok(now) => {
+            let same = now.base == d.chats[i].panel.docs[k].base && now.crlf == d.chats[i].panel.docs[k].crlf
+            if same { d.chats[i].panel.docs[k].error = "" } else if d.chats[i].panel.docs[k].dirty() { d.chats[i].panel.docs[k].error = disque.CONFLICT } else {
+                d.chats[i].panel.docs[k].error = ""
+                d.chats[i].panel.docs[k].base = now.base.clone()
+                d.chats[i].panel.docs[k].crlf = now.crlf
+                d.chats[i].panel.docs[k].buf.reload(now.base)
+            }
+        }
+    }
+}
+
+/// Après un tour de l'agent, un fichier ouvert et intact montre sa nouvelle version.
+pub fn Desk.follow_files(mut d: Desk, i: u64) needs { World } { for k in 0..d.chats[i].panel.docs.len() { if !d.chats[i].panel.docs[k].dirty() { reload_doc(mut d, i, k) } } }
+
+priv fn close_doc(mut d: Desk, i: u64) needs { World } {
+    let .Some(k) = d.chats[i].panel.active else { return }
+    if d.chats[i].panel.docs[k].dirty() && !sure(d, "Fermer ${d.chats[i].panel.docs[k].name()} sans enregistrer ?", "Les modifications locales de cet onglet seront perdues.", "Annuler", "Abandonner") { return }
+    let _ = try d.chats[i].panel.docs.remove(k)
+    d.chats[i].panel.other = .None
+    d.chats[i].panel.second = false
+    let n = d.chats[i].panel.docs.len()
+    d.chats[i].panel.active = if n == 0 { .None } else { .Some(std.num.min<u64>(k, n - 1)) }
+    if n == 0 { reload_panel(mut d, i) }
+    d.focus = .Draft
+    stir(mut d)
+}
+
+priv fn panel(mut d: Desk, act: volet.Act, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let .Some(i) = d.at() else { return }
+    match act {
+        .Open(side) => {
+            d.chats[i].panel.choosing = false
+            d.chats[i].panel.zoom = false
+            d.focus = .Draft
+            match side {
+                .Terminal => { d.chats[i].panel.term = false; toggle_term(mut d); d.chats[i].panel.zoom = true }
+                .Changes => handle(mut d, .Review, mut cmds)
+                .Git => handle(mut d, .Branches, mut cmds)
+                .History => { d.chats[i].dock = false; handle(mut d, .History, mut cmds) }
+                .Files => { d.chats[i].panel.tab = .Files; reload_panel(mut d, i) }
+                .Kernel => { d.chats[i].panel.tab = .Kernel; reload_panel(mut d, i) }
+            }
+        }
+        .Show(tab) => { d.chats[i].panel.tab = tab; d.chats[i].panel.zoom = false; reload_panel(mut d, i); d.focus = .Draft }
+        .Reload => if d.chats[i].panel.tab == .Files && d.chats[i].panel.active is .Some(k) { reload_doc(mut d, i, k) } else { reload_panel(mut d, i) }
+        .Wide => d.chats[i].panel.wide = !d.chats[i].panel.wide
+        .Zoom => if d.chats[i].panel.term { d.chats[i].panel.zoom = !d.chats[i].panel.zoom }
+        .Enter(path) => { d.chats[i].panel.path = path.clone(); d.tree.keep.scroll_to(volet.TREE, 0.0); reload_panel(mut d, i) }
+        .Up => { let up = std.path.parent(d.chats[i].panel.path) ?? ""; d.chats[i].panel.path = if up == "." || up == "/" { "" } else { up.clone() }; d.tree.keep.scroll_to(volet.TREE, 0.0); reload_panel(mut d, i) }
+        .Doc(path) => open_at(mut d, path, 0)
+        .CloseDoc => close_doc(mut d, i)
+        .Explore => { d.chats[i].panel.active = .None; d.chats[i].panel.notice = ""; reload_panel(mut d, i); d.focus = .Draft }
+        .Mention => if d.chats[i].panel.current() is .Some(doc) { let path = doc.path.clone(); d.chats[i].draft.insert("@$path "); d.focus = .Draft }
+        .CopyDoc => if d.chats[i].panel.current() is .Some(doc) { copy(d, doc.buf.d.text) }
+        .Split(vertical) => {
+            if d.chats[i].panel.other is .Some(_) && d.chats[i].panel.vertical == vertical { d.chats[i].panel.other = .None } else {
+                d.chats[i].panel.vertical = vertical
+                d.chats[i].panel.other = .None
+                for k in 0..d.chats[i].panel.docs.len() { if d.chats[i].panel.active != .Some(k) { d.chats[i].panel.other = .Some(d.chats[i].panel.docs[k].path.clone()); break } }
+                if d.chats[i].panel.other is .None { d.chats[i].panel.notice = "Ouvre un deuxième fichier avec ⌘P pour partager la vue." }
+            }
+        }
+        .Map => d.chats[i].panel.map = !d.chats[i].panel.map
+        .Lift(k) => d.doc_drag = .Some(k)
+        .Drop(to) => if d.doc_drag is .Some(from) && from != to && from < d.chats[i].panel.docs.len() && to < d.chats[i].panel.docs.len() {
+            let on = if d.chats[i].panel.current() is .Some(c) { c.path.clone() } else { "" }
+            if (try d.chats[i].panel.docs.remove(from)).ok() is .Some(one) { d.chats[i].panel.docs.insert(to, one.clone()) ?? () }
+            d.chats[i].panel.active = d.chats[i].panel.find(on)
+        }
+        .Watch(id) => { d.chats[i].panel.selected = if d.chats[i].panel.selected == id { "" } else { id.clone() }; d.chats[i].panel.tail = ""; reload_panel(mut d, i) }
+        .CopyScreen => if d.chats[i].panel.shell is .Some(s) { copy(d, s.screen()) }
+        .Edge(right) => {
+            if d.clicks >= 2 { if right { d.right = 360.0; d.chats[i].panel.width = .None } else { d.left = 204.0 }; stir(mut d); return }
+            d.edge = .Some(Edge { right, origin: d.tree.px, width: if right { d.page.right } else { d.page.left } })
+        }
+    }
+}
+
+/// Suit le pointeur pendant le déplacement d'un bord.
+priv fn pull(mut d: Desk) {
+    let .Some(e) = d.edge else { return }
+    let shift = d.tree.px - e.origin
+    let space = d.info.w - cadre.rail(d) - 8.0
+    let show = d.page.open
+    let dock = d.docked()
+    if e.right {
+        if d.at() is .Some(i) && d.chats[i].panel.wide { d.chats[i].panel.width = .Some(std.num.clamp<f32>(e.width - shift, 300.0, std.num.max<f32>(space - 464.0, 300.0))) } else {
+            d.right = std.num.clamp<f32>(e.width - shift, 300.0, std.num.clamp<f32>(space - 464.0 - (if show { d.page.left + 16.0 } else { 0.0 }), 300.0, 620.0))
+        }
+    } else { d.left = std.num.clamp<f32>(e.width + shift, 179.0, std.num.clamp<f32>(space - 464.0 - (if dock { d.page.right + 16.0 } else { 0.0 }), 179.0, 410.0)) }
+    stir(mut d)
+}
+
+/// Le document qui a le clavier.
+priv fn on_doc(mut d: Desk, f: (mut code.Buffer) -> ()) {
+    if d.at() is .Some(i) && d.chats[i].panel.active is .Some(k) { f(mut d.chats[i].panel.docs[k].buf) }
+}
+
+/// Une surface dessinée sous le pointeur : un fichier, sa miniature ou le terminal.
+priv fn press_dock(mut d: Desk, s: (u32, ui.Rect), extend: bool, clicks: u32) -> bool needs { World, prose.Ruler } {
+    let .Some(i) = d.at() else { return false }
+    let (hole, at) = s
+    if hole == volet.TERM { d.focus = .Shell; return true }
+    let twin = hole == volet.TWIN || hole == volet.TWIN + volet.MAP - volet.CODE
+    if !(twin || hole == volet.CODE || hole == volet.MAP) { return false }
+    // La moitié où l'on clique devient la principale, sans changer de côté.
+    if twin && d.chats[i].panel.other is .Some(o) && d.chats[i].panel.find(o) is .Some(k) { d.chats[i].panel.second = !d.chats[i].panel.second; choose_doc(mut d, i, k) }
+    d.focus = .Code
+    let (x, y) = (d.tree.px - at.x, d.tree.py - at.y)
+    if hole == volet.CODE || hole == volet.TWIN { d.writing = true; on_doc(mut d) { mut b => b.point(x, y, extend, clicks) } } else { on_doc(mut d) { mut b => { let n = b.pick(y, at.h); b.jump(n) } } }
+    true
+}
+
+/// Le texte suit le pointeur tant que le bouton est enfoncé.
+priv fn drag_code(mut d: Desk) needs { prose.Ruler } {
+    let .Some(at) = d.tree.keep.rect(volet.CODE.to_u64()) else { return }
+    let (x, y) = (d.tree.px - at.x, d.tree.py - at.y)
+    on_doc(mut d) { mut b => b.point(x, y, true, 1) }
+}
+
+priv fn drop_doc(mut d: Desk, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    if d.at() is .Some(i) { for k in 0..d.chats[i].panel.docs.len() { if d.tree.inside(toile.name("document", k)) { panel(mut d, .Drop(k), mut cmds); break } } }
+    d.doc_drag = .None
+}
+
+priv fn wheel_dock(mut d: Desk, hole: u32, dy: f32) -> bool {
+    let .Some(i) = d.at() else { return false }
+    if hole == volet.TERM { on_shell(mut d) { mut s => s.wheel(dy) }; return true }
+    if hole == volet.CODE { on_doc(mut d) { mut b => b.wheel(dy) }; return true }
+    if hole == volet.TWIN && d.chats[i].panel.other is .Some(o) && d.chats[i].panel.find(o) is .Some(k) { d.chats[i].panel.docs[k].buf.wheel(dy); return true }
+    false
+}
+
+/// Le terminal du fil affiché.
+priv fn on_shell(mut d: Desk, f: (mut tty.Shell) -> ()) {
+    let .Some(i) = d.at() else { return }
+    let s = std.mem.take(mut d.chats[i].panel.shell)
+    if move s is .Some(t) { f(mut t); d.chats[i].panel.shell = .Some(move t) }
+}
+
+priv fn console(mut d: Desk, i: u64) needs { World } {
+    let s = std.mem.take(mut d.chats[i].panel.shell)
+    if move s is .Some(t) { let _ = t.pump(); d.chats[i].panel.shell = .Some(move t) }
+}
+
+/// Une touche pour le terminal. Faux quand elle appartient à l'application.
+priv fn key_shell(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) -> bool needs { World } {
+    if !d.docked() { d.focus = .Draft; return false }
+    if mods.cmd && k is .Char { ch } {
+        if ch == 'v' { let text = clipboard(d); on_shell(mut d) { mut s => s.paste(text) }; return true }
+        if ch == 'c' { if d.at() is .Some(i) && d.chats[i].panel.shell is .Some(s) { copy(d, s.screen()) }; return true }
+        return false
+    }
+    let took = false
+    on_shell(mut d) { mut s => took = s.key(k, mods) }
+    took
+}
+
+/// Une lettre choisit ce qui s'ouvre tant que le volet est vide.
+priv fn surface_key(mut d: Desk, text: str, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
+    let .Some(i) = d.at() else { return }
+    if !d.docked() || !d.chats[i].panel.choosing || d.over is .Some(_) { return }
+    for s in volet.offered(d.chats[i].facts.repository) { if s.info().2 == text.upper() { panel(mut d, .Open(s), mut cmds); return } }
+}
+
+priv fn key_code(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) -> bool needs { World, prose.Ruler } {
+    if d.focus != .Code || d.over is .Some(_) { return false }
+    if k is .Enter { on_doc(mut d) { mut b => b.newline() }; return true }
+    if k is .Tab { on_doc(mut d) { mut b => b.d.insert("    ") }; return true }
+    match ui.edit_key(k, mods) {
+        .Move { unit, right, extend } => on_doc(mut d) { mut b => b.d.go(unit, right, extend) }
+        .Delete { unit, right } => on_doc(mut d) { mut b => b.d.erase(unit, right) }
+        .SelectAll => on_doc(mut d) { mut b => b.d.all() }
+        .Undo => on_doc(mut d) { mut b => { let _ = b.d.undo() } }
+        .Redo => on_doc(mut d) { mut b => { let _ = b.d.redo() } }
+        .Copy => if d.at() is .Some(i) && d.chats[i].panel.current() is .Some(doc) { copy(d, doc.buf.d.selected()) }
+        .Cut => if d.at() is .Some(i) && d.chats[i].panel.current() is .Some(doc) { let text = doc.buf.d.selected(); copy(d, text); if text != "" { on_doc(mut d) { mut b => b.d.erase(.Grapheme, false) } } }
+        .Paste => { let text = clipboard(d); on_doc(mut d) { mut b => b.d.insert(text) } }
+        .Pass => match k {
+            .Space => if !mods.cmd && !mods.ctrl { on_doc(mut d) { mut b => b.d.insert(" ") } }
+            .Up | .Down => { let down = k is .Down; if mods.cmd { on_doc(mut d) { mut b => b.d.edge(down, mods.shift) } } else { on_doc(mut d) { mut b => b.d.vertical(down, mods.shift) } } }
+            _ => return false
+        }
+    }
+    true
+}
+
+test "les fins de ligne Windows reviennent à l'écriture, et un mélange est refusé" {
+    assert decode("a\r\nb\r\n") is .Ok(t) && t.0 == "a\nb\n" && t.1
+    assert decode("a\r\nb\n") is .Err(_)
+}

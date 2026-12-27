@@ -1,0 +1,262 @@
+/// Des fils dans leur propre fenêtre. Il n'y a qu'un `Desk` : ce qui change d'une fenêtre à l'autre est
+/// échangé quand une autre est montrée ou utilisée.
+namespace desk
+
+pub const MAIN: u64 = 1
+
+/// Un message, et la fenêtre où il est né. 0 : aucune en particulier.
+pub struct Post { pub win: u64 = 0, pub m: Msg }
+
+/// Ce qui appartient à une fenêtre. Celui de la fenêtre en cours d'usage est dans `Desk`.
+pub struct Stage {
+    pub win: u64
+    solo: bool = false
+    index: u64 = HOME
+    tabs: Vec<u64> = []
+    closed: Vec<(u64, u64)> = []
+    route: Route = Route {}
+    sidebar: bool = false
+    archived: bool = false
+    recents_open: bool = false
+    choice: u64 = 0
+    dragged: Option<u64> = .None
+    info: ui.WindowInfo = ui.WindowInfo { w: 900.0, h: 760.0, focused: true }
+    host: u64 = 0
+    tree: toile.Tree = toile.Tree {}
+    page: cadre.Page = cadre.Page {}
+    stage: champ.Stage = champ.Stage {}
+    models: Option<modeles.Panel> = .None
+    access_open: bool = false
+    voices: bool = false
+    viewer: Option<images.Viewer> = .None
+    tour: Option<visite.Tour> = .None
+    glass: bool = false
+    focus: Focus = .Draft
+    focused: bool = false
+    details_over: bool = false
+    card: bool = false
+    edge: Option<Edge> = .None
+    doc_drag: Option<u64> = .None
+    consent: Option<bool> = .None
+    over: Option<palette.Overlay> = .None
+    sought: u64 = 0
+    prefs: Option<reglages.Panel> = .None
+    leaving: bool = false
+    held: Option<(u64, f32, f32)> = .None
+    clicks: u32 = 1
+    writing: bool = false
+    sized: u64 = 0
+    tip: Option<Tip> = .None
+}
+
+priv fn exchange(mut d: Desk, mut s: Stage) {
+    std.mem.swap(mut d.here, mut s.win)
+    std.mem.swap(mut d.solo, mut s.solo)
+    std.mem.swap(mut d.index, mut s.index)
+    std.mem.swap(mut d.tabs, mut s.tabs)
+    std.mem.swap(mut d.closed, mut s.closed)
+    std.mem.swap(mut d.route, mut s.route)
+    std.mem.swap(mut d.sidebar, mut s.sidebar)
+    std.mem.swap(mut d.archived, mut s.archived)
+    std.mem.swap(mut d.recents_open, mut s.recents_open)
+    std.mem.swap(mut d.choice, mut s.choice)
+    std.mem.swap(mut d.dragged, mut s.dragged)
+    std.mem.swap(mut d.info, mut s.info)
+    std.mem.swap(mut d.host, mut s.host)
+    std.mem.swap(mut d.tree, mut s.tree)
+    std.mem.swap(mut d.page, mut s.page)
+    std.mem.swap(mut d.stage, mut s.stage)
+    std.mem.swap(mut d.models, mut s.models)
+    std.mem.swap(mut d.access_open, mut s.access_open)
+    std.mem.swap(mut d.voices, mut s.voices)
+    std.mem.swap(mut d.viewer, mut s.viewer)
+    std.mem.swap(mut d.tour, mut s.tour)
+    std.mem.swap(mut d.glass, mut s.glass)
+    std.mem.swap(mut d.focus, mut s.focus)
+    std.mem.swap(mut d.focused, mut s.focused)
+    std.mem.swap(mut d.details_over, mut s.details_over)
+    std.mem.swap(mut d.card, mut s.card)
+    std.mem.swap(mut d.edge, mut s.edge)
+    std.mem.swap(mut d.doc_drag, mut s.doc_drag)
+    std.mem.swap(mut d.consent, mut s.consent)
+    std.mem.swap(mut d.over, mut s.over)
+    std.mem.swap(mut d.sought, mut s.sought)
+    std.mem.swap(mut d.prefs, mut s.prefs)
+    std.mem.swap(mut d.leaving, mut s.leaving)
+    std.mem.swap(mut d.held, mut s.held)
+    std.mem.swap(mut d.clicks, mut s.clicks)
+    std.mem.swap(mut d.writing, mut s.writing)
+    std.mem.swap(mut d.sized, mut s.sized)
+    std.mem.swap(mut d.tip, mut s.tip)
+}
+
+/// Rend son état à une fenêtre. Sans effet si elle a déjà la main, ou si elle n'existe plus.
+pub fn Desk.enter(mut d: Desk, win: u64) {
+    if win == 0 || win == d.here { return }
+    for k in 0..d.others.len() {
+        if d.others[k].win != win { continue }
+        let s = d.others.remove(k) catch { NotFound {} => return }
+        exchange(mut d, mut s)
+        d.others.push(move s)
+        return
+    }
+}
+
+pub fn Desk.windows(d: Desk) -> Vec<u64> { let out: Vec<u64> = [d.here]; for s in d.others { out.push(s.win) }; out }
+
+/// Les dessins d'une fenêtre.
+pub fn Desk.brush(d: Desk, win: u64) -> view toile.Brush from { d } {
+    for k in 0..d.others.len() { if d.others[k].win == win { return d.others[k].tree.brush } }
+    d.tree.brush
+}
+
+/// L'autre fenêtre où ce fil est à l'écran. Un fil n'est jamais montré deux fois : ses lignes se mesurent
+/// pour une seule largeur.
+pub fn Desk.elsewhere(d: Desk, i: u64) -> Option<u64> { for s in d.others { if s.index == i { return .Some(s.win) } }; .None }
+
+/// La taille, le titre et le genre de chaque fenêtre.
+pub struct Frame { pub win: u64, pub title: str, pub solo: bool }
+pub fn Desk.frames(d: Desk) -> Vec<Frame> {
+    let out: Vec<Frame> = [frame(d, d.here, d.solo, d.index)]
+    for s in d.others { out.push(frame(d, s.win, s.solo, s.index)) }
+    out
+}
+priv fn frame(d: Desk, win: u64, solo: bool, index: u64) -> Frame { Frame { win, title: if solo && index < d.chats.len() { d.chats[index].title() } else { "Unharnessed Blood" }, solo } }
+
+/// L'onglet actif, là où le verre d'Apple peut se voir : jamais sous un voile, une autre page ou un thème
+/// teinté.
+pub fn Desk.pane(d: Desk) -> Option<ui.Rect> {
+    if d.mat || d.base != 0 || d.over is .Some(_) || d.viewer is .Some(_) || d.prefs is .Some(_) || d.tour is .Some(_) { return .None }
+    let i = d.at()?
+    if !d.tabs.contains(i) { return .None }
+    let z = d.tree.keep.rect(toile.name("onglet", i))?
+    if z.w > 0.0 && z.x + z.w <= d.info.w { .Some(z) } else { .None }
+}
+
+/// Une transition suit l'écran ; un fond se contente de soixante images par seconde, un signe de vie de trente.
+priv fn pace(k: toile.Keep) -> u64 { if k.moving { 8 } else if k.drift { 16 } else if k.alive { 33 } else { 0 } }
+
+/// L'intervalle entre deux images, en millisecondes, que demandent les fenêtres. 0 : rien ne bouge.
+pub fn Desk.stirring(d: Desk) -> u64 {
+    let least = pace(d.tree.keep)
+    for s in d.others { let p = pace(s.tree.keep); if p > 0 && (least == 0 || p < least) { least = p } }
+    least
+}
+
+/// Reçoit un message de n'importe quelle fenêtre, puis remet les autres à jour : un même agent peut être
+/// visible ailleurs.
+pub fn Desk.deliver(mut d: Desk, move p: Post, mut cmds: ui.Cmds<Post>) needs { World } {
+    if p.win != 0 && p.win != d.here { d.enter(p.win); quotas.close(mut d) }
+    d.on(p.m, mut cmds)
+    if d.others.len() == 0 { return }
+    let back = d.here
+    d.guest = true
+    for w in d.windows() {
+        if w == back { continue }
+        d.enter(w)
+        provide { prose.Ruler.Host(d.host) } { d.arrange() }
+        if liens.fetch(mut d) { provide { prose.Ruler.Host(d.host) } { d.arrange() } }
+    }
+    d.enter(back)
+    d.guest = false
+}
+
+/// Ouvre un fil dans sa propre fenêtre, ou amène celle où il est déjà.
+priv fn detach(mut d: Desk, i: u64) needs { World } {
+    if d.elsewhere(i) is .Some(w) { raise(d, w); return }
+    if (d.solo && d.tabs.len() == 1 && d.tabs[0] == i) || !d.live { return }
+    if d.chats[i].asleep() { agent.wake(mut d, i) }
+    hide(mut d, i)
+    d.closed.retain { c => c.0 != i }
+    d.windowed += 1
+    let s = Stage { win: MAIN + d.windowed, solo: true, index: i, tabs: [i] }
+    s.tree.keep.photos.folder = "${d.dir}/sites"
+    s.tree.keep.still = d.tree.keep.still
+    d.others.push(move s)
+}
+
+priv fn raise(d: Desk, win: u64) needs { natif.Mac } { for s in d.others { if s.win == win { natif.Mac.raise(s.host) } } }
+
+/// Ferme une fenêtre détachée : ses fils reviennent dans la fenêtre principale.
+priv fn rejoin(mut d: Desk, win: u64) {
+    if win == MAIN { return }
+    if d.here == win { d.enter(MAIN) }
+    let back: Vec<u64> = []
+    for k in 0..d.others.len() {
+        if d.others[k].win != win { continue }
+        let s = d.others.remove(k) catch { NotFound {} => return }
+        back = s.tabs.clone()
+        break
+    }
+    let now = d.here
+    d.enter(MAIN)
+    for i in back { if !d.tabs.contains(i) { d.closed.retain { c => c.0 != i }; d.tabs.push(i) } }
+    d.enter(now)
+    stir(mut d)
+}
+
+/// Retire un fil de l'écran, dans toutes les fenêtres.
+priv fn evict(mut d: Desk, i: u64) {
+    let empty: Vec<u64> = []
+    for s in mut d.others {
+        s.closed.retain { c => c.0 != i }
+        s.tabs.retain { t => t != i }
+        if s.index != i { continue }
+        s.index = if s.tabs.len() > 0 { s.tabs[s.tabs.len() - 1] } else { HOME }
+        if s.solo && s.tabs.len() == 0 { empty.push(s.win) }
+    }
+    for w in empty { rejoin(mut d, w) }
+    d.closed.retain { c => c.0 != i }
+    d.tabs.retain { t => t != i }
+    if d.index == i { show(mut d, .None) }
+}
+
+// ------------------------------------------------------------------------------------- Quitter
+
+/// Ce que l'on perdrait en quittant maintenant.
+priv fn risks(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.chats.any({ c => c.review.said() > 0 }) { out.push("Les commentaires non joints au brouillon seront perdus.") }
+    if d.warning != "" && (d.chats.len() > 0 || d.welcome.text != "") { out.push("La sauvegarde locale est indisponible. Des brouillons et des messages en file pourraient être perdus.") }
+    if d.chats.any({ c => c.panel.dirty() }) { out.push("Les modifications non enregistrées des fichiers seront perdues.") }
+    if d.chats.any({ c => c.busy() || (c.queue.next is .Some(_)) }) { out.push("Les tours en cours seront interrompus. Vérifie leur résultat avant de les relancer.") }
+    if d.chats.any({ c => if c.panel.shell is .Some(s) { s.running() } else { false } }) { out.push("Les terminaux ouverts seront fermés. Vérifie les commandes en cours.") }
+    if d.servers.any({ s => !s.shell.ended }) { out.push("Les serveurs lancés d’ici s’arrêteront.") }
+    if d.chats.any({ c => c.files.len() > 0 }) { out.push("Les pièces jointes non envoyées ne sont pas sauvegardées.") }
+    out
+}
+
+/// Une écriture est en cours : on attend qu'elle finisse.
+priv fn blocked(d: Desk) -> bool { (if d.prefs is .Some(p) { p.editing() } else { false }) || d.chats.any({ c => c.review.busy }) }
+
+priv fn quit(mut d: Desk, mut cmds: ui.Cmds<Post>) needs { World } {
+    if d.asking || blocked(d) { return }
+    d.save()
+    let list = risks(d)
+    if list.len() > 0 && d.free {
+        for c in mut d.chats { c.queue.pause() }
+        d.asking = true
+        let sure = natif.ask("Quitter Unharnessed Blood ?", std.text.join(list, "\n\n"), "Revenir", "Quitter quand même")
+        d.asking = false
+        if !sure { return }
+    }
+    d.leave()
+    cmds.quit()
+}
+
+test "une fenêtre détachée rend ses fils en se fermant" {
+    let d = Desk.new()
+    for _ in 0..3u64 { d.chats.push(chat.open(vault.Entry { path: "/a" })) }
+    d.tabs = [0, 2]
+    d.index = 0
+    d.others.push(Stage { win: 2, solo: true, index: 1, tabs: [1] })
+    d.enter(2)
+    assert d.index == 1 && d.solo && d.elsewhere(0) == .Some(MAIN) && d.here == 2
+    d.enter(MAIN)
+    assert d.index == 0 && !d.solo && d.elsewhere(1) == .Some(2) && d.frames().len() == 2
+    rejoin(mut d, 2)
+    assert d.others.len() == 0 && d.tabs == [0, 2, 1] && d.index == 0
+    d.others.push(Stage { win: 3, solo: true, index: 2, tabs: [2] })
+    evict(mut d, 2)
+    assert d.others.len() == 0 && d.tabs == [0, 1]
+}

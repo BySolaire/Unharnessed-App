@@ -1,0 +1,888 @@
+/// Icones et logos : un caractere de `Icones.otf`, et parfois une case de `Marques.png`.
+/// Fichier produit par `scripts/icones.py` : ne pas modifier a la main.
+namespace icones
+
+pub const SIDEBAR: u32 = 0xE000
+pub const DOCK: u32 = 0xE002
+pub const HISTORY: u32 = 0xE004
+pub const NEW: u32 = 0xE006
+pub const COMPOSE: u32 = 0xE008
+pub const FOLDER: u32 = 0xE00A
+pub const FILES6: u32 = 0xE00C
+pub const HOME: u32 = 0xE00E
+pub const THREAD: u32 = 0xE010
+pub const SEARCH: u32 = 0xE012
+pub const PIN: u32 = 0xE014
+pub const ARCHIVE: u32 = 0xE016
+pub const RENAME: u32 = 0xE018
+pub const COPY: u32 = 0xE01A
+pub const TERM: u32 = 0xE01C
+pub const BRANCH6: u32 = 0xE01E
+pub const SAVE6: u32 = 0xE020
+pub const KERNEL6: u32 = 0xE022
+pub const ADJUST: u32 = 0xE024
+pub const MODEL7: u32 = 0xE026
+pub const SKILL7: u32 = 0xE028
+pub const ACCOUNTS: u32 = 0xE02A
+pub const LAYERS: u32 = 0xE02C
+pub const IMAGE: u32 = 0xE02E
+pub const CLOCK: u32 = 0xE030
+pub const SPLIT: u32 = 0xE032
+pub const UNREAD: u32 = 0xE034
+pub const READ: u32 = 0xE036
+pub const LATER: u32 = 0xE038
+pub const ROLES: u32 = 0xE03A
+pub const DETACH: u32 = 0xE03C
+pub const REVEAL: u32 = 0xE03E
+pub const TRASH: u32 = 0xE040
+pub const UP: u32 = 0xE042
+pub const BACK: u32 = 0xE043
+pub const JUMP: u32 = 0xE044
+pub const DOWN: u32 = 0xE045
+pub const RIGHT: u32 = 0xE046
+pub const PLUS: u32 = 0xE047
+pub const CLOSE: u32 = 0xE048
+pub const HIDE6: u32 = 0xE049
+pub const MORE: u32 = 0xE04A
+pub const CHECK: u32 = 0xE04B
+pub const CHECKS: u32 = 0xE04C
+pub const REFRESH6: u32 = 0xE04D
+pub const SWAP: u32 = 0xE04E
+pub const EXTERNAL: u32 = 0xE04F
+pub const EXPAND: u32 = 0xE050
+pub const EXPAND6: u32 = 0xE051
+pub const SHRINK: u32 = 0xE052
+pub const COMPACT: u32 = 0xE053
+pub const FILTER: u32 = 0xE054
+pub const QUEUE: u32 = 0xE055
+pub const SEND: u32 = 0xE056
+pub const PLAY: u32 = 0xE057
+pub const PAUSE: u32 = 0xE058
+pub const MIC: u32 = 0xE059
+pub const CLIP: u32 = 0xE05A
+pub const AT: u32 = 0xE05B
+pub const HASH: u32 = 0xE05C
+pub const SLASH: u32 = 0xE05D
+pub const COMMAND_KEY: u32 = 0xE05E
+pub const CODE6: u32 = 0xE05F
+pub const TERMINAL: u32 = 0xE060
+pub const PYTHON: u32 = 0xE061
+pub const DIFF: u32 = 0xE062
+pub const PULL: u32 = 0xE063
+pub const ALERT: u32 = 0xE064
+pub const QUESTION: u32 = 0xE065
+pub const BLOCK: u32 = 0xE066
+pub const OFFLINE: u32 = 0xE067
+pub const SHIELD: u32 = 0xE068
+pub const SHIELD_OFF: u32 = 0xE069
+pub const KEY7: u32 = 0xE06A
+pub const LOGIN: u32 = 0xE06B
+pub const LOGOUT: u32 = 0xE06C
+pub const MONITOR: u32 = 0xE06D
+pub const CHIP: u32 = 0xE06E
+pub const WORLD: u32 = 0xE06F
+pub const BOOK: u32 = 0xE070
+pub const BOLT: u32 = 0xE071
+pub const GOAL: u32 = 0xE072
+pub const GAUGE: u32 = 0xE073
+pub const STAR: u32 = 0xE074
+pub const STAR_FILL: u32 = 0xE075
+pub const EFFORT: u32 = 0xE076
+pub const EFFORT_LOW: u32 = 0xE077
+pub const EFFORT_MID: u32 = 0xE078
+pub const EFFORT_HIGH: u32 = 0xE079
+pub const GLYPH: u32 = 0xE07A
+pub const WORD_U: u32 = 0xE07B
+pub const WORD_REST: u32 = 0xE07C
+pub const AIRTABLE: u32 = 0xE07D
+pub const ANTHROPIC: u32 = 0xE07E
+pub const APPWRITE: u32 = 0xE07F
+pub const ASANA: u32 = 0xE080
+pub const ATLASSIAN: u32 = 0xE081
+pub const AWS: u32 = 0xE082
+pub const AZURE: u32 = 0xE083
+pub const BEDROCK: u32 = 0xE084
+pub const BRAVE: u32 = 0xE085
+pub const CEREBRAS: u32 = 0xE086
+pub const CLAUDE: u32 = 0xE087
+pub const CLICKHOUSE: u32 = 0xE088
+pub const CLICKUP: u32 = 0xE089
+pub const CLOUDFLARE: u32 = 0xE08A
+pub const CLOUDINARY: u32 = 0xE08B
+pub const COHERE: u32 = 0xE08C
+pub const CONFLUENCE: u32 = 0xE08D
+pub const CURSOR: u32 = 0xE08E
+pub const DEEPSEEK: u32 = 0xE08F
+pub const DISCORD: u32 = 0xE090
+pub const DOCKER: u32 = 0xE091
+pub const DROPBOX: u32 = 0xE092
+pub const ELASTICSEARCH: u32 = 0xE093
+pub const ELIXIR: u32 = 0xE094
+pub const EXA: u32 = 0xE095
+pub const EXPO: u32 = 0xE096
+pub const FIGMA: u32 = 0xE097
+pub const FIREWORKS: u32 = 0xE098
+pub const GEMINI: u32 = 0xE099
+pub const GEMMA: u32 = 0xE09A
+pub const GIT: u32 = 0xE09B
+pub const GITHUB: u32 = 0xE09C
+pub const GITHUBCOPILOT: u32 = 0xE09D
+pub const GITLAB: u32 = 0xE09E
+pub const GMAIL: u32 = 0xE09F
+pub const GOOGLECALENDAR: u32 = 0xE0A0
+pub const GOOGLEDRIVE: u32 = 0xE0A1
+pub const GRAFANA: u32 = 0xE0A2
+pub const GREPTILE: u32 = 0xE0A3
+pub const GROK: u32 = 0xE0A4
+pub const GROQ: u32 = 0xE0A5
+pub const HOSTINGER: u32 = 0xE0A6
+pub const HUGGINGFACE: u32 = 0xE0A7
+pub const INTERCOM: u32 = 0xE0A8
+pub const JIRA: u32 = 0xE0A9
+pub const KIMI: u32 = 0xE0AA
+pub const LINEAR: u32 = 0xE0AB
+pub const LMSTUDIO: u32 = 0xE0AC
+pub const LOVABLE: u32 = 0xE0AD
+pub const MAPBOX: u32 = 0xE0AE
+pub const MCP: u32 = 0xE0AF
+pub const MERCADOPAGO: u32 = 0xE0B0
+pub const META: u32 = 0xE0B1
+pub const MICROSOFT: u32 = 0xE0B2
+pub const MINIMAX: u32 = 0xE0B3
+pub const MISTRAL: u32 = 0xE0B4
+pub const MONGODB: u32 = 0xE0B5
+pub const MOONSHOT: u32 = 0xE0B6
+pub const N8N: u32 = 0xE0B7
+pub const NEON: u32 = 0xE0B8
+pub const NETLIFY: u32 = 0xE0B9
+pub const NEWRELIC: u32 = 0xE0BA
+pub const NOTION: u32 = 0xE0BB
+pub const NVIDIA: u32 = 0xE0BC
+pub const OLLAMA: u32 = 0xE0BD
+pub const OPENAI: u32 = 0xE0BE
+pub const OPENCODE: u32 = 0xE0BF
+pub const OPENROUTER: u32 = 0xE0C0
+pub const PAGERDUTY: u32 = 0xE0C1
+pub const PERPLEXITY: u32 = 0xE0C2
+pub const POSTGRESQL: u32 = 0xE0C3
+pub const POSTHOG: u32 = 0xE0C4
+pub const POSTMAN: u32 = 0xE0C5
+pub const PRIMEINTELLECT: u32 = 0xE0C6
+pub const PRISMA: u32 = 0xE0C7
+pub const PYDANTIC: u32 = 0xE0C8
+pub const QWEN: u32 = 0xE0C9
+pub const RAILWAY: u32 = 0xE0CA
+pub const RAYCAST: u32 = 0xE0CB
+pub const REDIS: u32 = 0xE0CC
+pub const RESEND: u32 = 0xE0CD
+pub const REVENUECAT: u32 = 0xE0CE
+pub const SANITY: u32 = 0xE0CF
+pub const SENTRY: u32 = 0xE0D0
+pub const SONATYPE: u32 = 0xE168
+pub const SQLITE: u32 = 0xE169
+pub const STRIPE: u32 = 0xE16A
+pub const SUPABASE: u32 = 0xE16B
+pub const TOGETHER: u32 = 0xE16C
+pub const TRELLO: u32 = 0xE16D
+pub const VERCEL: u32 = 0xE16E
+pub const VERTEXAI: u32 = 0xE16F
+pub const VLLM: u32 = 0xE170
+pub const WIX: u32 = 0xE171
+pub const WORKERSAI: u32 = 0xE172
+pub const XAI: u32 = 0xE173
+pub const XIAOMIMIMO: u32 = 0xE174
+pub const ZAI: u32 = 0xE175
+pub const ZAPIER: u32 = 0xE176
+pub const ZHIPU: u32 = 0xE177
+pub const ZOHO: u32 = 0xE178
+pub const ZOOM: u32 = 0xE179
+pub const AIVEN: u32 = 0xE17A
+pub const AMPLITUDE: u32 = 0xE17B
+pub const APOLLO: u32 = 0xE17C
+pub const CANVA: u32 = 0xE17D
+pub const CIRCLEBACK: u32 = 0xE17E
+pub const CODSPEED: u32 = 0xE17F
+pub const FULLSTORY: u32 = 0xE180
+pub const GC_AI: u32 = 0xE181
+pub const GRANOLA: u32 = 0xE182
+pub const HIGGSFIELD: u32 = 0xE183
+pub const HONEYCOMB: u32 = 0xE184
+pub const HUNTER: u32 = 0xE185
+pub const ROOTLY: u32 = 0xE186
+pub const SHIPPO: u32 = 0xE187
+pub const VALTOWN: u32 = 0xE188
+pub const VANTA: u32 = 0xE189
+
+/// Cotes de la planche `Marques.png`, en pixels par case et en cases par ligne.
+pub const CELL: u64 = 96
+pub const COLS: u64 = 8
+const LAST: u32 = 0xE189
+
+/// La version en deux tons de chaque icone, ou elle-meme.
+const DUO: [u16; 394] = [
+    0xE001, 0xE001, 0xE003, 0xE003, 0xE005, 0xE005, 0xE007, 0xE007, 0xE009, 0xE009, 0xE00B, 0xE00B,
+    0xE00D, 0xE00D, 0xE00F, 0xE00F, 0xE011, 0xE011, 0xE013, 0xE013, 0xE015, 0xE015, 0xE017, 0xE017,
+    0xE019, 0xE019, 0xE01B, 0xE01B, 0xE01D, 0xE01D, 0xE01F, 0xE01F, 0xE021, 0xE021, 0xE023, 0xE023,
+    0xE025, 0xE025, 0xE027, 0xE027, 0xE029, 0xE029, 0xE02B, 0xE02B, 0xE02D, 0xE02D, 0xE02F, 0xE02F,
+    0xE031, 0xE031, 0xE033, 0xE033, 0xE035, 0xE035, 0xE037, 0xE037, 0xE039, 0xE039, 0xE03B, 0xE03B,
+    0xE03D, 0xE03D, 0xE03F, 0xE03F, 0xE041, 0xE041, 0xE042, 0xE043, 0xE044, 0xE045, 0xE046, 0xE047,
+    0xE048, 0xE049, 0xE04A, 0xE04B, 0xE04C, 0xE04D, 0xE04E, 0xE04F, 0xE050, 0xE051, 0xE052, 0xE053,
+    0xE054, 0xE055, 0xE056, 0xE057, 0xE058, 0xE059, 0xE05A, 0xE05B, 0xE05C, 0xE05D, 0xE05E, 0xE05F,
+    0xE060, 0xE061, 0xE062, 0xE063, 0xE064, 0xE065, 0xE066, 0xE067, 0xE068, 0xE069, 0xE06A, 0xE06B,
+    0xE06C, 0xE06D, 0xE06E, 0xE06F, 0xE070, 0xE071, 0xE072, 0xE073, 0xE074, 0xE075, 0xE076, 0xE077,
+    0xE078, 0xE079, 0xE07A, 0xE07B, 0xE07C, 0xE07D, 0xE07E, 0xE07F, 0xE080, 0xE081, 0xE082, 0xE083,
+    0xE084, 0xE085, 0xE086, 0xE087, 0xE088, 0xE089, 0xE08A, 0xE08B, 0xE08C, 0xE08D, 0xE08E, 0xE08F,
+    0xE090, 0xE091, 0xE092, 0xE093, 0xE094, 0xE095, 0xE096, 0xE097, 0xE098, 0xE099, 0xE09A, 0xE09B,
+    0xE09C, 0xE09D, 0xE09E, 0xE09F, 0xE0A0, 0xE0A1, 0xE0A2, 0xE0A3, 0xE0A4, 0xE0A5, 0xE0A6, 0xE0A7,
+    0xE0A8, 0xE0A9, 0xE0AA, 0xE0AB, 0xE0AC, 0xE0AD, 0xE0AE, 0xE0AF, 0xE0B0, 0xE0B1, 0xE0B2, 0xE0B3,
+    0xE0B4, 0xE0B5, 0xE0B6, 0xE0B7, 0xE0B8, 0xE0B9, 0xE0BA, 0xE0BB, 0xE0BC, 0xE0BD, 0xE0BE, 0xE0BF,
+    0xE0C0, 0xE0C1, 0xE0C2, 0xE0C3, 0xE0C4, 0xE0C5, 0xE0C6, 0xE0C7, 0xE0C8, 0xE0C9, 0xE0CA, 0xE0CB,
+    0xE0CC, 0xE0CD, 0xE0CE, 0xE0CF, 0xE0D0, 0xE0D1, 0xE0D2, 0xE0D3, 0xE0D4, 0xE0D5, 0xE0D6, 0xE0D7,
+    0xE0D8, 0xE0D9, 0xE0DA, 0xE0DB, 0xE0DC, 0xE0DD, 0xE0DE, 0xE0DF, 0xE0E0, 0xE0E1, 0xE0E2, 0xE0E3,
+    0xE0E4, 0xE0E5, 0xE0E6, 0xE0E7, 0xE0E8, 0xE0E9, 0xE0EA, 0xE0EB, 0xE0EC, 0xE0ED, 0xE0EE, 0xE0EF,
+    0xE0F0, 0xE0F1, 0xE0F2, 0xE0F3, 0xE0F4, 0xE0F5, 0xE0F6, 0xE0F7, 0xE0F8, 0xE0F9, 0xE0FA, 0xE0FB,
+    0xE0FC, 0xE0FD, 0xE0FE, 0xE0FF, 0xE100, 0xE101, 0xE102, 0xE103, 0xE104, 0xE105, 0xE106, 0xE107,
+    0xE108, 0xE109, 0xE10A, 0xE10B, 0xE10C, 0xE10D, 0xE10E, 0xE10F, 0xE110, 0xE111, 0xE112, 0xE113,
+    0xE114, 0xE115, 0xE116, 0xE117, 0xE118, 0xE119, 0xE11A, 0xE11B, 0xE11C, 0xE11D, 0xE11E, 0xE11F,
+    0xE120, 0xE121, 0xE122, 0xE123, 0xE124, 0xE125, 0xE126, 0xE127, 0xE128, 0xE129, 0xE12A, 0xE12B,
+    0xE12C, 0xE12D, 0xE12E, 0xE12F, 0xE130, 0xE131, 0xE132, 0xE133, 0xE134, 0xE135, 0xE136, 0xE137,
+    0xE138, 0xE139, 0xE13A, 0xE13B, 0xE13C, 0xE13D, 0xE13E, 0xE13F, 0xE140, 0xE141, 0xE142, 0xE143,
+    0xE144, 0xE145, 0xE146, 0xE147, 0xE148, 0xE149, 0xE14A, 0xE14B, 0xE14C, 0xE14D, 0xE14E, 0xE14F,
+    0xE150, 0xE151, 0xE152, 0xE153, 0xE154, 0xE155, 0xE156, 0xE157, 0xE158, 0xE159, 0xE15A, 0xE15B,
+    0xE15C, 0xE15D, 0xE15E, 0xE15F, 0xE160, 0xE161, 0xE162, 0xE163, 0xE164, 0xE165, 0xE166, 0xE167,
+    0xE168, 0xE169, 0xE16A, 0xE16B, 0xE16C, 0xE16D, 0xE16E, 0xE16F, 0xE170, 0xE171, 0xE172, 0xE173,
+    0xE174, 0xE175, 0xE176, 0xE177, 0xE178, 0xE179, 0xE17A, 0xE17B, 0xE17C, 0xE17D, 0xE17E, 0xE17F,
+    0xE180, 0xE181, 0xE182, 0xE183, 0xE184, 0xE185, 0xE186, 0xE187, 0xE188, 0xE189,
+]
+/// Opacite du second plan de chaque icone, dessine 0x800 plus loin, en centiemes.
+const VEIL: [u8; 394] = [
+    0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40,
+    0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40,
+    0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 40, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40,
+    40, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+/// Case en couleurs a preferer sur fond sombre, a partir de 1.
+const VIVID: [u8; 394] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0, 0, 6, 0, 0, 7, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 9, 0, 10, 0, 0, 0, 0, 11, 12, 13, 14, 0, 0, 0, 0, 0, 15,
+    0, 0, 16, 0, 0, 17, 0, 0, 0, 0, 18, 19, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 22, 0, 0, 23, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pub fn duo(code: u32) -> u32 { if code < 0xE000 || code > LAST { code } else { DUO[(code - 0xE000).to_u64()].to_u32() } }
+pub fn veil(code: u32) -> f32 { if code < 0xE000 || code > LAST { 0.0 } else { VEIL[(code - 0xE000).to_u64()].to_f32() * 0.01 } }
+pub fn vivid(code: u32) -> u32 { if code < 0xE000 || code > LAST { 0 } else { VIVID[(code - 0xE000).to_u64()].to_u32() } }
+
+/// Un logo complet, avec son propre fond : sa case dans la planche, ou 0.
+pub fn picture(code: u32) -> u32 {
+    match code {
+        AIVEN => 25
+        AMPLITUDE => 26
+        APOLLO => 27
+        CANVA => 28
+        CIRCLEBACK => 29
+        CODSPEED => 30
+        FULLSTORY => 31
+        GC_AI => 32
+        GRANOLA => 33
+        HIGGSFIELD => 34
+        HONEYCOMB => 35
+        HUNTER => 36
+        ROOTLY => 37
+        SHIPPO => 38
+        VALTOWN => 39
+        VANTA => 40
+        _ => 0
+    }
+}
+
+/// Fond, encre et case en couleurs d'une marque dans sa pastille.
+pub fn palette(code: u32) -> (u32, u32, u32) {
+    match code {
+        AIRTABLE => (0xffffff, 0x18bfff, 1)
+        ANTHROPIC => (0xf1f0e8, 0x141413, 0)
+        APPWRITE => (0xfd366e, 0xffffff, 0)
+        ASANA => (0xeb5574, 0xfafafa, 0)
+        ATLASSIAN => (0x0052cc, 0xffffff, 0)
+        AWS => (0xfdfdfd, 0x232f3e, 2)
+        AZURE => (0xfafafa, 0x257ec5, 3)
+        BEDROCK => (0x5459e3, 0xffffff, 0)
+        BRAVE => (0xfb542b, 0xfafafa, 0)
+        CEREBRAS => (0xffffff, 0xf15a29, 5)
+        CLAUDE => (0xd97757, 0xfafafa, 0)
+        CLICKHOUSE => (0xffcc01, 0x121215, 0)
+        CLICKUP => (0xffffff, 0x7b68ee, 6)
+        CLOUDFLARE => (0xff500a, 0xffffff, 0)
+        CLOUDINARY => (0x3448c5, 0xffffff, 0)
+        COHERE => (0xffffff, 0x39594d, 7)
+        CONFLUENCE => (0x175dcc, 0xfafafa, 0)
+        CURSOR => (0x121215, 0xfafafa, 0)
+        DEEPSEEK => (0xffffff, 0x4d6bfe, 0)
+        DISCORD => (0x5865f2, 0xfafafa, 0)
+        DOCKER => (0x147adb, 0xfafafa, 0)
+        DROPBOX => (0x0061ff, 0xffffff, 0)
+        ELASTICSEARCH => (0xffffff, 0x12849d, 8)
+        ELIXIR => (0x674a91, 0xfafafa, 0)
+        EXA => (0x1018eb, 0xffffff, 0)
+        EXPO => (0x1c2024, 0xffffff, 0)
+        FIGMA => (0xffffff, 0x914bfa, 9)
+        FIREWORKS => (0xf9f7f5, 0x280016, 0)
+        GEMINI => (0xfafafa, 0x467bed, 10)
+        GEMMA => (0x2878f0, 0xfafafa, 0)
+        GIT => (0xef5133, 0xfafafa, 0)
+        GITHUB => (0x181717, 0xffffff, 0)
+        GITHUBCOPILOT => (0x111113, 0xffffff, 0)
+        GITLAB => (0xffffff, 0xf26b30, 11)
+        GMAIL => (0xffffff, 0xe34437, 12)
+        GOOGLECALENDAR => (0xffffff, 0x4285f4, 13)
+        GOOGLEDRIVE => (0xffffff, 0x36aa66, 14)
+        GRAFANA => (0xf46800, 0xffffff, 0)
+        GREPTILE => (0x28e99f, 0x2b2b2b, 0)
+        GROK => (0x141416, 0xfafafa, 0)
+        GROQ => (0xf43e01, 0xffffff, 0)
+        HOSTINGER => (0x673de6, 0xffffff, 0)
+        HUGGINGFACE => (0xffebb8, 0x252223, 15)
+        INTERCOM => (0x111113, 0xffffff, 0)
+        JIRA => (0x0052cc, 0xfafafa, 0)
+        KIMI => (0x111113, 0xffffff, 16)
+        LINEAR => (0x1b1c1f, 0xffffff, 0)
+        LMSTUDIO => (0x6a4fc7, 0xffffff, 0)
+        LOVABLE => (0xfafafa, 0xe75686, 17)
+        MAPBOX => (0x000000, 0xffffff, 0)
+        MCP => (0x454950, 0xfafafa, 0)
+        MERCADOPAGO => (0x00b1ea, 0xffffff, 0)
+        META => (0x0866ff, 0xfafafa, 0)
+        MICROSOFT => (0xffffff, 0x2475cf, 18)
+        MINIMAX => (0xeb3575, 0xffffff, 0)
+        MISTRAL => (0xffffff, 0xfa520f, 20)
+        MONGODB => (0x279d54, 0xfafafa, 0)
+        MOONSHOT => (0x16191e, 0xffffff, 0)
+        N8N => (0xff91ac, 0x151515, 0)
+        NEON => (0x000000, 0x34d59a, 0)
+        NETLIFY => (0x131619, 0xffffff, 0)
+        NEWRELIC => (0x1ce783, 0x121215, 0)
+        NOTION => (0xffffff, 0x0d0d0d, 0)
+        NVIDIA => (0x76b900, 0xfafafa, 0)
+        OLLAMA => (0xfafafa, 0x121215, 0)
+        OPENAI => (0xffffff, 0x0d0d0d, 0)
+        OPENCODE => (0x131010, 0xffffff, 21)
+        OPENROUTER => (0x111113, 0xc8ff00, 0)
+        PAGERDUTY => (0x06ac38, 0xffffff, 0)
+        PERPLEXITY => (0x101010, 0xffffff, 0)
+        POSTGRESQL => (0x336791, 0xfafafa, 0)
+        POSTHOG => (0x000000, 0xffffff, 0)
+        POSTMAN => (0xff6c37, 0xffffff, 0)
+        PRIMEINTELLECT => (0xffffff, 0x0d0d0d, 0)
+        PRISMA => (0x2d3748, 0xffffff, 0)
+        PYDANTIC => (0xe92063, 0xffffff, 0)
+        QWEN => (0xffffff, 0x082dff, 0)
+        RAILWAY => (0x0b0d0e, 0xffffff, 0)
+        RAYCAST => (0x151515, 0xff6363, 0)
+        REDIS => (0xcb382d, 0xfafafa, 0)
+        RESEND => (0x000000, 0xffffff, 0)
+        REVENUECAT => (0xf2545b, 0xffffff, 0)
+        SANITY => (0x0d0e12, 0xffffff, 0)
+        SENTRY => (0x362d59, 0xffffff, 0)
+        SONATYPE => (0x1b1c30, 0xffffff, 0)
+        SQLITE => (0x3885b0, 0xfafafa, 0)
+        STRIPE => (0x635bff, 0xffffff, 0)
+        SUPABASE => (0x35ca91, 0xfafafa, 0)
+        TOGETHER => (0xffffff, 0x256afe, 22)
+        TRELLO => (0x1476ce, 0xfafafa, 0)
+        VERCEL => (0x111113, 0xffffff, 0)
+        VERTEXAI => (0x4285f4, 0xffffff, 0)
+        VLLM => (0xfafafa, 0x42739e, 24)
+        WIX => (0x0c6efc, 0xffffff, 0)
+        WORKERSAI => (0xf38020, 0xffffff, 0)
+        XAI => (0xfafafa, 0x121215, 0)
+        XIAOMIMIMO => (0x111113, 0xffffff, 0)
+        ZAI => (0x111113, 0xffffff, 0)
+        ZAPIER => (0xff4f00, 0xffffff, 0)
+        ZHIPU => (0x335fff, 0xfafafa, 0)
+        ZOHO => (0xe42527, 0xffffff, 0)
+        ZOOM => (0x0b5cff, 0xffffff, 0)
+        _ => (0x353639, 0xc4d7dc, 0)
+    }
+}
+
+/// Le logo d'un fournisseur de modeles, ou 0.
+pub fn provider(id: str) -> u32 {
+    match id {
+        "amazon-bedrock" | "bedrock" => BEDROCK
+        "azure" | "azure-openai-responses" => AZURE
+        "cerebras" => CEREBRAS
+        "anthropic" | "claude" => CLAUDE
+        "cloudflare-ai-gateway" => CLOUDFLARE
+        "cloudflare-workers-ai" => WORKERSAI
+        "codex" | "openai" | "openai-codex" => OPENAI
+        "cohere" => COHERE
+        "deepseek" => DEEPSEEK
+        "fireworks" => FIREWORKS
+        "gemini" | "google" | "google-ai" | "google-antigravity" => GEMINI
+        "github" => GITHUB
+        "github-copilot" => GITHUBCOPILOT
+        "google-vertex" => VERTEXAI
+        "groq" => GROQ
+        "huggingface" => HUGGINGFACE
+        "kimi" | "kimi-coding" => KIMI
+        "lm-studio" | "lmstudio" => LMSTUDIO
+        "minimax" | "minimax-cn" => MINIMAX
+        "mistral" | "mistralai" => MISTRAL
+        "moonshot" | "moonshotai" | "moonshotai-cn" => MOONSHOT
+        "nvidia" => NVIDIA
+        "ollama" => OLLAMA
+        "openai-compatible" => MONITOR
+        "opencode" | "opencode-go" => OPENCODE
+        "openrouter" => OPENROUTER
+        "perplexity" => PERPLEXITY
+        "prime-inference" => PRIMEINTELLECT
+        "qwen" => QWEN
+        "together" => TOGETHER
+        "vercel-ai-gateway" => VERCEL
+        "vllm" => VLLM
+        "grok" | "x-ai" | "xai" => GROK
+        "xiaomi" | "xiaomi-token-plan-ams" | "xiaomi-token-plan-cn" | "xiaomi-token-plan-sgp" => XIAOMIMIMO
+        "zai" => ZAI
+        "zhipu" => ZHIPU
+        _ => 0
+    }
+}
+
+/// Le logo d'un service, ou 0.
+pub fn service(id: str) -> u32 {
+    match id {
+        "airtable" => AIRTABLE
+        "anthropic" => ANTHROPIC
+        "appwrite" => APPWRITE
+        "asana" => ASANA
+        "atlassian" | "atlassian-rovo" => ATLASSIAN
+        "aws" | "aws-devops-agent" => AWS
+        "brave" | "brave-search" => BRAVE
+        "catalyst-by-zoho" | "zoho" => ZOHO
+        "clickhouse" => CLICKHOUSE
+        "clickup" => CLICKUP
+        "cloudflare" | "cloudflare-api" => CLOUDFLARE
+        "cloudinary" | "cloudinary-analysis" | "cloudinary-asset-mgmt" | "cloudinary-env-config" | "cloudinary-smd" => CLOUDINARY
+        "confluence" => CONFLUENCE
+        "discord" => DISCORD
+        "docker" => DOCKER
+        "dropbox" => DROPBOX
+        "elasticsearch" => ELASTICSEARCH
+        "elixir" => ELIXIR
+        "exa" => EXA
+        "expo" => EXPO
+        "figma" => FIGMA
+        "git" => GIT
+        "github" | "github-mcp-server" => GITHUB
+        "gitlab" => GITLAB
+        "gmail" => GMAIL
+        "google-calendar" | "googlecalendar" => GOOGLECALENDAR
+        "google-drive" | "googledrive" => GOOGLEDRIVE
+        "grafana" | "grafana-cloud" => GRAFANA
+        "greptile" => GREPTILE
+        "hostinger" => HOSTINGER
+        "huggingface" => HUGGINGFACE
+        "intercom" => INTERCOM
+        "jira" => JIRA
+        "linear" => LINEAR
+        "logfire" | "pydantic" => PYDANTIC
+        "lovable" => LOVABLE
+        "mapbox" | "mapbox-devkit" => MAPBOX
+        "mercadopago" => MERCADOPAGO
+        "mongodb" => MONGODB
+        "n8n" => N8N
+        "neon" => NEON
+        "netlify" => NETLIFY
+        "newrelic" => NEWRELIC
+        "notion" | "notionapi" => NOTION
+        "openai" => OPENAI
+        "pagerduty" => PAGERDUTY
+        "perplexity" => PERPLEXITY
+        "postgres" | "postgresql" => POSTGRESQL
+        "posthog" => POSTHOG
+        "postman" => POSTMAN
+        "prisma" => PRISMA
+        "railway" => RAILWAY
+        "raycast" => RAYCAST
+        "redis" => REDIS
+        "resend" => RESEND
+        "revenuecat" => REVENUECAT
+        "sanity" => SANITY
+        "sentry" => SENTRY
+        "sonatype" | "sonatype-guide" => SONATYPE
+        "sqlite" => SQLITE
+        "stripe" => STRIPE
+        "supabase" => SUPABASE
+        "trello" => TRELLO
+        "vercel" => VERCEL
+        "wix" => WIX
+        "zapier" => ZAPIER
+        "zoom" | "zoom-canvas" | "zoom-chat" | "zoom-meetings" | "zoom-revenue-accelerator" | "zoom-tasks" | "zoom-whiteboard" => ZOOM
+        "aiven" => AIVEN
+        "amplitude" => AMPLITUDE
+        "apollo" | "apollo-io" => APOLLO
+        "canva" => CANVA
+        "circleback" => CIRCLEBACK
+        "codspeed" => CODSPEED
+        "fullstory" => FULLSTORY
+        "gc-ai" => GC_AI
+        "granola" => GRANOLA
+        "higgsfield" => HIGGSFIELD
+        "honeycomb" => HONEYCOMB
+        "hunter" | "hunter-io" => HUNTER
+        "rootly" => ROOTLY
+        "shippo" => SHIPPO
+        "valtown" | "val-town" => VALTOWN
+        "vanta" | "vanta-aus" | "vanta-eu" => VANTA
+        _ => 0
+    }
+}
+
+/// Icone et couleur de chaque type de fichier.
+pub const FILES: [(u32, u32); 191] = [
+    (0xE160, 0x519aba),
+    (0xE0DF, 0x8dc149),
+    (0xE0E2, 0xcbcb41),
+    (0xE119, 0xcbcb41),
+    (0xE124, 0x519aba),
+    (0xE0DB, 0x519aba),
+    (0xE0E5, 0x519aba),
+    (0xE0EA, 0x8dc149),
+    (0xE0DA, 0x519aba),
+    (0xE0E8, 0x519aba),
+    (0xE0EC, 0x519aba),
+    (0xE0EF, 0x519aba),
+    (0xE0E4, 0x6d8086),
+    (0xE0FB, 0x41535b),
+    (0xE0F6, 0x519aba),
+    (0xE0FF, 0x519aba),
+    (0xE102, 0x8dc149),
+    (0xE127, 0xe37933),
+    (0xE10D, 0xe37933),
+    (0xE115, 0xcc3e44),
+    (0xE13E, 0x519aba),
+    (0xE116, 0xcbcb41),
+    (0xE11A, 0xa074c4),
+    (0xE153, 0xcbcb41),
+    (0xE153, 0x519aba),
+    (0xE11D, 0x519aba),
+    (0xE122, 0x519aba),
+    (0xE123, 0xe37933),
+    (0xE0DB, 0xcbcb41),
+    (0xE0E5, 0xcbcb41),
+    (0xE131, 0x519aba),
+    (0xE133, 0xa074c4),
+    (0xE137, 0x519aba),
+    (0xE13A, 0xcc3e44),
+    (0xE13D, 0x519aba),
+    (0xE0D1, 0x519aba),
+    (0xE10D, 0x519aba),
+    (0xE142, 0xcc3e44),
+    (0xE143, 0x6d8086),
+    (0xE145, 0xf55385),
+    (0xE0E1, 0xa074c4),
+    (0xE148, 0x8dc149),
+    (0xE0ED, 0xf55385),
+    (0xE151, 0xe37933),
+    (0xE157, 0x519aba),
+    (0xE163, 0xe37933),
+    (0xE165, 0xa074c4),
+    (0xE0EE, 0xd4d7d6),
+    (0xE10C, 0xcc3e44),
+    (0xE11B, 0x8dc149),
+    (0xE112, 0x519aba),
+    (0xE0DE, 0x519aba),
+    (0xE125, 0xcc3e44),
+    (0xE155, 0x519aba),
+    (0xE15A, 0xcbcb41),
+    (0xE119, 0x8dc149),
+    (0xE117, 0xcc3e44),
+    (0xE0D5, 0xcbcb41),
+    (0xE0D6, 0x8dc149),
+    (0xE0D8, 0xe37933),
+    (0xE0EF, 0x8dc149),
+    (0xE0F4, 0xa074c4),
+    (0xE0F8, 0xe37933),
+    (0xE0F9, 0xe37933),
+    (0xE104, 0xe37933),
+    (0xE105, 0xcc3e44),
+    (0xE113, 0x519aba),
+    (0xE136, 0xe37933),
+    (0xE141, 0xcc3e44),
+    (0xE14C, 0xd4d7d6),
+    (0xE164, 0x519aba),
+    (0xE15E, 0x519aba),
+    (0xE11E, 0xcbcb41),
+    (0xE11E, 0xe37933),
+    (0xE11E, 0xcc3e44),
+    (0xE123, 0xa074c4),
+    (0xE123, 0x6d8086),
+    (0xE123, 0x519aba),
+    (0xE10B, 0xa074c4),
+    (0xE154, 0xb3b3ba),
+    (0xE12B, 0x41535b),
+    (0xE0D9, 0xcc3e44),
+    (0xE126, 0xcc3e44),
+    (0xE144, 0x519aba),
+    (0xE0D3, 0xcc3e44),
+    (0xE0D7, 0x519aba),
+    (0xE0DB, 0xa074c4),
+    (0xE10D, 0x8dc149),
+    (0xE10D, 0xcbcb41),
+    (0xE0E5, 0xa074c4),
+    (0xE0DF, 0x519aba),
+    (0xE0E3, 0x519aba),
+    (0xE0E6, 0xd4d7d6),
+    (0xE0E7, 0xd4d7d6),
+    (0xE0E9, 0x8dc149),
+    (0xE162, 0x8dc149),
+    (0xE0EA, 0xa074c4),
+    (0xE0DC, 0xcc3e44),
+    (0xE0DD, 0xcc3e44),
+    (0xE0EB, 0xcc3e44),
+    (0xE161, 0x519aba),
+    (0xE0F0, 0xcbcb41),
+    (0xE0F1, 0xa074c4),
+    (0xE0F2, 0xa074c4),
+    (0xE0F3, 0x519aba),
+    (0xE0F7, 0xcbcb41),
+    (0xE0FE, 0x519aba),
+    (0xE100, 0x519aba),
+    (0xE100, 0xcc3e44),
+    (0xE100, 0xcbcb41),
+    (0xE100, 0xa074c4),
+    (0xE101, 0x519aba),
+    (0xE103, 0xf55385),
+    (0xE106, 0xe37933),
+    (0xE107, 0xcc3e44),
+    (0xE109, 0xa074c4),
+    (0xE10A, 0xe37933),
+    (0xE10A, 0xcbcb41),
+    (0xE10A, 0x519aba),
+    (0xE10A, 0xa074c4),
+    (0xE114, 0xcc3e44),
+    (0xE115, 0x519aba),
+    (0xE116, 0xe37933),
+    (0xE118, 0xcc3e44),
+    (0xE11C, 0xe37933),
+    (0xE11F, 0x8dc149),
+    (0xE120, 0x519aba),
+    (0xE0D2, 0x519aba),
+    (0xE128, 0xcbcb41),
+    (0xE0FC, 0xd4d7d6),
+    (0xE129, 0x519aba),
+    (0xE12C, 0x8dc149),
+    (0xE12A, 0x41535b),
+    (0xE12A, 0xcc3e44),
+    (0xE12D, 0xe37933),
+    (0xE12E, 0xe37933),
+    (0xE134, 0xe37933),
+    (0xE12F, 0xa074c4),
+    (0xE135, 0x8dc149),
+    (0xE108, 0x519aba),
+    (0xE138, 0x519aba),
+    (0xE13B, 0xcbcb41),
+    (0xE13C, 0xd4d7d6),
+    (0xE13E, 0xe37933),
+    (0xE13F, 0xcc3e44),
+    (0xE140, 0xcc3e44),
+    (0xE140, 0xf55385),
+    (0xE10E, 0xcc3e44),
+    (0xE14B, 0x8dc149),
+    (0xE149, 0xe37933),
+    (0xE14A, 0xcbcb41),
+    (0xE146, 0x519aba),
+    (0xE147, 0xcc3e44),
+    (0xE0F5, 0x519aba),
+    (0xE14D, 0x8dc149),
+    (0xE14F, 0xcc3e44),
+    (0xE0ED, 0x519aba),
+    (0xE152, 0xa074c4),
+    (0xE153, 0xe37933),
+    (0xE153, 0xd4d7d6),
+    (0xE156, 0x8dc149),
+    (0xE157, 0xe37933),
+    (0xE158, 0x6d8086),
+    (0xE15B, 0x8dc149),
+    (0xE15C, 0xa074c4),
+    (0xE15D, 0xa074c4),
+    (0xE139, 0xe37933),
+    (0xE166, 0xe37933),
+    (0xE167, 0xcc3e44),
+    (0xE167, 0x6d8086),
+    (0xE15F, 0x519aba),
+    (0xE110, 0xcbcb41),
+    (0xE132, 0x519aba),
+    (0xE130, 0xcc3e44),
+    (0xE0FA, 0xcc3e44),
+    (0xE111, 0xa074c4),
+    (0xE150, 0xa074c4),
+    (0xE14E, 0xe37933),
+    (0xE159, 0xf55385),
+    (0xE0D4, 0xa074c4),
+    (0xE150, 0x519aba),
+    (0xE0D6, 0x4d5a5e),
+    (0xE0EF, 0x4d5a5e),
+    (0xE0E0, 0x8dc149),
+    (0xE0F4, 0x4d5a5e),
+    (0xE0FD, 0xe37933),
+    (0xE116, 0x519aba),
+    (0xE14C, 0x4d5a5e),
+    (0xE0DE, 0x6d8086),
+    (0xE121, 0x8dc149),
+    (0xE10F, 0x41535b),
+]
+pub const PLAIN: u64 = 47
+
+const NAMES: [(str, u16); 101] = [
+    ("babel.config.cjs", 57), ("babel.config.js", 57), ("babel.config.json", 57), ("bower.json", 59), ("build", 58), ("build.bazel", 58), ("changelog", 51), ("changelog.md", 51),
+    ("changelog.txt", 51), ("changes", 51), ("changes.md", 51), ("changes.txt", 51), ("cmakelists.txt", 77), ("compiling", 73), ("compiling.md", 73), ("compiling.txt", 73),
+    ("contributing", 74), ("contributing.md", 74), ("contributing.txt", 74), ("copying", 72), ("copying.md", 72), ("copying.txt", 72), ("docker-healthcheck", 60), ("eslint.config.js", 61),
+    ("firebase.json", 62), ("geckodriver", 63), ("gruntfile.babel.js", 64), ("gruntfile.coffee", 64), ("gruntfile.js", 64), ("gulpfile", 65), ("gulpfile.js", 65), ("ionic.config.json", 66),
+    ("ionic.project", 66), ("jenkinsfile", 56), ("karma.conf.cjs", 49), ("karma.conf.coffee", 49), ("karma.conf.js", 49), ("karma.conf.mjs", 49), ("licence", 72), ("licence.md", 72),
+    ("licence.txt", 72), ("license", 72), ("license.md", 72), ("license.txt", 72), ("mime.types", 12), ("mix", 48), ("mvnw", 52), ("npm-debug.log", 80),
+    ("omakefile", 76), ("platformio.ini", 67), ("pom.xml", 52), ("procfile", 78), ("qmakefile", 75), ("readme", 50), ("readme.md", 50), ("readme.txt", 50),
+    ("rollup.config.js", 68), ("sass-lint.yml", 39), ("stylelint.config.cjs", 69), ("stylelint.config.js", 69), ("stylelint.config.mjs", 69), ("swagger.json", 55), ("swagger.yaml", 55), ("swagger.yml", 55),
+    ("todo", 79), ("todo.md", 79), ("todo.txt", 79), ("tsconfig.json", 53), ("version", 51), ("version.md", 51), ("version.txt", 51), ("vite.config.cjs", 54),
+    ("vite.config.cts", 54), ("vite.config.js", 54), ("vite.config.mjs", 54), ("vite.config.mts", 54), ("vite.config.ts", 54), ("webpack.common.cjs", 71), ("webpack.common.js", 71), ("webpack.common.mjs", 71),
+    ("webpack.common.ts", 71), ("webpack.config.build.cjs", 71), ("webpack.config.build.js", 71), ("webpack.config.build.mjs", 71), ("webpack.config.build.ts", 71), ("webpack.config.cjs", 71), ("webpack.config.js", 71), ("webpack.config.mjs", 71),
+    ("webpack.config.ts", 71), ("webpack.dev.cjs", 71), ("webpack.dev.js", 71), ("webpack.dev.mjs", 71), ("webpack.dev.ts", 71), ("webpack.prod.cjs", 71), ("webpack.prod.js", 71), ("webpack.prod.mjs", 71),
+    ("webpack.prod.ts", 71), ("workspace", 58), ("workspace.bazel", 58), ("yarn.clean", 70), ("yarn.lock", 70),
+]
+/// Par nom de fichier complet.
+pub fn names(id: str) -> Option<u64> { seek(NAMES, id) }
+
+const EXTS: [(str, u16); 238] = [
+    ("3dm", 180), ("3ds", 180), ("ad", 127), ("ai", 171), ("apex", 83), ("argdown", 127), ("article", 106), ("asax", 88),
+    ("ascx", 87), ("asm", 84), ("aspx", 36), ("avi", 178), ("avif", 175), ("babelrc", 57), ("babelrc.cjs", 57), ("babelrc.js", 57),
+    ("bazel", 58), ("bazelignore", 58), ("bazelrc", 181), ("bazelversion", 58), ("bicep", 85), ("bowerrc", 59), ("bsl", 81), ("build", 58),
+    ("bzl", 58), ("cake", 97), ("cer", 189), ("cert", 189), ("cfc", 91), ("cfm", 91), ("cjs.map", 21), ("cjsx", 20),
+    ("class", 121), ("classpath", 19), ("cls", 83), ("cmx", 134), ("cmxa", 134), ("codeclimate.yml", 183), ("component", 18), ("config", 12),
+    ("cr", 92), ("crt", 189), ("cson", 3), ("css.map", 9), ("csv", 94), ("ctp", 98), ("cuh", 96), ("d", 99),
+    ("dae", 180), ("direnv", 12), ("doc", 100), ("dockerignore", 182), ("docx", 100), ("ds_store", 190), ("dtx", 158), ("ecr", 93),
+    ("edn", 90), ("ejs", 101), ("elm", 104), ("eot", 174), ("epp", 141), ("erb", 147), ("erb.html", 147), ("es", 21),
+    ("es5", 21), ("es7", 21), ("eslintignore", 184), ("eslintrc", 61), ("eslintrc.cjs", 61), ("eslintrc.js", 61), ("eslintrc.json", 61), ("eslintrc.yaml", 61),
+    ("eslintrc.yml", 61), ("ex", 102), ("exs", 103), ("firebaserc", 62), ("flac", 179), ("gd", 107), ("gif", 175), ("gitattributes", 13),
+    ("gitconfig", 13), ("github-issues", 129), ("gitkeep", 13), ("gitlab-ci.yml", 185), ("gitmodules", 13), ("godot", 108), ("gql", 112), ("gradle", 111),
+    ("graphql", 112), ("graphqls", 112), ("gsp", 16), ("h", 86), ("h++", 89), ("hack", 113), ("haml", 114), ("happenings", 139),
+    ("hh", 89), ("hpp", 89), ("hs", 115), ("htaccess", 12), ("html.erb", 147), ("hu", 96), ("hx", 116), ("hxml", 119),
+    ("hxp", 118), ("hxs", 117), ("hxx", 89), ("ico", 105), ("ins", 159), ("ipynb", 130), ("jade", 120), ("jar", 168),
+    ("jinja", 123), ("jinja2", 123), ("jpeg", 175), ("jpg", 175), ("js.map", 21), ("jscsrc", 186), ("jshintrc", 186), ("key", 189),
+    ("kt", 124), ("kts", 124), ("lhs", 115), ("liquid", 125), ("litcoffee", 2), ("ls", 126), ("master", 88), ("mdo", 82),
+    ("mjs.map", 21), ("ml", 134), ("mli", 134), ("mov", 178), ("mp3", 179), ("mp4", 178), ("mpg", 178), ("mustache", 17),
+    ("nim", 128), ("nims", 128), ("nj", 131), ("njk", 131), ("njs", 131), ("npm-debug.log", 132), ("npmignore", 133), ("npmrc", 133),
+    ("nunj", 131), ("nunjs", 131), ("nunjucks", 131), ("obj", 180), ("odata", 135), ("ogg", 179), ("ogv", 178), ("otf", 174),
+    ("pddl", 137), ("pdf", 173), ("pem", 189), ("php.inc", 31), ("pipeline", 136), ("plan", 138), ("png", 175), ("pp", 141),
+    ("prisma", 140), ("pro", 166), ("psd", 172), ("purs", 142), ("pxm", 175), ("r", 35), ("re", 144), ("res", 145),
+    ("resi", 146), ("rmd", 35), ("s", 84), ("sass", 39), ("sbt", 151), ("scala", 152), ("slang", 93), ("slide", 106),
+    ("slim", 149), ("slugignore", 12), ("smarty.tpl", 150), ("sol", 153), ("soql", 156), ("spec.cjs", 122), ("spec.js", 122), ("spec.jsx", 143),
+    ("spec.mjs", 122), ("spec.ts", 161), ("spec.tsx", 143), ("springbeans", 148), ("sss", 9), ("stache", 17), ("static", 12), ("stl", 180),
+    ("styl", 154), ("stylelintignore", 187), ("stylelintrc", 69), ("stylelintrc.js", 69), ("stylelintrc.json", 69), ("stylelintrc.yaml", 69), ("stylelintrc.yml", 69), ("sublime-project", 177),
+    ("sublime-workspace", 177), ("svelte", 155), ("svg", 176), ("svgx", 175), ("test.cjs", 122), ("test.js", 122), ("test.jsx", 143), ("test.mjs", 122),
+    ("test.ts", 161), ("test.tsx", 143), ("tf", 157), ("tf.json", 157), ("tfvars", 157), ("tfvars.json", 157), ("tiff", 175), ("tmp", 188),
+    ("toml", 12), ("tpl", 150), ("tres", 109), ("tscn", 110), ("ttf", 174), ("twig", 160), ("vala", 162), ("vapi", 162),
+    ("vue", 163), ("wasm", 164), ("wat", 165), ("wav", 179), ("webm", 178), ("webp", 175), ("wgt", 170), ("woff", 174),
+    ("woff2", 174), ("workspace", 58), ("xls", 95), ("xlsx", 95), ("zig", 167), ("zip", 169),
+]
+/// Par extension.
+pub fn exts(id: str) -> Option<u64> { seek(EXTS, id) }
+
+const LANGNAMES: [(str, u16); 70] = [
+    (".babelrc.json", 3), (".devcontainer.json", 3), (".ember-cli", 3), (".env", 12), (".envrc", 41), (".flaskenv", 12), (".hushlogin", 41), (".vscodeignore", 13),
+    (".watchmanconfig", 3), ("apkbuild", 41), ("appfile", 37), ("appraisals", 37), ("argv.json", 3), ("babel.config.json", 3), ("bashrc_apple_terminal", 41), ("berksfile", 37),
+    ("berksfile.lock", 37), ("brewfile", 37), ("bun.lock", 3), ("capfile", 37), ("cheffile", 37), ("commit_editmsg", 13), ("composer.lock", 3), ("containerfile", 11),
+    ("dangerfile", 37), ("deliverfile", 37), ("devcontainer.json", 3), ("dockerfile", 11), ("extensions.json", 3), ("fastfile", 37), ("gemfile", 37), ("gitconfig", 12),
+    ("gnumakefile", 27), ("guardfile", 37), ("gymfile", 37), ("hobofile", 37), ("jakefile", 21), ("jenkinsfile", 16), ("jsconfig.json", 3), ("keybindings.json", 3),
+    ("launch.json", 3), ("makefile", 27), ("matchfile", 37), ("mcp.json", 3), ("merge_msg", 13), ("ocamlmakefile", 27), ("pkgbuild", 41), ("podfile", 37),
+    ("profiles.json", 3), ("puppetfile", 37), ("rakefile", 37), ("rantfile", 37), ("scanfile", 37), ("sconscript", 34), ("sconstruct", 34), ("settings.json", 3),
+    ("skill.md", 4), ("snapfile", 37), ("tasks.json", 3), ("thorfile", 37), ("tsconfig.json", 3), ("typedoc.json", 3), ("user-dirs.dirs", 12), ("vagrantfile", 37),
+    ("zlogin", 41), ("zlogout", 41), ("zprofile", 41), ("zshenv", 41), ("zshrc", 41), ("zshrc_apple_terminal", 41),
+]
+/// Par nom, d'apres le langage.
+pub fn langnames(id: str) -> Option<u64> { seek(LANGNAMES, id) }
+
+const LANGEXTS: [(str, u16); 308] = [
+    ("agent.md", 4), ("ascx", 45), ("asp", 18), ("aspx", 18), ("atom", 45), ("axaml", 45), ("axml", 45), ("babelrc", 3),
+    ("bash", 41), ("bash_aliases", 41), ("bash_login", 41), ("bash_logout", 41), ("bash_profile", 41), ("bashrc", 41), ("bat", 0), ("bbx", 23),
+    ("bowerrc", 3), ("bpmn", 45), ("c", 5), ("c++", 6), ("c++m", 6), ("cake", 8), ("cbx", 23), ("cc", 6),
+    ("ccm", 6), ("cff", 46), ("cfg", 12), ("chatmode.md", 4), ("cjs", 21), ("clj", 1), ("cljc", 1), ("cljs", 1),
+    ("cljx", 1), ("clojure", 1), ("cls", 23), ("cmd", 0), ("code-profile", 3), ("code-search", 40), ("code-workspace", 3), ("coffee", 2),
+    ("color-theme.json", 3), ("conf", 12), ("containerfile", 11), ("copilot-instructions.md", 4), ("copilotmd", 4), ("cpp", 6), ("cppm", 6), ("cpt", 45),
+    ("cpy", 34), ("cs", 8), ("csh", 41), ("cshrc", 41), ("cshtml", 36), ("csl", 45), ("cson", 2), ("csproj", 45),
+    ("csproj.user", 45), ("css", 9), ("css.map", 3), ("csx", 8), ("ctp", 31), ("cts", 44), ("ctx", 24), ("cu", 7),
+    ("cuh", 7), ("cxx", 6), ("cxxm", 6), ("dart", 10), ("directory", 12), ("dita", 45), ("ditamap", 45), ("dockerfile", 11),
+    ("dsql", 42), ("dtd", 45), ("dtml", 45), ("ebuild", 41), ("eclass", 41), ("editorconfig", 12), ("edn", 1), ("ejs", 18),
+    ("ent", 45), ("env", 12), ("erb", 37), ("es6", 21), ("eslintrc", 3), ("eslintrc.json", 3), ("eyaml", 46), ("eyml", 46),
+    ("fish", 41), ("fs", 14), ("fsi", 14), ("fsproj", 45), ("fsscript", 14), ("fsx", 14), ("fxml", 45), ("gemspec", 37),
+    ("geojson", 3), ("git-blame-ignore-revs", 13), ("gitattributes", 12), ("gitconfig", 12), ("gitignore", 13), ("gitignore_global", 13), ("gitmodules", 12), ("go", 15),
+    ("gradle", 16), ("groovy", 16), ("gvy", 16), ("gyp", 34), ("gypi", 34), ("h", 6), ("h++", 6), ("h.in", 6),
+    ("handlebars", 17), ("har", 3), ("hbs", 17), ("hh", 6), ("hintrc", 3), ("hjs", 17), ("hpp", 6), ("hpp.in", 6),
+    ("htm", 18), ("html", 18), ("hxx", 6), ("i", 5), ("iced", 2), ("icon-theme.json", 3), ("ii", 6), ("iml", 45),
+    ("inl", 6), ("ino", 6), ("instructions.md", 4), ("ipp", 6), ("ipy", 34), ("ipynb", 3), ("isml", 45), ("ixx", 6),
+    ("jade", 33), ("jav", 19), ("java", 19), ("jenkinsfile", 16), ("jl", 22), ("jmx", 45), ("js", 21), ("js.map", 3),
+    ("jscsrc", 3), ("jsfmtrc", 3), ("jshintrc", 3), ("jshtm", 18), ("jslintrc", 3), ("json", 3), ("jsonc", 3), ("jsonl", 3),
+    ("jsonld", 3), ("jsp", 18), ("jsx", 20), ("ksh", 41), ("language-configuration.json", 3), ("launch", 45), ("less", 25), ("litcoffee", 4),
+    ("ltx", 24), ("lua", 26), ("m", 28), ("mak", 27), ("markdn", 4), ("markdown", 4), ("md", 4), ("mdoc", 18),
+    ("mdown", 4), ("mdtext", 4), ("mdtxt", 4), ("mdwn", 4), ("menu", 45), ("mjs", 21), ("mk", 27), ("mkd", 4),
+    ("mkdn", 4), ("mm", 29), ("mod", 45), ("mpp", 6), ("mts", 44), ("mxml", 45), ("mxx", 6), ("ndjson", 3),
+    ("nf", 16), ("npmignore", 13), ("npmrc", 12), ("nuspec", 45), ("opml", 45), ("owl", 45), ("pac", 21), ("php", 31),
+    ("php4", 31), ("php5", 31), ("phtml", 31), ("pl", 30), ("pm", 30), ("pod", 30), ("podspec", 37), ("profile", 41),
+    ("proj", 45), ("prompt.md", 4), ("properties", 12), ("props", 45), ("ps1", 32), ("psd1", 32), ("psgi", 30), ("psm1", 32),
+    ("psrc", 32), ("pssc", 32), ("pt", 45), ("publishsettings", 45), ("pubxml", 45), ("pubxml.user", 45), ("pug", 33), ("py", 34),
+    ("pyi", 34), ("pyt", 34), ("pyw", 34), ("r", 35), ("rake", 37), ("razor", 36), ("rb", 37), ("rbi", 37),
+    ("rbx", 37), ("rbxlx", 45), ("rbxmx", 45), ("rdf", 45), ("repo", 12), ("rhistory", 35), ("rhtml", 18), ("rjs", 37),
+    ("rng", 45), ("ron", 4), ("ronn", 4), ("rprofile", 35), ("rpy", 34), ("rs", 38), ("rss", 45), ("rt", 35),
+    ("ru", 37), ("scss", 39), ("sh", 41), ("shproj", 45), ("shtml", 18), ("slnx", 45), ("sql", 42), ("storyboard", 45),
+    ("sty", 23), ("svg", 45), ("swcrc", 3), ("swift", 43), ("t", 30), ("targets", 45), ("tcshrc", 41), ("tex", 24),
+    ("tld", 45), ("tmx", 45), ("toolset.jsonc", 3), ("tpp", 6), ("ts", 44), ("ts.map", 3), ("tsbuildinfo", 3), ("tsx", 20),
+    ("txx", 6), ("vbproj", 45), ("vbproj.user", 45), ("vcxproj", 45), ("vcxproj.filters", 45), ("volt", 18), ("vuerc", 3), ("webmanifest", 3),
+    ("winget", 46), ("wixproj", 45), ("workbook", 4), ("wsdl", 45), ("wxi", 45), ("wxl", 45), ("wxs", 45), ("xaml", 45),
+    ("xbl", 45), ("xht", 18), ("xhtml", 18), ("xib", 45), ("xlf", 45), ("xliff", 45), ("xml", 45), ("xoml", 45),
+    ("xpdl", 45), ("xprofile", 41), ("xsd", 45), ("xsession", 41), ("xsessionrc", 41), ("xul", 45), ("yaml", 46), ("yaml-tmlanguage", 46),
+    ("yaml-tmpreferences", 46), ("yaml-tmtheme", 46), ("yash_profile", 41), ("yashrc", 41), ("yml", 46), ("zlogin", 41), ("zlogout", 41), ("zprofile", 41),
+    ("zsh", 41), ("zsh-theme", 41), ("zshenv", 41), ("zshrc", 41),
+]
+/// Par extension, d'apres le langage.
+pub fn langexts(id: str) -> Option<u64> { seek(LANGEXTS, id) }
+
+priv fn seek(table: [(str, u16)], id: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key: view str = table[mid].0
+        if key == id { return .Some(table[mid].1.to_u64()) }
+        if before(key, id) { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+priv fn before(a: str, b: str) -> bool {
+    for i in 0..std.num.min<u64>(a.len(), b.len()) { if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) } }
+    a.len() < b.len()
+}

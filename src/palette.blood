@@ -1,0 +1,502 @@
+/// Ce qui s'ouvre au-dessus de tout : la palette de commandes, la recherche, le renommage, Mission
+/// Control et le guide.
+namespace palette
+
+@derive(Copy, Eq)
+pub enum Kind { Search, Finder, Files, Words, Rename(u64), Project, Server, Control, Guide }
+
+/// Une ligne trouvée dans un fichier du projet.
+pub struct Hit { pub path: str, pub line: u64 = 0, pub preview: str = "" }
+
+pub struct Overlay {
+    pub kind: Kind
+    /// Le projet que l'on renomme, ou dont on regarde le serveur.
+    pub path: str = ""
+    pub query: draft.Draft
+    pub index: u64 = 0
+    pub job: cherche.Job = cherche.Job {}
+    pub hits: Vec<Hit> = []
+    pub hint: str = ""
+    /// Résultats précédents, montrés pâles pendant la recherche suivante.
+    pub stale: Vec<cherche.Found> = []
+    /// Octets lus par la recherche de texte.
+    pub read: u64 = 0
+    /// Fichiers qui restent à lire pour une recherche de texte.
+    pub left: Vec<str> = []
+    pub busy: bool = false
+}
+
+/// L'aide du champ vide.
+pub fn hint(k: Kind) -> str {
+    match k {
+        .Words => "Rechercher du texte dans le projet…", .Files => "Ouvrir un fichier par son nom…", .Rename(_) => "Nom de la conversation…", .Project => "Nom du dossier"
+        .Finder => "Rechercher un message, une conversation, un projet…", _ => "Rechercher un projet, une conversation, une action…"
+    }
+}
+
+pub const LIST: u64 = 0x70616c6574
+pub const FIELD: u32 = 11
+/// La sortie d'un serveur.
+pub const SCREEN: u32 = 12
+
+pub struct Choice { pub act: desk.Msg, pub label: str, pub detail: str = "", pub icon: u32 }
+
+priv fn put(mut out: Vec<Choice>, act: desk.Msg, label: str, detail: str, icon: u32) { out.push(Choice { act: act.clone(), label: label.clone(), detail: detail.clone(), icon }) }
+
+/// Toutes les commandes, puis tous les fils.
+priv fn commands(d: desk.Desk) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let here = d.at()
+    let awake = here is .Some(i) && !d.chats[i].asleep()
+    put(mut out, .New, "Nouveau fil", "⌘ N", icones.NEW)
+    put(mut out, .Discuss, "Nouveau fil sans projet", "", icones.THREAD)
+    put(mut out, .OpenProject, "Ouvrir un projet", "⌘ O", icones.FOLDER)
+    if d.closed.len() > 0 { put(mut out, .Reopen, "Rouvrir le dernier onglet · ${d.chats[d.closed[d.closed.len() - 1].0].title()}", "⇧ ⌘ T", icones.HISTORY) }
+    put(mut out, .Find(false), "Rechercher dans les conversations", "⌘ F", icones.SEARCH)
+    put(mut out, .Find(true), "Favoris", "", icones.PIN)
+    put(mut out, .Missions, "Mission Control · agents", "⇧ ⌘ M", icones.LAYERS)
+    if awake {
+        put(mut out, .QuickFile, "Ouvrir un fichier", "⌘ P", icones.FILES6)
+        put(mut out, .FindProject, "Rechercher dans le projet", "⇧ ⌘ F", icones.SEARCH)
+    }
+    let k = d.chats.len()
+    while k > 0 {
+        k -= 1
+        let c: view chat.Chat = d.chats[k]
+        if c.meta.deleted { continue }
+        put(mut out, .Wake(k), c.title(), if c.meta.archived { "Archivée · ${projets.name(d, c.path)}" } else { projets.name(d, c.path) }, if c.meta.pinned { icones.PIN } else { icones.THREAD })
+    }
+    put(mut out, .Mat, if d.mat { "Utiliser Liquid Glass" } else { "Utiliser le rendu mat" }, "⌥ ⌘ G", icones.LAYERS)
+    put(mut out, .Settings, "Réglages", "⌘ ,", icones.ADJUST)
+    put(mut out, .Home, "Accueil", "", icones.HOME)
+    put(mut out, .Guide, "Guide de démarrage · configurer le CLI", "", icones.TERM)
+    if visite.allowed(d) { put(mut out, .Tour(.Show), "Glacier · revoir l’introduction", "", icones.HOME) }
+    if d.chats.len() > 0 {
+        put(mut out, .Side, "Afficher ou masquer les projets", "⌘ B", icones.SIDEBAR)
+        put(mut out, .Archives, "Conversations archivées", "", icones.ARCHIVE)
+    }
+    if awake && here is .Some(i) {
+        if d.chats[i].inspectable() { put(mut out, .Peek, "Afficher ou masquer la modification", "⌘ J", icones.SPLIT) }
+        put(mut out, .Review, "Revue Git · branches et worktrees", "⇧ ⌘ G", icones.BRANCH6)
+        put(mut out, .Write, "Écrire dans la conversation", "⌘ L", icones.THREAD)
+        put(mut out, .History, "Historique du projet", "⇧ ⌘ H", icones.HISTORY)
+        put(mut out, .Terminal, "Afficher ou masquer le terminal", "⌃ `", icones.TERM)
+        put(mut out, .Dock, "Fichiers, Git et Kernel", "⇧ ⌘ B", icones.DOCK)
+    }
+    if here is .Some(i) {
+        let c: view chat.Chat = d.chats[i]
+        put(mut out, .Rename(i), "Renommer", "", icones.RENAME)
+        put(mut out, .Favorite, if c.meta.pinned { "Retirer des favoris" } else { "Ajouter aux favoris" }, "⌘ D", icones.PIN)
+        if !c.busy() { put(mut out, .Archive(i), if c.meta.archived { "Restaurer" } else { "Archiver" }, "", icones.ARCHIVE) }
+    }
+    for x in mut out { x.detail = raccourcis.live(x.detail, d.keys) }
+    out
+}
+
+/// Les lignes de la fenêtre ouverte, dans l'ordre où elles se montrent.
+pub fn choices(d: desk.Desk, o: Overlay) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if o.kind == .Files || o.kind == .Words {
+        for k in 0..o.hits.len() {
+            let h: view Hit = o.hits[k]
+            put(mut out, .OpenHit(k), if o.kind == .Words { h.preview.clone() } else { h.path.clone() }, if o.kind == .Words { "${h.path}:${h.line}" } else { "" }, icones.FILES6)
+        }
+        return out
+    }
+    if o.kind != .Search { return out }
+    let q = cherche.fold(o.query.text.trim())
+    let all = commands(d)
+    if q == "" { return all }
+    let ranked: Vec<(u64, u64)> = []
+    for k in 0..all.len() { if cherche.rank(q, all[k].label, all[k].detail) is .Some(s) { ranked.push((s, k)) } }
+    ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    for (_, k) in ranked { out.push(all[k].clone()) }
+    out
+}
+
+pub fn count(d: desk.Desk, o: Overlay) -> u64 { if o.kind == .Finder { o.job.rows.len() } else { choices(d, o).len() } }
+
+/// Hauteur d'une ligne, pour faire suivre le défilement.
+pub fn row_h(d: desk.Desk, o: Overlay) -> f32 { if o.kind == .Finder { if d.info.h < 690.0 { 54.0 } else { 60.0 } } else { 36.0 } }
+
+// ------------------------------------------------------------------------------------------- Vue
+
+/// Un voile sur toute la fenêtre, puis le panneau.
+priv fn shell(d: desk.Desk, center: bool, veil: u32, mut t: toile.Tree, body: |mut toile.Tree| -> ()) {
+    t.col(toile.Box { id: toile.name("voile"), abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h, block: true, align: .Center, justify: if center { .Center } else { .Start }, pt: if center { 0.0 } else { std.num.min<f32>(d.info.h * 0.15, 135.0) } }) { mut t =>
+        let on = t.keep.enter(toile.name("voile-entree"), 155.0)
+        t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h, bg: veil, veil: true, fade: on }) { mut t => t.on_down(.CloseOverlay) }
+        body(mut t)
+    }
+}
+
+pub fn view(d: desk.Desk, o: Overlay, mut t: toile.Tree) needs { prose.Ruler } {
+    match o.kind {
+        .Guide => guide(d, mut t)
+        .Control => control(d, mut t)
+        .Finder => finder(d, o, mut t)
+        .Server => server(d, o.path, mut t)
+        _ => list(d, o, mut t)
+    }
+}
+
+priv fn field(mut t: toile.Tree) { t.hole(FIELD, toile.Box { flex: 1.0, h: 30.0, cursor: .Text }) }
+
+priv fn list(d: desk.Desk, o: Overlay, mut t: toile.Tree) needs { prose.Ruler } {
+    let rename = o.kind is .Rename(_) || o.kind == .Project
+    let project = o.kind == .Files || o.kind == .Words
+    shell(d, false, 0x00000080, mut t) { mut t =>
+        t.col(toile.Box { w: if rename { 430.0 } else { 558.0 }, px: 6.0, py: 6.0, gap: 4.0, rise: 5.0, rise_ms: 155.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
+            if rename { bouts.label(mut t, if o.kind == .Project { "Renommer le projet" } else { "Renommer la conversation" }, 12.0, look.DIM, toile.Box { px: 8.0, pt: 8.0 }) }
+            t.row(toile.Box { gap: 8.0, px: 8.0, py: 4.0 }) { mut t =>
+                t.icon(if rename { icones.RENAME } else { icones.SEARCH }, 17.0, 0xb5c1ceff)
+                field(mut t)
+                bouts.keycap(mut t, "Échap")
+            }
+            if rename {
+                t.row(toile.Box { justify: .End, gap: 8.0 }) { mut t =>
+                    if o.kind == .Project { t.text("Dossier : ${std.path.file_name(o.path) ?? o.path}", toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0, pl: 8.0 }) }
+                    bouts.button(mut t, "Annuler", .CloseOverlay)
+                    t.row(toile.Box { px: 12.0, py: 8.0, radius: 6.0, bg: look.ICE, glide: 0xbdeeffff }) { mut t => t.on(.Send); t.text("Enregistrer", toile.Type { size: 13.0, ink: 0x06141cff }) }
+                }
+                return
+            }
+            let items = choices(d, o)
+            if project && !o.busy { bouts.label(mut t, o.hint, 12.0, look.DIM, toile.Box { px: 8.0 }) }
+            t.col(toile.Box { id: LIST, max_h: 288.0, scroll: true }) { mut t =>
+                if project && o.busy && items.len() == 0 {
+                    t.row(toile.Box { gap: 8.0, px: 8.0, py: 12.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, "Recherche dans le projet…") }
+                } else if items.len() == 0 {
+                    t.col(toile.Box { px: 20.0, py: 20.0, align: .Center, gap: 4.0 }) { mut t =>
+                        t.icon(icones.duo(icones.SEARCH), 26.0, look.ICE)
+                        t.text("Aucun résultat", toile.Type { size: 15.0 })
+                        bouts.label(mut t, if project { "Recherche locale · hors fichiers ignorés dans Git" } else { "Essaie un nom de projet ou une action comme « Réglages »." })
+                    }
+                }
+                for k in 0..items.len() { line(items[k], k, k == o.index, mut t) }
+            }
+            t.row(toile.Box { justify: .Between, px: 8.0, pt: 8.0, pb: 4.0, rim_t: 0xffffff12 }) { mut t =>
+                bouts.label(mut t, "${items.len()} résultat${if items.len() > 1 { "s" } else { "" }}")
+                t.row(toile.Box { gap: 4.0 }) { mut t =>
+                    bouts.keycap(mut t, "↑")
+                    bouts.keycap(mut t, "↓")
+                    bouts.label(mut t, "Naviguer", 12.0, look.DIM, toile.Box { mr: 8.0 })
+                    bouts.keycap(mut t, "↵")
+                    bouts.label(mut t, "Choisir")
+                }
+            }
+        }
+    }
+}
+
+priv fn line(c: Choice, k: u64, on: bool, mut t: toile.Tree) {
+    t.row(toile.Box { h: 36.0, px: 8.0, gap: 8.0, radius: 6.0, group: true }) { mut t =>
+        t.on(.PickLine(k))
+        t.on_over(.AimLine(k))
+        bouts.menu_cursor(mut t, on)
+        t.control(c.icon, 16.0, look.DIM, on)
+        t.text(c.label, toile.Type { size: 14.0, ink: if on { 0xd0f1ffff } else { look.TEXT }, cut: true }, toile.Box { flex: 1.0 })
+        if c.detail != "" { if c.detail.contains("⌘") || c.detail.contains("⌃") { bouts.keycap(mut t, c.detail) } else { t.text(c.detail, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { max_w: 180.0 }) } }
+    }
+}
+
+/// L'état d'un fil, en deux mots.
+pub fn status(c: chat.Chat) -> str {
+    match c.phase { .Asleep => "En veille", .Waiting | .Opening => if c.thread.loading { "Reprise…" } else { "Connexion…" }, .Lost => "Déconnecté", .Ready => if c.stopping { "Arrêt…" } else if c.busy() { "En cours" } else { "Prêt" } }
+}
+
+priv fn finder(d: desk.Desk, o: Overlay, mut t: toile.Tree) needs { prose.Ruler } {
+    let compact = d.info.h < 690.0
+    let j = o.job
+    let all: u64 = 0
+    let pinned: u64 = 0
+    for c in d.chats { if !c.meta.archived && !c.meta.deleted { all += 1; if c.meta.pinned { pinned += 1 } } }
+    shell(d, false, 0x00000080, mut t) { mut t =>
+        t.col(toile.Box { w: 636.0, rise: 5.0, rise_ms: 155.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
+            t.row(toile.Box { h: 47.0, gap: 12.0, px: 12.0 }) { mut t =>
+                t.icon(icones.SEARCH, 19.0, 0xb5c1ceff)
+                field(mut t)
+                if o.query.text != "" { bouts.action(mut t, icones.CLOSE, "Effacer la recherche", .ClearQuery, 23.0) }
+                bouts.keycap(mut t, "Échap")
+            }
+            t.row(toile.Box { h: 43.0, gap: 4.0, px: 8.0, rim_t: 0xffffff0e }) { mut t =>
+                for star in [false, true] {
+                    let on = j.favorites == star
+                    t.row(toile.Box { h: 27.0, gap: 8.0, px: 8.0, radius: 7.0, group: true, bg: if on { 0x29343bff } else { 0 }, glide: if on { 0 } else { 0x2a2a2eff } }) { mut t =>
+                        t.on(.Find(star))
+                        t.control(if star { icones.PIN } else { icones.THREAD }, 14.0, look.DIM, on)
+                        t.text(if star { "Favoris" } else { "Toutes" }, toile.Type { size: 13.0, ink: if on { 0xd7f0ffff } else { 0xb3b4baff } })
+                        t.text("${if star { pinned } else { all }}", toile.Type { size: 11.0, ink: if on { look.ICE } else { look.DIM } })
+                    }
+                }
+                t.space()
+                bouts.label(mut t, "Tous les projets", 12.0, look.DIM, toile.Box { pr: 8.0 })
+            }
+            let tall = row_h(d, o)
+            t.col(toile.Box { id: LIST, ml: 7.0, mr: 7.0, max_h: tall * (if compact { 5.0 } else { 7.0 }), scroll: true, fade: if j.busy && j.rows.len() > 0 { 0.65 } else { 1.0 } }) { mut t =>
+                let rows = if j.busy && j.rows.len() == 0 { o.stale.clone() } else { j.rows.clone() }
+                for k in 0..rows.len() { found(d, rows[k], k, k == o.index, tall, mut t) }
+                if rows.len() == 0 { nothing(j, all, pinned, mut t) }
+            }
+            let n = j.rows.len()
+            let words = if j.busy { "Recherche locale…" } else if j.partial { "$n${if j.more { "+" } else { "" }} · résultats partiels" } else if j.more { "$n+ · affine la recherche" } else if j.query != "" { "$n résultat${if n > 1 { "s" } else { "" }}" } else { "Conversations de cet espace" }
+            t.row(toile.Box { mt: 7.0, h: 42.0, px: 12.0, gap: 4.0, rim_t: 0xffffff10 }) { mut t =>
+                t.text(words, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+                if !j.busy && o.index < n {
+                    let c: view chat.Chat = d.chats[j.rows[o.index].index]
+                    bouts.keycap(mut t, "⌘ D")
+                    bouts.label(mut t, if c.meta.pinned { "Retirer des favoris" } else { "Ajouter aux favoris" }, 12.0, look.DIM, toile.Box { mr: 8.0 })
+                    bouts.keycap(mut t, "↑")
+                    bouts.keycap(mut t, "↓")
+                    bouts.label(mut t, "Naviguer", 12.0, look.DIM, toile.Box { mr: 8.0 })
+                    bouts.keycap(mut t, "↵")
+                    bouts.label(mut t, if c.asleep() { "Aperçu" } else { "Ouvrir" })
+                }
+            }
+        }
+    }
+}
+
+priv fn found(d: desk.Desk, f: cherche.Found, k: u64, on: bool, tall: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[f.index]
+    let folder = projets.name(d, c.path)
+    let sleeping = c.asleep() && f.passage is .Some(_)
+    let room = (if prose.count(folder) <= 12 { 395.0 } else { 335.0 }) - (if sleeping { 56.0 } else { 0.0 })
+    t.row(toile.Box { id: toile.name("trouve", f.index), h: tall, pr: 8.0, radius: 8.0, group: true }) { mut t =>
+        t.on_over(.AimLine(k))
+        bouts.menu_cursor(mut t, on)
+        t.row(toile.Box { flex: 1.0, h: toile.FULL, gap: 12.0, pl: 12.0, pr: 8.0, group: true }) { mut t =>
+            t.on(.PickLine(k))
+            t.tip("${chat.short_path(c.path, d.home)} · ${c.title()}")
+            if c.busy() { t.orb(orbe.still(.Think), look.ICE, 20.0) } else { t.control(if c.asleep() { icones.CLOCK } else { icones.THREAD }, 17.0, look.DIM, on) }
+            t.col(toile.Box { flex: 1.0, gap: 2.0 }) { mut t =>
+                t.row(toile.Box { gap: 8.0 }) { mut t =>
+                    t.text(prose.fit(c.title(), 14.0, 0, room), toile.Type { size: 14.0, line: 19.0, ink: if on { 0xe4f6ffff } else { look.TEXT }, cut: true }, toile.Box { flex: 1.0 })
+                    if sleeping { bouts.label(mut t, "En veille   ·", 11.0, 0x9caab1ff) }
+                    bouts.label(mut t, prose.fit(folder, 12.0, 0, 144.0), 12.0, if on { 0xb4ccd6ff } else { look.DIM })
+                }
+                t.row(toile.Box { gap: 8.0 }) { mut t =>
+                    let ink: u32 = if on { 0xc3cdd5ff } else { 0xa4a5abff }
+                    if f.passage is .Some(p) {
+                        t.text(if p.mine { "Vous" } else { "Unharnessed" }, toile.Type { size: 12.0, line: 18.0, ink: if on { 0x9ec6d5ff } else { look.DIM } })
+                        t.rect(toile.Box { w: 2.0, h: 2.0, radius: 1.0, bg: look.DIM })
+                        excerpt(p, 12.5, 18.0, ink, 350.0, mut t)
+                    } else {
+                        let words = if c.gate is .Some(_) { "Autorisation demandée" } else if f.index == d.index && !c.asleep() { "Conversation actuelle" } else if c.asleep() && c.draft.text != "" { "En veille · brouillon" } else if d.tabs.contains(f.index) && c.ready() { "Onglet ouvert" } else { status(c) }
+                        t.text(words, toile.Type { size: 12.5, line: 18.0, ink, cut: true }, toile.Box { flex: 1.0 })
+                    }
+                }
+            }
+        }
+        let pin = c.meta.pinned
+        bouts.tool(mut t, icones.PIN, if pin { "Retirer des favoris  ⌘ D" } else { "Ajouter aux favoris  ⌘ D" }, if pin { look.ICE } else { look.DIM }, .PinFound(f.index), 27.0, 8.0, toile.Box { fade: if pin || on { 1.0 } else { 0.25 }, fade_hover: 1.0 })
+    }
+}
+
+/// Un extrait sur une ligne, avec ce qui a été trouvé en évidence.
+pub fn excerpt(p: cherche.Passage, size: f32, line: f32, ink: u32, room: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    let text = prose.fit(p.text, size, 0, room)
+    let end = if text.ends_with("…") && text != p.text { text.len() - 3 } else { text.len() }
+    let marks: Vec<prose.Mark> = []
+    let at: u64 = 0
+    for (a, b) in p.spans {
+        if a >= end { break }
+        let z = std.num.min<u64>(b, end)
+        if a > at { marks.push(prose.Mark { to: a, ink }) }
+        marks.push(prose.Mark { to: z, ink: 0xbdeeffff, paper: 0x285065ff })
+        at = z
+    }
+    if at < text.len() { marks.push(prose.Mark { to: text.len(), ink }) }
+    t.rich(text, marks, toile.Type { size, line }, toile.Box { flex: 1.0 })
+}
+
+priv fn nothing(j: cherche.Job, all: u64, pinned: u64, mut t: toile.Tree) {
+    let (icon, title, sub): (u32, str, str) = if j.invalid { (icones.ALERT, "Recherche trop longue", "Essaie une expression plus courte, avec 24 mots au maximum.") } else if j.busy { (icones.SEARCH, "Recherche en cours…", "Conversations de cet espace uniquement.") } else if j.partial {
+        (icones.ALERT, "Aucun résultat dans les messages disponibles", "Certaines sessions sont absentes, illisibles ou trop volumineuses.")
+    } else if j.favorites && pinned == 0 { (icones.PIN, "Aucun favori", "Utilise ⌘ D dans une conversation pour l’ajouter ici.") } else if all == 0 { (icones.THREAD, "Aucune conversation", "Ouvre un projet avec ⌘ O pour commencer.") } else if j.favorites {
+        (icones.PIN, "Aucun résultat dans les favoris", "Choisis « Toutes » pour élargir la recherche.")
+    } else { (icones.SEARCH, "Aucun résultat", "Essaie d’autres mots du message, du projet ou du titre.") }
+    t.col(toile.Box { h: 147.0, align: .Center, justify: .Center, gap: 8.0 }) { mut t =>
+        t.icon(icon, 23.0, look.ICE)
+        t.text(title, toile.Type { size: 15.0 })
+        bouts.label(mut t, sub, 13.0)
+    }
+}
+
+// ------------------------------------------------------------------------------- Mission Control
+
+/// « 1 234 567 » avec des espaces fines.
+pub fn number(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() { if i > 0 && (s.len() - i) % 3 == 0 { out.push("\u{202f}") }; out.push(s[i..i + 1]) }
+    out
+}
+pub fn money(x: f64) -> str {
+    if x > 0.0 && x < 0.0001 { return "< 0,0001 $$" }
+    let n = (x * 10000.0 + 0.5).to_u64()
+    let rest = "${10000 + n % 10000}"
+    "${n / 10000},${rest[1..]} $$"
+}
+
+priv fn control(d: desk.Desk, mut t: toile.Tree) needs { prose.Ruler } {
+    let ids: Vec<u64> = []
+    let running: u64 = 0
+    let asks: u64 = 0
+    for i in 0..d.chats.len() { let c: view chat.Chat = d.chats[i]; if c.meta.archived || c.meta.deleted { continue }; ids.push(i); if c.busy() { running += 1 }; if c.gate is .Some(_) { asks += 1 } }
+    ids.sort_by { a, b =>
+        let ra = (if d.chats[a].gate is .Some(_) { 0u64 } else { 4 }) + (if d.chats[a].busy() { 0 } else { 2 }) + (if d.chats[a].unread { 0 } else { 1 })
+        let rb = (if d.chats[b].gate is .Some(_) { 0u64 } else { 4 }) + (if d.chats[b].busy() { 0 } else { 2 }) + (if d.chats[b].unread { 0 } else { 1 })
+        ra.cmp(rb)
+    }
+    let empty = ids.len() == 0
+    shell(d, true, 0x00000088, mut t) { mut t =>
+        t.col(toile.Box { w: if empty { 490.0 } else { 646.0 }, px: 16.0, pt: 12.0, pb: 16.0, gap: 12.0, rise: 5.0, rise_ms: 160.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                if !empty { t.icon(icones.LAYERS, 18.0, look.ICE) }
+                t.text("Mission Control", toile.Type { size: 16.0 })
+                t.space()
+                if running > 0 { bouts.label(mut t, "$running en cours") }
+                if asks > 0 { bouts.label(mut t, "$asks à valider", 12.0, 0xffcc92ff) }
+                bouts.action(mut t, icones.CLOSE, "Fermer  Échap", .CloseOverlay, 27.0)
+            }
+            t.col(toile.Box { id: LIST, max_h: d.info.h - 208.0, scroll: true, gap: 8.0 }) { mut t =>
+                if empty {
+                    t.col(toile.Box { align: .Center, py: 20.0, gap: 8.0 }) { mut t =>
+                        t.row(toile.Box { w: 44.0, h: 44.0, radius: 11.0, justify: .Center, mb: 4.0, bg: 0x86defc0f }) { mut t => t.icon(icones.LAYERS, 23.0, look.ICE) }
+                        t.text("Aucune conversation ouverte", toile.Type { size: 17.0 })
+                        bouts.label(mut t, "Retrouve ici les agents en cours et les demandes d’autorisation.")
+                        t.row(toile.Box { mt: 8.0, px: 8.0, py: 8.0, gap: 4.0, radius: 8.0, bg: look.ICE, hover: 0xa6e7ffff }) { mut t => t.on(.OpenProject); t.icon(icones.FOLDER, 14.0, 0x12212aff); t.text("Ouvrir un projet", toile.Type { size: 13.0, ink: 0x12212aff }) }
+                    }
+                }
+                for i in ids { mission(d, i, mut t) }
+            }
+            t.row(toile.Box { pt: 12.0, gap: 8.0, rim_t: 0xffffff14 }) { mut t =>
+                bouts.label(mut t, "Notifications macOS pour cette session", 12.0, look.DIM, toile.Box { flex: 1.0 })
+                bouts.toggle(mut t, d.notify, .Notify)
+            }
+        }
+    }
+}
+
+priv fn mission(d: desk.Desk, i: u64, mut t: toile.Tree) needs { prose.Ruler } {
+    let c: view chat.Chat = d.chats[i]
+    let stats: Vec<str> = []
+    if c.window > 0 { stats.push("${number(c.tokens)} / ${number(c.window)} jetons") }
+    if c.usage.cost is .Some(x) { stats.push("${if c.usage.billed { "" } else { "≈ " }}${money(x)}") }
+    if c.queue.items.len() > 0 { stats.push("${c.queue.items.len()} en file") }
+    let (words, ink): (str, u32) = if c.gate is .Some(_) { ("Accord requis", 0xffcc92ff) } else if c.busy() { (status(c), look.ICE) } else if c.ready() { ("Prêt", 0x98d6bbff) } else { (status(c), look.DIM) }
+    let shared = false
+    for k in 0..d.chats.len() { if k != i && d.chats[k].path == c.path && d.chats[k].busy() { shared = true } }
+    t.col(toile.Box { gap: 4.0, radius: 11.0, px: 12.0, py: 12.0, bg: 0xffffff07, rim: 0xffffff0d }) { mut t =>
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            if !blason.paint(d, c.path, 15.0, mut t) { t.icon(icones.FOLDER, 15.0, look.DIM) }
+            t.text(projets.name(d, c.path), toile.Type { size: 12.0, cut: true }, toile.Box { soft: true })
+            if c.facts.branch != "" { t.icon(icones.BRANCH6, 13.0, look.DIM); t.text(c.facts.branch, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { soft: true }) }
+            t.space()
+            t.rect(toile.Box { w: 6.0, h: 6.0, radius: 3.0, bg: ink })
+            bouts.label(mut t, words, 12.0, ink)
+        }
+        t.row(toile.Box { gap: 8.0 }) { mut t =>
+            t.text(c.title(), toile.Type { size: 15.0, cut: true }, toile.Box { flex: 1.0 })
+            bouts.icon_button(mut t, "Rejoindre", icones.EXTERNAL, look.ICE, .Wake(i), look.ICE, toile.Box { h: 29.0 })
+        }
+        t.row(toile.Box {}) { mut t => t.tip(c.path); t.text(chat.short_path(c.path, d.home), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { soft: true }) }
+        if stats.len() > 0 || !c.asleep() {
+            t.row(toile.Box { gap: 8.0, mt: 4.0, pt: 4.0, rim_t: 0xffffff0e }) { mut t =>
+                t.text(std.text.join(stats, "  ·  "), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+                if !c.asleep() { bouts.icon_button(mut t, "Nouveau worktree", icones.PLUS, look.DIM, .NewTree(i), 0xcacaceff, toile.Box { h: 29.0 }) }
+            }
+        }
+        if shared { bouts.label(mut t, "Dossier partagé avec un agent actif", 12.0, 0xffcc92ff) }
+        if c.gate is .Some(g) {
+            t.col(toile.Box { radius: 15.0, rim: 0xffffff1c, bg: look.RAISED, px: 12.0, py: 12.0, gap: 8.0 }) { mut t =>
+                t.row(toile.Box { gap: 8.0 }) { mut t => t.icon(icones.SHIELD, 16.0, 0xffcc92ff); bouts.label(mut t, "Autorisation requise", 12.0, 0xffcc92ff) }
+                t.text(g.title, toile.Type { size: 14.0, wrap: true })
+                t.text(prose.take(g.details, 600), toile.Type { size: 12.0, line: 18.0, face: ui.FACE_MONO, wrap: true })
+                t.row(toile.Box { justify: .End, gap: 8.0 }) { mut t =>
+                    bouts.icon_button(mut t, "Refuser", icones.CLOSE, look.DIM, .Decide { chat: i, yes: false })
+                    bouts.icon_button(mut t, "Autoriser une fois", icones.CHECK, look.ICE, .Decide { chat: i, yes: true }, look.ICE, toile.Box { bg: 0x303a3eff })
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- Le serveur d'un projet
+
+priv fn ask(path: str, act: menus.Act) -> desk.Msg { .Project { path: path.clone(), act: act.clone() } }
+
+/// Ce qu'il écrit, et de quoi l'ouvrir, le relancer ou l'arrêter.
+priv fn server(d: desk.Desk, path: str, mut t: toile.Tree) {
+    let .Some(s) = serveur.of(d, path) else { return }
+    let state = s.state(d.now)
+    let (words, ink): (str, u32) = match state { .Starting => ("Démarrage…", look.ICE), .Ready => ("En marche", 0x98d6bbff), .Quiet => ("En marche, sans adresse", look.DIM), .Halting => ("Arrêt…", look.DIM), .Ended => ("Arrêté", 0xffbf89ff) }
+    shell(d, true, 0x00000088, mut t) { mut t =>
+        t.col(toile.Box { w: std.num.min<f32>(d.info.w - 80.0, 746.0), px: 16.0, pt: 12.0, pb: 12.0, gap: 10.0, rise: 5.0, rise_ms: 160.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
+            t.row(toile.Box { gap: 9.0 }) { mut t =>
+                if !blason.paint(d, path, 18.0, mut t) { t.icon(icones.TERM, 18.0, look.ICE) }
+                t.text("Serveur de ${projets.name(d, path)}", toile.Type { size: 16.0, cut: true }, toile.Box { soft: true })
+                t.space()
+                t.rect(toile.Box { w: 6.0, h: 6.0, radius: 3.0, bg: ink })
+                bouts.label(mut t, words, 12.0, ink)
+                bouts.action(mut t, icones.COPY, "Copier la sortie", ask(path, .CopyOutput), 27.0)
+                bouts.action(mut t, icones.CLOSE, "Fermer  Échap", .CloseOverlay, 27.0)
+            }
+            t.col(toile.Box { h: std.num.min<f32>(d.info.h - 210.0, 448.0), radius: 9.0, clip: true, bg: 0x0d1116ff, px: 10.0, py: 8.0 }) { mut t => t.hole(SCREEN, toile.Box { id: SCREEN.to_u64(), flex: 1.0, w: toile.FULL, clip: true }) }
+            t.row(toile.Box { gap: 8.0, h: 31.0 }) { mut t =>
+                if state == .Ended && s.taken { bouts.label(mut t, "Un port est déjà pris : ce serveur tourne sans doute ailleurs.", 12.5, 0xffbf89ff, toile.Box { flex: 1.0, pl: 2.0 }) } else { t.text(s.command, toile.Type { size: 12.0, face: look.FACE_MENLO, ink: look.DIM, cut: true }, toile.Box { flex: 1.0, pl: 2.0 }) }
+                if state == .Ended { bouts.icon_button(mut t, "Relancer", icones.PLAY, look.ICE, ask(path, .Serve), look.ICE) } else if state != .Halting {
+                    bouts.button(mut t, "Relancer", ask(path, .Serve))
+                    bouts.button(mut t, "Arrêter", ask(path, .Halt))
+                }
+                if state == .Ready {
+                    t.row(toile.Box { px: 12.0, py: 8.0, radius: 6.0, bg: look.ICE, glide: 0xbdeeffff }) { mut t => t.on(ask(path, .Visit)); t.text("Ouvrir ${s.place()}", toile.Type { size: 13.0, ink: 0x06141cff }) }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------- Guide
+
+pub const VERSION: str = "0.2.5"
+
+priv fn guide(d: desk.Desk, mut t: toile.Tree) {
+    let own = d.cli is .Some(c) && c.own
+    shell(d, true, 0x00000088, mut t) { mut t =>
+        t.col(toile.Box { w: 554.0, px: 20.0, py: 20.0, gap: 12.0, rise: 6.0, rise_ms: 170.0, id: toile.name("palette"), ..bouts.popover() }) { mut t =>
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                bouts.wordmark(mut t, 23.0)
+                t.space()
+                bouts.label(mut t, "Blood · $VERSION")
+                bouts.action(mut t, icones.CLOSE, "Fermer", .CloseOverlay)
+            }
+            t.text("Préparer ton espace de travail", toile.Type { size: 23.0 })
+            bouts.label(mut t, if own { "01   ·   MOTEUR INCLUS" } else { "01   ·   CLI UNHARNESSED" }, 12.0, look.ICE)
+            t.text(if d.cli is .Some(c) { if own { "Celui d’Unharnessed Perso, avec son propre Python." } else { c.path.clone() } } else { "CLI non détecté · installe-le puis sélectionne l’exécutable." }, toile.Type { size: 12.0, ink: look.DIM, cut: true })
+            t.row(toile.Box { gap: 4.0 }) { mut t =>
+                bouts.icon_button(mut t, "Choisir le CLI…", icones.TERM, look.ICE, .PickCli)
+                bouts.button(mut t, if d.picked { "Utiliser celui de l’app" } else { "Détecter" }, .DetectCli)
+                if !own { bouts.button(mut t, "Site officiel ↗", .Browse("https://unharnessed.dev/fr")) }
+            }
+            if d.notice != "" { bouts.label(mut t, d.notice, 12.0, look.DANGER) }
+            bouts.label(mut t, "02   ·   FOURNISSEURS", 12.0, look.ICE)
+            t.row(toile.Box {}) { mut t =>
+                bouts.label(mut t, "Les identifiants sont gérés par le CLI.", 12.0, look.DIM, toile.Box { flex: 1.0 })
+                if d.cli is .Some(_) { bouts.icon_button(mut t, "Réglages", icones.ADJUST, look.ICE, .Settings) }
+            }
+            bouts.label(mut t, "03   ·   PROJET DE CONFIANCE", 12.0, look.ICE)
+            t.text("L’agent et le terminal peuvent modifier les fichiers et exécuter des commandes. Pour isoler deux tâches, crée un worktree par branche.", toile.Type { size: 12.0, ink: look.DIM, wrap: true })
+            t.row(toile.Box { gap: 8.0 }) { mut t =>
+                bouts.label(mut t, "⌘ P   Fichier     ⇧ ⌘ F   Texte     ⇧ ⌘ M   Agents", 12.0, look.DIM, toile.Box { flex: 1.0 })
+                if d.cli is .Some(_) { bouts.icon_button(mut t, "Ouvrir un projet", icones.FOLDER, look.ICE, .OpenProject) }
+            }
+        }
+    }
+}
+
+test "les nombres et les montants se lisent en français" {
+    assert number(1234567) == "1\u{202f}234\u{202f}567" && number(12) == "12"
+    assert money(1.23456) == "1,2346 $$" && money(0.00001) == "< 0,0001 $$"
+}

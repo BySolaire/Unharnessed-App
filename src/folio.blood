@@ -1,0 +1,419 @@
+/// Le Markdown des réponses : lu en blocs, puis montré avec les mesures de la version Rust
+/// (`markdown.rs`). Un message ne se relit que lorsqu'il change.
+namespace folio
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Para, Heading(u64), Code, Rule, Table(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Bullet { None, Dot, Number(u64), Task(bool) }
+
+pub struct Cell { pub text: str, pub marks: Vec<prose.Mark>, pub align: md.Align = .None }
+
+pub struct Bloc {
+    pub kind: Kind = .Para
+    pub text: str = ""
+    pub marks: Vec<prose.Mark> = []
+    pub links: Vec<str> = []
+    pub lang: str = ""
+    pub depth: u64 = 0
+    pub quoted: bool = false
+    pub bullet: Bullet = .None
+    /// Cellules d'un tableau, ligne par ligne, en-tête compris.
+    pub cells: Vec<Cell> = []
+}
+
+const QUOTE: u32 = 0xbabac1ff
+
+@derive(Copy)
+priv struct Tone { strong: u64 = 0, soft: u64 = 0, struck: u64 = 0, link: u32 = 0, ink: u32 = look.TEXT, base: u8 = 0, logos: bool = true }
+
+priv fn mark(t: Tone, chip: bool) -> prose.Mark {
+    let face = if t.strong > 0 { ui.FACE_SEMIBOLD } else if t.soft > 0 { look.FACE_ITALIC } else { t.base }
+    let ink = if t.link > 0 || chip { look.ICE } else { t.ink }
+    prose.Mark { to: 0, ink, face, chip, struck: t.struck > 0, link: t.link }
+}
+
+/// Ajoute un passage, en le joignant au précédent quand le style est le même.
+pub fn add(mut text: str, mut marks: Vec<prose.Mark>, part: str, m: prose.Mark) {
+    if part == "" { return }
+    text.push(part)
+    let n = marks.len()
+    if n > 0 && (prose.Mark { to: 0, ..marks[n - 1] }) == m { marks[n - 1].to = text.len() } else { marks.push(prose.Mark { to: text.len(), ..m }) }
+}
+
+/// Le logo d'un site prend la place de `https://` : ces lettres ne se voient jamais.
+pub const PAD: str = "ŧŧŧŧ"
+
+/// Ouvre un lien, avec la place de son logo.
+priv fn enter(mut t: Tone, url: str, mut text: str, mut marks: Vec<prose.Mark>, mut links: Vec<str>) {
+    links.push(url.clone())
+    t.link = links.len().to_u32()
+    if t.logos { add(mut text, mut marks, PAD, prose.Mark { logo: true, link: t.link }) }
+}
+
+/// Du texte sans Markdown, dont seules les adresses deviennent des liens.
+pub fn plain(raw: str, ink: u32, mut text: str, mut marks: Vec<prose.Mark>, mut links: Vec<str>) {
+    let t = Tone { ink }
+    let from: u64 = 0
+    for (a, b) in liens.find(raw) {
+        add(mut text, mut marks, raw[from..a], mark(t, false))
+        enter(mut t, raw[a..b].clone(), mut text, mut marks, mut links)
+        add(mut text, mut marks, raw[a + liens.scheme(raw[a..b])..b], mark(t, false))
+        t.link = 0
+        from = b
+    }
+    add(mut text, mut marks, raw[from..], mark(t, false))
+}
+
+priv fn inline(ev: md.Inline, mut t: Tone, mut text: str, mut marks: Vec<prose.Mark>, mut links: Vec<str>) {
+    match ev {
+        .Text { text: raw } => {
+            let part = std.text.from_utf8_lossy(raw)
+            // Le nom d'un lien écrit en toutes lettres perd aussi son `https://`.
+            if t.link > 0 && t.logos { add(mut text, mut marks, part[liens.scheme(part)..], mark(t, false)) } else { add(mut text, mut marks, part, mark(t, false)) }
+        }
+        .Html { text: raw } => add(mut text, mut marks, std.text.from_utf8_lossy(raw), mark(t, false))
+        .Code { text: raw } => {
+            let part = std.text.from_utf8_lossy(raw)
+            if t.link == 0 && liens.whole(part) {
+                enter(mut t, part, mut text, mut marks, mut links)
+                add(mut text, mut marks, part[(if t.logos { liens.scheme(part) } else { 0 })..], mark(t, false))
+                t.link = 0
+            } else { add(mut text, mut marks, part, mark(t, t.link == 0)) }
+        }
+        .Break { .. } => add(mut text, mut marks, "\n", mark(t, false))
+        .Open { tag } => match tag { .Em => t.soft += 1, .Strong => t.strong += 1, .Del => t.struck += 1 }
+        .Close { tag } => match tag { .Em => t.soft -= 1, .Strong => t.strong -= 1, .Del => t.struck -= 1 }
+        .Link { dest, .. } => {
+            let url = std.text.from_utf8_lossy(dest)
+            if liens.scheme(url) > 0 { enter(mut t, url, mut text, mut marks, mut links) }
+        }
+        .EndLink => t.link = 0
+        .Autolink { text: raw, .. } => {
+            let url = std.text.from_utf8_lossy(raw)
+            if liens.scheme(url) > 0 {
+                enter(mut t, url, mut text, mut marks, mut links)
+                add(mut text, mut marks, url[(if t.logos { liens.scheme(url) } else { 0 })..], mark(t, false))
+                t.link = 0
+            } else { add(mut text, mut marks, url, mark(t, false)) }
+        }
+        .Image { .. } => {}
+        .EndImage => {}
+    }
+}
+
+/// Lit un message, même coupé en plein milieu d'un bloc pendant qu'il s'écrit.
+pub fn parse(src: str) -> Vec<Bloc> {
+    let out: Vec<Bloc> = []
+    let depth: u64 = 0
+    let quotes: u64 = 0
+    let next: Bullet = .None
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        for ev in batch.events {
+            match ev {
+                .Quote { count } => quotes += count
+                .EndQuote { count } => quotes -= count
+                .EndItem => {}
+                .EndList { count, .. } => { depth -= count; next = .None }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { depth += 1 }
+                    next = match task {
+                        .None => match kind { .Bullet => Bullet.Dot, .Ordered { start } => Bullet.Number(start) }
+                        .Unchecked => Bullet.Task(false)
+                        .Checked => Bullet.Task(true)
+                    }
+                }
+                .Rule => out.push(Bloc { kind: .Rule })
+                .Heading { level, text: span } => {
+                    let b = Bloc { kind: .Heading(level), depth, quoted: quotes > 0, bullet: next }
+                    let t = Tone { base: ui.FACE_SEMIBOLD }
+                    inlines.parse(span.slice(batch.text)) { e => inline(e, mut t, mut b.text, mut b.marks, mut b.links) }
+                    next = .None
+                    out.push(move b)
+                }
+                .Para { text: span, .. } => {
+                    let b = Bloc { depth, quoted: quotes > 0, bullet: next }
+                    let t = Tone { ink: if quotes > 0 { QUOTE } else { look.TEXT } }
+                    inlines.parse(span.slice(batch.text)) { e => inline(e, mut t, mut b.text, mut b.marks, mut b.links) }
+                    next = .None
+                    out.push(move b)
+                }
+                .Raw { text: span } => {
+                    let text = std.text.from_utf8_lossy(span.slice(batch.text)).trim()
+                    out.push(Bloc { marks: [prose.Mark { to: text.len() }], text, depth, quoted: quotes > 0 })
+                }
+                .Code { info, text: span } => {
+                    let lang = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
+                    let cut = lang.find(" ") ?? lang.len()
+                    let code = std.text.from_utf8_lossy(span.slice(batch.text))
+                    if code.ends_with("\n") { code = code[..code.len() - 1].clone() }
+                    let b = Bloc { kind: .Code, lang: lang[..cut].clone(), text: code, depth, quoted: quotes > 0, bullet: next }
+                    b.marks = paint(b.text, b.lang)
+                    out.push(move b)
+                    next = .None
+                }
+                .Table { text: span, layout } => {
+                    let table = span.slice(batch.text)
+                    let cols = layout.end - layout.start
+                    let b = Bloc { kind: .Table(cols), depth, quoted: quotes > 0 }
+                    for i in layout.start..layout.end {
+                        let c = batch.columns[i]
+                        let cell = Cell { text: "", marks: [], align: c.align }
+                        let t = Tone { ink: look.SOFT, logos: c.align == .None || c.align == .Left }
+                        inlines.parse_cell(c.cell.slice(table)) { e => inline(e, mut t, mut cell.text, mut cell.marks, mut b.links) }
+                        b.cells.push(move cell)
+                    }
+                    let spans: Vec<md.Span> = []
+                    let at = layout.body
+                    while at < table.len() {
+                        let end = std.bytes.find_byte(table, at, table.len(), '\n')
+                        if end > at {
+                            md.split_table_row(table[at..end], mut spans)
+                            for k in 0..cols {
+                                let cell = Cell { text: "", marks: [], align: b.cells[k].align }
+                                let t = Tone { logos: cell.align == .None || cell.align == .Left }
+                                if k < spans.len() { inlines.parse_cell(spans[k].slice(table[at..end])) { e => inline(e, mut t, mut cell.text, mut cell.marks, mut b.links) } }
+                                b.cells.push(move cell)
+                            }
+                        }
+                        at = end + 1
+                    }
+                    out.push(move b)
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------- Code
+
+/// Les couleurs de `base16-ocean.dark`, comme dans la version Rust.
+const PURPLE: u32 = 0xb48eadff
+const PLAIN: u32 = 0xc0c5ceff
+
+priv fn built_in(word: str) -> bool {
+    match word {
+        "str" | "bool" | "char" | "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "f32" | "f64" | "int" | "float" | "double" | "void" | "long" | "short" | "unsigned" | "number" | "string" | "boolean" | "any" => true
+        _ => false
+    }
+}
+
+/// `before` est le dernier mot rencontré : après `fn`, un nom est une définition, pas un appel.
+priv fn tint(t: syntax.Tone, word: str, before: str) -> u32 {
+    match t {
+        .Keyword => PURPLE
+        .StringLit => 0xa3be8cff
+        .Comment => 0x65737eff
+        .Number | .Constant => 0xd08770ff
+        .Type => if built_in(word) { PURPLE } else { PLAIN }
+        .Function => if before == "fn" || before == "def" || before == "function" || before == "func" || before == "class" { 0x8fa1b3ff } else { 0x96b5b4ff }
+        .Parameter => 0xbf616aff
+        .Addition => 0xa3be8cff
+        .Deletion => 0xbf616aff
+        .Info => 0x8fa1b3ff
+        _ => PLAIN
+    }
+}
+
+/// Les couleurs d'un bloc de code. Un langage inconnu garde les règles les plus courantes.
+pub fn paint(code: str, lang: str, face: u8 = look.FACE_MENLO) -> Vec<prose.Mark> {
+    let out: Vec<prose.Mark> = []
+    let plain = lang == "" || lang == "text" || lang == "txt" || code.len() > 32000
+    let known = syntax.lang_from_name(lang)
+    let lexer = syntax.start(if known is .Plain && !plain { "generic" } else if plain { "" } else { lang })
+    let spans: Vec<syntax.Span> = []
+    let from: u64 = 0
+    let before = ""
+    // Les champs d'une structure Rust se colorent là où ils sont déclarés.
+    let rust = lang == "rust" || lang == "rs"
+    let declares = false
+    let depth: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(code, from, code.len(), '\n')
+        let line: view str = code[from..end]
+        syntax.lex_line(mut lexer, line, mut spans)
+        let at: u64 = 0
+        for s in spans {
+            let word: view str = line[at..s.end]
+            let ink = if plain { PLAIN } else { tint(s.tone, word, before) }
+            if rust && !(s.tone is .Comment | .StringLit) {
+                if s.tone is .Keyword && (word == "struct" || word == "union") { declares = true; depth = 0 }
+                if declares && depth == 1 && ink == PLAIN && line[s.end..].starts_with(":") && !line[s.end..].starts_with("::") { ink = 0xbf616aff }
+                if declares { for k in 0..word.len() { let c = word.byte(k); if c == '{' { depth += 1 } else if c == '}' { if depth <= 1 { declares = false }; depth = depth.saturating_sub(1) } else if c == ';' && depth == 0 { declares = false } } }
+            }
+            if !(s.tone is .Space) { before = word.to_owned() }
+            at = s.end
+            let n = out.len()
+            if n > 0 && out[n - 1].ink == ink { out[n - 1].to = from + s.end } else { out.push(prose.Mark { to: from + s.end, ink, face }) }
+        }
+        let n = out.len()
+        let last = if end < code.len() { end + 1 } else { end }
+        if n > 0 { out[n - 1].to = last } else if last > 0 { out.push(prose.Mark { to: last, face, ink: PLAIN }) }
+        if end >= code.len() { break }
+        from = end + 1
+    }
+    out
+}
+
+/// Un bloc ```question : la première ligne, puis deux à six choix.
+pub fn question(b: Bloc) -> Option<(str, Vec<str>)> {
+    if !(b.kind is .Code) || b.lang != "question" { return .None }
+    let title = ""
+    let options: Vec<str> = []
+    for line in b.text.lines() {
+        let l = line.trim()
+        if l == "" { continue }
+        if title == "" { title = l; continue }
+        let o = ""
+        if l.starts_with("- ") || l.starts_with("* ") { o = l[2..].trim() } else if l.len() > 2 && (l.byte(1) == '.' || l.byte(1) == ')') { o = l[2..].trim() }
+        o = o.replace("**", "")
+        if o != "" && options.len() < 6 { options.push(o) }
+    }
+    if options.len() < 2 || title.len() >= 400 { return .None }
+    .Some((title, options))
+}
+
+// ----------------------------------------------------------------------------------------- Vue
+
+/// Largeur relative des colonnes : la plus longue ligne de chacune, entre 7 et 46 caractères.
+priv fn shares(b: Bloc, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let sum: f32 = 0.0
+    for c in 0..cols {
+        let most: u64 = 7
+        for r in 0..b.cells.len() / cols { for l in b.cells[r * cols + c].text.lines() { most = std.num.max<u64>(most, std.num.min<u64>(prose.count(l), 46)) } }
+        out.push(most.to_f32())
+        sum += most.to_f32()
+    }
+    for x in mut out { x = x / sum }
+    out
+}
+
+pub struct Look { pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub live: bool = false, pub waiting: bool = false, pub copied: Option<u64> = .None }
+
+priv fn round(v: f32) -> f32 { std.f32.floor(v + 0.5) }
+
+/// Montre un message. `entry` est son rang dans le fil.
+pub fn view(blocs: Vec<Bloc>, entry: u64, o: Look, mut t: toile.Tree) needs { prose.Ruler } {
+    let leading = round((if o.short { 22.0 } else { 23.0 }) * o.scale)
+    for i in 0..blocs.len() {
+        let b = blocs[i]
+        let space: f32 = if i == 0 { 0.0 } else {
+            let p = blocs[i - 1]
+            let (normal, compact): (f32, f32) = if b.kind is .Heading(_) { (17.0, 12.0) } else if p.kind is .Heading(_) { (7.0, 5.0) } else if p.depth > 0 && b.depth > 0 { (3.0, 2.0) } else { (10.0, 8.0) }
+            if o.short { compact } else { normal }
+        }
+        if b.kind is .Rule { t.rect(toile.Box { mt: space, h: 1.0, bg: 0xffffff16 }); continue }
+        let left: f32 = if b.depth > 0 { 3.0 + 18.0 * std.num.min<u64>(b.depth - 1, 5).to_f32() } else { 0.0 }
+        t.row(toile.Box { mt: space, ml: left, align: .Start, rim_l: if b.quoted { 0x48515aff } else { 0 }, rim_w: if b.quoted { 2.0 } else { 1.0 }, pl: if b.quoted { 12.0 } else { 0.0 } }) { mut t =>
+            if b.depth > 0 { bullet(b.bullet, leading, mut t) }
+            t.col(toile.Box { flex: 1.0 }) { mut t =>
+                match b.kind {
+                    .Table(cols) => table(b, cols, o, mut t)
+                    .Code => {
+                        if question(b) is .Some(q) { if !(o.waiting && i + 1 == blocs.len()) { asked(q.0, q.1, entry, leading, mut t) } } else { code(b, entry, i, o, mut t) }
+                    }
+                    .Heading(level) => {
+                        let size = (if level == 1 { 21.0 } else if level == 2 { 19.0 } else if level == 3 { 17.0 } else { 15.0 }) * o.scale
+                        t.prose(b.text, b.marks, b.links, toile.Type { size, line: round(size + 6.0) })
+                    }
+                    _ => t.prose(b.text, b.marks, b.links, toile.Type { size: 14.5 * o.scale, line: leading })
+                }
+            }
+        }
+    }
+}
+
+priv fn bullet(k: Bullet, leading: f32, mut t: toile.Tree) {
+    t.row(toile.Box { min_w: 20.0, pr: 6.0, h: leading, justify: .Center }) { mut t =>
+        match k {
+            .None => {}
+            .Dot => t.rect(toile.Box { w: 4.0, h: 4.0, radius: 2.0, bg: 0xbdbdc3ff })
+            .Number(n) => t.text("$n.", toile.Type { size: 13.0, ink: look.DIM })
+            .Task(done) => t.row(toile.Box { w: 14.0, h: 14.0, radius: 4.0, justify: .Center, rim: if done { 0x69a4b9ff } else { 0x64646aff }, bg: if done { 0x86defc1c } else { 0 } }) { mut t => if done { t.icon(icones.CHECK, 11.0, look.ICE) } }
+        }
+    }
+}
+
+/// Une question déjà réglée : son texte et ses choix, sans boutons.
+priv fn asked(title: str, options: Vec<str>, entry: u64, leading: f32, mut t: toile.Tree) {
+    t.col(toile.Box { id: toile.name("question", entry), gap: 4.0 }) { mut t =>
+        t.text(title, toile.Type { size: 14.5, face: ui.FACE_SEMIBOLD, line: leading, wrap: true })
+        for k in 0..options.len() {
+            t.row(toile.Box { gap: 8.0, align: .Start }) { mut t =>
+                t.text("${k + 1}.", toile.Type { size: 12.0, ink: look.DIM, line: leading })
+                t.text(options[k], toile.Type { size: 14.5, line: leading, wrap: true }, toile.Box { flex: 1.0 })
+            }
+        }
+    }
+}
+
+priv fn table(b: Bloc, cols: u64, o: Look, mut t: toile.Tree) {
+    let part = shares(b, cols)
+    let rows = b.cells.len() / cols
+    let wide = std.num.max<f32>(o.width, cols.to_f32() * 104.0)
+    t.row(toile.Box { radius: 11.0, rim: 0xffffff14, bg: 0x1a1a1bff, clip: true, scroll_x: wide > o.width + 1.0, align: .Start }) { mut t =>
+        t.col(toile.Box { w: wide - 2.0 }) { mut t =>
+            for r in 0..rows {
+                t.row(toile.Box { align: .Stretch, rim_b: if r + 1 < rows { 0xffffff0e } else { 0 }, bg: if r == 0 { 0xffffff07 } else { 0 } }) { mut t =>
+                    for c in 0..cols {
+                        let cell = b.cells[r * cols + c]
+                        let at: f32 = match cell.align { .Right => 1.0, .Center => 0.5, _ => 0.0 }
+                        t.col(toile.Box { w: (wide - 2.0) * part[c], px: 12.0, py: if o.short { 6.0 } else { 8.0 } }) { mut t =>
+                            t.prose(cell.text, cell.marks, b.links, toile.Type { size: 13.5 * o.scale, line: round(20.0 * o.scale), at })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn code(b: Bloc, entry: u64, index: u64, o: Look, mut t: toile.Tree) needs { prose.Ruler } {
+    let copied = o.copied == .Some(index)
+    let size = 13.0 * o.scale
+    let line = round(20.0 * o.scale)
+    // Une ligne trop longue défile avec tout le bloc.
+    let longest = ""
+    for l in b.text.lines() { if l.len() > longest.len() { longest = l.clone() } }
+    let wide = t.keep.width(longest, size, look.FACE_MENLO) + 26.0
+    t.col(toile.Box { radius: 11.0, rim: 0xffffff12, bg: 0x1a1a1bff, clip: true }) { mut t =>
+        t.row(toile.Box { h: if o.short { 30.0 } else { 34.0 }, px: 12.0, gap: 8.0, rim_b: 0xffffff0a, bg: 0xffffff04 }) { mut t =>
+            bouts.small(mut t, marques.language(b.lang), 15.0)
+            t.text(if b.lang == "" { "Code" } else { b.lang }, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
+            t.row(toile.Box { gap: 4.0, group: true }) { mut t =>
+                t.on(.Copy { entry, block: .Some(index) })
+                if copied { t.icon(icones.CHECK, 13.0, look.ICE) } else { t.control(icones.COPY, 13.0, look.DIM) }
+                t.text(if copied { "Copié" } else { "Copier" }, toile.Type { size: 12.0, ink: if copied { look.ICE } else { look.DIM }, hot: look.ICE })
+            }
+        }
+        t.row(toile.Box { scroll_x: true, align: .Start }) { mut t =>
+            t.col(toile.Box { w: std.num.max<f32>(wide, 40.0), px: 12.0, py: if o.short { 8.0 } else { 12.0 } }) { mut t => t.prose(b.text, b.marks, [], toile.Type { size, line }) }
+        }
+    }
+}
+
+test "un message se lit en blocs, avec ses liens et leur logo" {
+    let b = parse("# Titre\n\nVoir [la doc](https://a.fr/x) ou https://b.fr.\n\n- un\n- **deux**\n\n```rust\nfn a() {}\n```\n\n| A | B |\n|---|--:|\n| 1 | 2 |")
+    assert b[0].kind is .Heading(n) && n == 1
+    assert b[1].links == ["https://a.fr/x", "https://b.fr"] && b[1].text == "Voir ${PAD}la doc ou ${PAD}b.fr."
+    assert b[2].bullet == .Dot && b[3].text == "deux" && b[3].marks[0].face == ui.FACE_SEMIBOLD
+    assert b[4].kind is .Code && b[4].marks[0].ink == PURPLE && b[4].lang == "rust"
+    assert b[5].cells.len() == 4 && b[5].cells[3].align == .Right
+}
+
+test "une question a un titre et deux à six choix" {
+    let q = question(Bloc { kind: .Code, lang: "question", text: "Quelle bibliothèque ?\n- Recharts\n- **Chart.js**\n3. SVG" })
+    assert q is .Some(x) && x.0 == "Quelle bibliothèque ?" && x.1 == ["Recharts", "Chart.js", "SVG"]
+    assert question(Bloc { kind: .Code, lang: "question", text: "Seule ?\n- Oui" }) is .None
+}
+
+test "les champs d'une structure Rust ont leur couleur, seulement où ils sont déclarés" {
+    let code = "struct A {\n    titre: String,\n}\nlet a = A { titre: x };"
+    let seen: Vec<str> = []
+    let from: u64 = 0
+    for m in paint(code, "rust") { if m.ink == 0xbf616aff { seen.push(code[from..m.to].clone()) }; from = m.to }
+    assert seen == ["titre"]
+}

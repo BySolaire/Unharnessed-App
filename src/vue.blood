@@ -1,0 +1,143 @@
+/// Peint les formes préparées par `toile` et renvoie chaque geste à la racine. Aucune décision ici.
+namespace vue
+
+priv fn px(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+/// Un paquet de formes dessinées ensemble : d'abord les plaques, puis les mots, puis le reste.
+@derive(Copy) struct Pack { from: u64, to: u64, clip: u32 }
+
+priv fn rank(o: toile.Op) -> u8 { match o.shape { .Plate => if o.shadow > 0 { 2 } else { 0 }, .Word => 1, _ => 2 } }
+
+priv fn hits(o: toile.Op, z: (f32, f32, f32, f32)) -> bool { o.x < z.2 && o.x + o.w > z.0 && o.y < z.3 && o.y + o.h > z.1 }
+
+/// Coupe la liste chaque fois que l'ordre ou le découpage l'exige.
+priv fn packs(b: toile.Brush) -> Vec<Pack> {
+    let out: Vec<Pack> = []
+    // Zone couverte par chaque rang du paquet en cours.
+    let words = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    let rest = words
+    let from: u64 = 0
+    for i in 0..b.ops.len() {
+        let o = b.ops[i]
+        let r = rank(o)
+        let cut = i > from && (o.clip != b.ops[from].clip || (r == 0 && (hits(o, words) || hits(o, rest))) || (r == 1 && hits(o, rest)))
+        if cut {
+            out.push(Pack { from, to: i, clip: b.ops[from].clip })
+            from = i
+            words = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+            rest = words
+        }
+        if r == 0 { continue }
+        let box = if o.shape == .Arc { (o.x - o.radius - 2.0, o.y - o.radius - 2.0, o.x + o.radius + 2.0, o.y + o.radius + 2.0) } else if o.shape == .Line {
+            (std.num.min<f32>(o.x, o.w) - 2.0, std.num.min<f32>(o.y, o.h) - 2.0, std.num.max<f32>(o.x, o.w) + 2.0, std.num.max<f32>(o.y, o.h) + 2.0)
+        } else { (o.x, o.y, o.x + o.w, o.y + o.h) }
+        let z = if r == 1 { words } else { rest }
+        let n = (std.num.min<f32>(z.0, box.0), std.num.min<f32>(z.1, box.1), std.num.max<f32>(z.2, box.2), std.num.max<f32>(z.3, box.3))
+        if r == 1 { words = n } else { rest = n }
+    }
+    if from < b.ops.len() { out.push(Pack { from, to: b.ops.len(), clip: b.ops[from].clip }) }
+    out
+}
+
+pub fn draw(b: toile.Brush, win: u64, mut v: ui.View<desk.Post>) {
+    let root = v.style(ui.Style { bg: if b.gap.w > 0.0 { .None } else { .Some(look.c(look.BG)) } })
+    v.stack("racine", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        let all = packs(b)
+        for n in 0..all.len() { pack(b, all[n], n, mut v) }
+    }
+    v.describe(0, "Unharnessed")
+    v.on_input { move ev => match input(ev) { .Send(m) => .Send(desk.Post { win, m }), .Take => .Take, .Pass => .Pass } }
+}
+
+priv fn pack(b: toile.Brush, p: Pack, n: u64, mut v: ui.View<desk.Post>) {
+    let c = b.clips[p.clip.to_u64()]
+    if c.at.w <= 0.0 || c.at.h <= 0.0 { return }
+    let whole = p.clip == 0
+    let place = v.style(ui.Style { pad: ui.Insets { left: c.at.x, top: c.at.y, right: 0.0, bottom: 0.0 } })
+    v.col_ix(n, ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+        let st = v.style(ui.Style { clip_children: !whole, radius: c.radius })
+        v.stack("z", ui.Box { w: px(c.at.w), h: px(c.at.h), style: st }) { mut v =>
+            let strokes: u64 = 0
+            for i in p.from..p.to {
+                let o = b.ops[i]
+                if o.shape == .Plate && o.shadow == 0 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(o.x - c.at.x, o.y - c.at.y, o.w, o.h), fill: o.fill, radius: o.radius, border_w: o.rim_w, border_color: o.rim })
+                }
+                if o.shape == .Arc || o.shape == .Line { strokes += 1 }
+            }
+            for i in p.from..p.to {
+                let o = b.ops[i]
+                if o.shape != .Word { continue }
+                let word: view str = b.text[o.from.to_u64()..o.to.to_u64()]
+                let mark = ui.PaintText { at: ui.Rect.new(o.x - c.at.x, o.y - c.at.y, o.w + 8.0, o.h), color: o.fill, font: ui.Font { size_pt: o.size, face: o.face, explicit_face: true } }
+                let _ = v.paint_text(word, mark)
+                // La version Rust laisse macOS épaissir les lettres. Deux passages plus légers, l'un
+                // décalé d'un quart de pixel, donnent le même poids sans toucher à la largeur.
+                if o.bold > 0.0 {
+                    let faint = ui.Color { a: o.fill.a * o.bold, ..o.fill }
+                    let _ = v.paint_text(word, ui.PaintText { color: faint, ..mark })
+                    let _ = v.paint_text(word, ui.PaintText { color: faint, at: mark.at.offset(0.13, 0.0), ..mark })
+                }
+            }
+            for i in p.from..p.to {
+                let o = b.ops[i]
+                if !(o.shape == .Image || (o.shape == .Plate && o.shadow > 0)) { continue }
+                if o.shape == .Image && (o.x < c.at.x || o.y < c.at.y) {
+                    // Une image qui commence avant son cadre se cale sur le bord opposé de ce qu'on en voit.
+                    let look_ = v.style(ui.Style { opacity: o.alpha })
+                    let (x, y) = (std.num.max<f32>(o.x - c.at.x, 0.0), std.num.max<f32>(o.y - c.at.y, 0.0))
+                    let seen = ui.Box { w: px(std.num.min<f32>(o.x + o.w - c.at.x, c.at.w) - x), h: px(std.num.min<f32>(o.y + o.h - c.at.y, c.at.h) - y), align: .End, style: v.style(ui.Style { clip_children: true }) }
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+                        if o.x < c.at.x { v.col("c", seen) { mut v => v.image_styled("i", ui.Size { w: o.w, h: o.h }, ui.ImageId { raw: o.image }, look_); v.decorative() } } else { v.row("c", seen) { mut v => v.image_styled("i", ui.Size { w: o.w, h: o.h }, ui.ImageId { raw: o.image }, look_); v.decorative() } }
+                    }
+                    continue
+                }
+                let at = v.style(ui.Style { pad: ui.Insets { left: o.x - c.at.x, top: o.y - c.at.y, right: 0.0, bottom: 0.0 } })
+                v.col_ix(i, ui.Box { w: .Fill, h: .Fill, style: at }) { mut v =>
+                    if o.shape == .Image {
+                        v.image_styled("i", ui.Size { w: o.w, h: o.h }, ui.ImageId { raw: o.image }, v.style(ui.Style { radius: o.radius, opacity: o.alpha }))
+                        v.decorative()
+                    } else {
+                        let deep = o.shadow > 1
+                        let st = v.style(ui.Style { bg: .Some(o.fill), radius: o.radius, border: .Some(o.rim), border_w: o.rim_w, shadow_blur: if deep { 15.0 } else { 6.0 }, shadow_dy: if deep { 10.0 } else { 4.0 }, shadow_alpha: if deep { 0.16 } else { 0.13 } })
+                        v.rect("o", ui.Box { w: px(o.w), h: px(o.h), style: st })
+                        v.decorative()
+                    }
+                }
+            }
+            if strokes > 0 { lines(b, p, c.at, mut v) }
+        }
+    }
+}
+
+priv fn lines(b: toile.Brush, p: Pack, at: ui.Rect, mut v: ui.View<desk.Post>) {
+    v.canvas_static("t", ui.Size { w: at.w, h: at.h }) { mut c =>
+        for i in p.from..p.to {
+            let o = b.ops[i]
+            if o.shape == .Arc {
+                let from = o.w * 6.2831853 - 1.5707963
+                c.arc(ui.canvas.Pt.new(o.x - at.x, o.y - at.y), o.radius, from, from + o.h * 6.2831853, ui.canvas.StrokeStyle { width: o.rim_w, ink: o.fill })
+            }
+            if o.shape == .Line {
+                c.line(ui.canvas.Pt.new(o.x - at.x, o.y - at.y), ui.canvas.Pt.new(o.w - at.x, o.h - at.y), ui.canvas.StrokeStyle { width: o.rim_w, ink: o.fill, caps: ui.CAP_ROUND })
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn input(ev: ui.InputEvent) -> ui.Reply<desk.Msg> {
+    match ev.kind {
+        .Move => .Send(.Moved { x: ev.x, y: ev.y })
+        .Down { button, clicks } => .Send(.Pressed { x: ev.x, y: ev.y, right: button is .Right, clicks, mods: ev.mods })
+        .Up { .. } => .Send(.Released { x: ev.x, y: ev.y })
+        .Leave => .Send(.Left)
+        .Wheel { dx, dy, .. } => .Send(.Wheeled { dx, dy })
+        .Key { key, .. } => .Send(.Key { key, mods: ev.mods })
+        .Text { text } => .Send(.Typed(text.clone()))
+        .Composing { text, .. } => .Send(.Marked(text.clone()))
+        .Focus => .Send(.Focused(true))
+        .Blur => .Send(.Focused(false))
+        _ => .Pass
+    }
+}

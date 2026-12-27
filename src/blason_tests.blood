@@ -1,0 +1,75 @@
+/// Ce qui passe pour un logo, où on le cherche, et comment il se redessine.
+namespace blason
+
+test "un logo se reconnaît à son nom, jamais celui d'un autre" {
+    let own = words("playjelly-1440p")
+    assert words("AppIcon-512@2x") == ["app", "icon", "512", "2", "x"] && own == ["playjelly", "1440", "p"] && words("Icône") == ["icone"]
+    for no in ["logout.svg", "logo-google.svg", "apple-logo.svg", "logo-2.png", "icon-x.svg", "x.svg", "splash-icon.png", "preview-logo-768.png", "android-icon-foreground.png", "vite.svg", "logo.txt", "logo"] { assert rank(no, false, own) is .None }
+    // Du plus sûr au moins sûr.
+    let last: u64 = 0
+    for yes in ["icon-1024.png", "logo.png", "AppIcon-128.png", "Icône.svg", "Playjelly_Logo.svg", "app.ico", "favicon.png", "favicon.svg", "apple-touch-icon.png", "android-chrome-512x512.png", "favicon-16.png"] {
+        let .Some(r) = rank(yes, false, own) else { assert false; return }
+        assert r >= last
+        last = r
+    }
+    assert rank("icon@2x.png", false, []) == rank("icon.png", false, []) && rank("1024.png", true, []) is .Some(_) && rank("1024.png", false, []) is .None && rank("App.icns", false, []) is .Some(_) && rank("Autre.icns", false, []) is .None
+}
+
+/// Les fichiers proposés dans l'ordre, quand aucun ne convient.
+priv fn trail(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    search(root, "/h") { path => out.push(path.clone()); false }
+    out
+}
+
+test "la recherche part du plus près, et n'entre ni chez les autres ni dans un dossier personnel" {
+    provide { std.sys.MemFs } {
+        for p in [
+            "/p/LISEZMOI.md", "/p/src/ui/icon.svg", "/p/public/favicon.ico", "/p/public/logo.svg", "/p/vscode/media/icon.png", "/p/ios/P/Assets.xcassets/AppIcon.appiconset/1024.png"
+            "/p/node_modules/a/icon.png", "/p/.cache/icon.png", "/p/voisin/.git/HEAD", "/p/voisin/logo.png", "/p/a/b/c/logo.png"
+            "/h/icon.png", "/h/Documents/logo.png", "/r/un/logo.png", "/r/deux/logo.png", "/s/un/logo.png", "/s/public/logo.png", "/t/.git/HEAD", "/t/un/logo.png",
+        ] {
+            std.sys.Fs.make_dir_all(std.path.parent(p)?)?
+            std.sys.write_text(p, "")?
+        }
+        assert trail("/p") == ["/p/public/logo.svg", "/p/public/favicon.ico", "/p/ios/P/Assets.xcassets/AppIcon.appiconset/1024.png", "/p/vscode/media/icon.png", "/p/src/ui/icon.svg"]
+        // Un dossier qui ne fait que ranger des projets ne prend le logo d'aucun d'eux.
+        assert trail("/r").len() == 0 && trail("/s") == ["/s/public/logo.png"] && trail("/t") == ["/t/un/logo.png"]
+        assert trail("/h") == ["/h/icon.png"] && trail("/absent").len() == 0
+    }
+}
+
+/// Un dessin de 16 pixels de côté : `ink` là où `on` le dit, rien ailleurs.
+priv fn drawn(ink: [u8; 3], on: (u64, u64) -> bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..16u64 { for x in 0..16u64 { let a: u8 = if on(x, y) { 255 } else { 0 }; for c in ink { out.push(c) }; out.push(a) } }
+    out
+}
+priv fn at(i: image.Image, x: u64, y: u64) -> [u8; 4] { let k = (y * SIDE + x) * 4; [i.pixels[k], i.pixels[k + 1], i.pixels[k + 2], i.pixels[k + 3]] }
+
+test "chaque projet retrouve sa copie, et celui qui n'en a plus reprend son dossier" {
+    provide { std.sys.MemFs } {
+        let d = desk.Desk.new()
+        d.dir = "/e"
+        std.sys.Fs.make_dir_all("/e/logos")?
+        for (path, stamp) in [("/a", 1u64), ("/b", 2)] { std.sys.write_text("/e/logos/${toile.name(path)}-$stamp.png", "")? }
+        found(mut d, ["/a", "/b", "/c"])
+        assert d.logos.len() == 2 && d.logos.lookup(toile.name("/b")) == .Some("${toile.name("/b")}-2.png")
+        std.sys.Fs.remove("/e/logos/${toile.name("/a")}-1.png")?
+        found(mut d, ["/a"])
+        assert d.logos.lookup(toile.name("/a")) is .None && d.logos.len() == 1
+    }
+}
+
+test "un logo se recadre, un carré plein s'arrondit, un dessin sombre prend une plaque claire" {
+    // Un petit carré au milieu du vide remplit toute la copie.
+    let .Some(tile) = crop(drawn([10, 20, 30]) { x, y => x >= 4 && x < 10 && y >= 6 && y < 12 }, 16) else { assert false; return }
+    assert tile.w == 64 && at(tile, 32, 32) == [10, 20, 30, 255] && at(tile, 32, 0)[3] == 255 && at(tile, 0, 0)[3] == 0
+    // Une croix : rien derrière elle si elle est claire, une plaque si elle est noire.
+    let .Some(clear) = crop(drawn([240, 240, 240]) { x, y => x == 8 || y == 8 }, 16) else { assert false; return }
+    assert at(clear, 12, 12)[3] == 0 && at(clear, 34, 34) == [240, 240, 240, 255]
+    let .Some(dim) = crop(drawn([0, 0, 0]) { x, y => x == 8 || y == 8 }, 16) else { assert false; return }
+    assert at(dim, 14, 14) == [0xf4, 0xf4, 0xf4, 255] && at(dim, 33, 33)[0] < 60 && at(dim, 0, 0)[3] == 0
+    // Ni un mot tout en longueur, ni une image vide.
+    assert crop(drawn([240, 240, 240]) { _x, y => y == 8 }, 16) is .None && crop(drawn([0, 0, 0]) { _x, _y => false }, 16) is .None
+}

@@ -1,0 +1,722 @@
+/// Ce qui reste des abonnements connectés. Le CLI ne le dit pas : c'est le seul endroit où
+/// l'application lit ses jetons d'accès. Chacun ne part que chez son fournisseur, et n'est jamais
+/// renouvelé, gardé ni montré. Seul le rythme est calculé ici.
+namespace quotas
+
+const CLAUDE: u64 = 0
+const CHATGPT: u64 = 1
+const GEMINI: u64 = 2
+const GROK: u64 = 3
+pub const KNOWN: [str; 4] = ["anthropic", "openai-codex", "google-antigravity", "xai"]
+const NAMES: [str; 4] = ["Claude", "ChatGPT", "google-antigravity", "Grok"]
+/// Secondes entre deux lectures : d'ordinaire, après un tour, à la demande.
+const CALM: u64 = 300
+const TURN: u64 = 60
+const ASKED: u64 = 10
+const PLAN: u64 = 21600
+const WEEK: u64 = 604800
+
+/// Un compte connu du CLI, sans aucun de ses secrets.
+pub struct Account { pub id: str, pub browser: bool = false, pub connected: bool = false, pub warning: str = "" }
+
+/// Une limite, sur une période. `model` est vide quand elle vaut pour tous les modèles.
+pub struct Part { pub period: str, pub model: str = "", pub left: f32, pub resets: u64 = 0, pub length: u64 = 0 }
+
+@derive(Copy, Eq) pub enum Trouble { None, Absent, Expired, Closed, Busy, Unreadable }
+pub fn Trouble.text(t: Trouble) -> str {
+    match t {
+        .Expired => "Quota lisible après le prochain message envoyé à ce compte.", .Closed => "Quota non communiqué : Google le réserve à ses propres apps."
+        .Busy => "Trop de demandes au fournisseur · nouvel essai dans quelques minutes.", .Unreadable => "Quota illisible pour le moment.", _ => ""
+    }
+}
+
+pub struct Reset { pub id: str, pub expires: u64 }
+@derive(Copy, Eq) pub enum Redeem { None, Sending, Done, Nothing, Gone, Unsure }
+priv fn Redeem.text(r: Redeem) -> str {
+    match r {
+        .Sending => "Envoi à ChatGPT…", .Done => "Limites réinitialisées.", .Nothing => "Rien à réinitialiser pour le moment.", .Gone => "Cette réinitialisation n’est plus disponible."
+        .Unsure => "Pas de confirmation de ChatGPT. Vérifie le quota avant de réessayer.", .None => ""
+    }
+}
+
+pub struct State {
+    pub parts: Vec<Part> = [], pub plan: str = "", planned: u64 = 0, pub resets: Vec<Reset> = [], pub redeem: Redeem = .None
+    /// Quand les chiffres ont été lus, essayés, et pas avant quand les relire.
+    pub read: u64 = 0, tried: u64 = 0, next: u64 = 0, busy: bool = false, pub trouble: Trouble = .None
+}
+
+/// Les quatre comptes, et la carte qui s'ouvre sous le pointeur.
+pub struct Board {
+    pub all: Vec<State> = [State {}, State {}, State {}, State {}]
+    /// Change avec les comptes : une réponse sur l'ancien est ignorée.
+    pub round: u64 = 0
+    pub open: Option<u64> = .None
+    goal: Option<u64> = .None
+    pub due: u64 = 0
+    pub brief: bool = false
+    slow: bool = false
+    ask: Option<u64> = .None
+    day: Option<u64> = .None
+    pub seen: Vec<str> = []
+    pub sent: Vec<str> = []
+    checked: u64 = 0
+    pub tally: Vec<compte.Tally> = []
+    tallied: u64 = 0
+    /// Une demande sans réponse claire garde son nom : elle ne peut pas servir deux fois.
+    credit: str = ""
+    name: str = ""
+    /// Réinitialisations annoncées, avant que leur liste n'arrive.
+    count: u64 = 0
+}
+
+pub enum Act { More, Reset(Option<u64>), Use(str), Day(u64), Top(u64) }
+
+// ----------------------------------------------------------------------------------------- Comptes
+
+/// Toute réponse sur les fournisseurs passe par ici.
+pub fn learn(mut d: desk.Desk, items: Vec<reglages.Item>) {
+    d.accounts.clear()
+    for v in items { d.accounts.push(Account { id: v.id.clone(), browser: v.browser, connected: v.on, warning: v.warning.clone() }) }
+    d.accounts_known = true
+}
+/// La même réponse, quand le CLI est interrogé à part.
+pub fn heard(mut d: desk.Desk, body: std.json.Value) { if reglages.read("providers/list", body) is .Some(g) { learn(mut d, g.items) } }
+/// Un modèle que personne ne peut utiliser ici.
+pub fn useless(d: desk.Desk, c: chat.Chat) -> bool { !c.shared() && usable(d, c.value("model")) == .Some(false) }
+pub fn missing(d: desk.Desk) -> bool { d.accounts_known && d.accounts.len() > 0 && !d.accounts.any({ a => a.connected }) }
+
+priv fn pair(model: str) -> Option<(str, str)> { let p = std.json.decode<Vec<str>>(model) ?? []; if p.len() == 2 { .Some((p[0].clone(), p[1].clone())) } else { .None } }
+priv fn rank(id: str) -> Option<u64> { for k in 0..KNOWN.len() { if KNOWN[k] == id { return .Some(k) } }; .None }
+
+/// Le modèle a-t-il un compte ? Rien quand on ne le sait pas : ne jamais gêner dans le doute.
+pub fn usable(d: desk.Desk, model: str) -> Option<bool> {
+    let p = pair(model)?
+    if !d.accounts_known { return .None }
+    let seen = false
+    for a in d.accounts { if a.id == p.0 { seen = true; if a.connected { return .Some(true) } } }
+    if seen { .Some(false) } else { .None }
+}
+
+// ------------------------------------------------------------------------------------------ Calculs
+
+pub fn Part.over(p: Part, now: u64) -> bool { p.resets > 0 && p.resets <= now }
+/// Arrondi vers le bas : ne jamais promettre plus qu'il n'y a.
+pub fn Part.share(p: Part) -> str { if p.left > 0.0 && p.left < 1.0 { "< 1 %" } else { "${p.left.to_u64()} %" } }
+pub fn Part.tone(p: Part) -> u32 { if p.left < 15.0 { 0xf07a7aff } else if p.left < 50.0 { 0xf5b82eff } else { 0x22c58bff } }
+priv fn Part.ink(p: Part, usual: u32) -> u32 { if p.left < 15.0 { 0xf2a55cff } else { usual } }
+priv fn Part.covers(p: Part, model: str) -> bool { p.model == "" || model.lower().contains(p.model.lower().replace(" ", "-")) }
+priv fn Part.subject(p: Part) -> str { if p.model != "" { "limite ${p.model}" } else if p.period == "Semaine" { "limite de la semaine" } else if p.period == "Mois" { "limite du mois" } else { "limite ${p.period}" } }
+
+/// Ce qu'un usage régulier laisserait, et quand la limite sera vide à ce rythme si c'est bien avant
+/// son retour. Rien au tout début d'une période.
+priv fn Part.pace(p: Part, now: u64) -> Option<(f32, u64)> {
+    if p.length == 0 || p.resets <= now || p.resets - now > p.length { return .None }
+    let ahead = p.resets - now
+    let gone = p.length - ahead
+    if gone * 100 < p.length * 3 { return .None }
+    let used = std.num.max<f64>((100.0 - p.left).to_f64(), 0.001)
+    let last = p.left.to_f64() * gone.to_f64() / used
+    let even = (ahead.to_f64() / p.length.to_f64() * 100.0).to_f32()
+    .Some((even, if last < ahead.to_f64() && even - p.left >= 3.0 { now + last.to_u64() } else { 0 }))
+}
+priv fn Part.short(p: Part, now: u64) -> bool { !p.over(now) && (p.left <= 0.0 || (p.left <= 25.0 && p.pace(now) is .Some(q) && q.1 > 0)) }
+
+/// Les limites générales, la plus longue période d'abord.
+pub fn State.rings(s: State) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for k in 0..s.parts.len() { if s.parts[k].model == "" { ids.push(k) } }
+    ids.sort_by { a, b => s.parts[b].length.cmp(s.parts[a].length) }
+    ids.truncate(2)
+    ids
+}
+
+/// « 6 j 21 h », « 3 h 05 », « 12 min ».
+priv fn wait(s: u64) -> str {
+    let (d, h, m) = (s / 86400, s / 3600 % 24, s / 60 % 60)
+    if d == 0 && h == 0 { "${std.num.max<u64>(m, 1)} min" } else if d == 0 { "$h h ${if m < 10 { "0" } else { "" }}$m" } else if h == 0 { "$d j" } else { "$d j $h h" }
+}
+/// Une heure pour aujourd'hui ; plus loin, ce serait trop précis.
+priv fn around(at: u64, now: u64, zone: i64) -> str {
+    let text = chat.clock(at, now, zone)
+    let parts = text.split(" à ")
+    if parts.len() < 2 { "vers $text" } else if at > now + 43200 { "le ${parts[0]}" } else { "vers ${parts[1]}" }
+}
+priv fn capital(t: str) -> str { if t == "" { t.clone() } else { let n: u64 = 1; while n < t.len() && !ui.utf8_is_lead(t.byte(n)) { n += 1 }; "${t[..n].upper()}${t[n..]}" } }
+
+/// Toute la carte en une phrase, et si quelque chose ne va pas.
+priv fn verdict(s: State, now: u64, zone: i64) -> Option<(str, bool)> {
+    let any = false
+    let first: Option<(u64, u64)> = .None
+    let least: Option<f32> = .None
+    for k in 0..s.parts.len() {
+        let p: view Part = s.parts[k]
+        if p.over(now) { continue }
+        any = true
+        if p.left <= 0.0 { return .Some((capital("${p.subject()} épuisée${if p.resets > 0 { " · retour dans ${wait(p.resets - now)}" } else { "" }}"), true)) }
+        let .Some(q) = p.pace(now) else { continue }
+        if q.1 > 0 && (first is .None || (first is .Some(f) && q.1 < f.0)) { first = .Some((q.1, k)) }
+        least = .Some(std.num.min<f32>(least ?? 1000.0, p.left - q.0))
+    }
+    if first is .Some(f) { return .Some((capital("à ce rythme, ${s.parts[f.1].subject()} épuisée ${around(f.0, now, zone)}"), true)) }
+    if !any { return .None }
+    .Some((if least is .Some(n) { if n >= 10.0 { "Tu es large jusqu’au retour" } else { "Ça tient jusqu’au retour" } } else { "La période vient de commencer" }, false))
+}
+
+/// Ce qui mérite d'être dit, avec une clé qui ne change pas de toute la période.
+priv struct Alert { key: str, until: u64, text: str }
+priv fn Part.alert(p: Part, id: str, now: u64, zone: i64) -> Option<Alert> {
+    if p.resets == 0 || !p.short(now) { return .None }
+    let what = p.subject()
+    let out = if p.pace(now) is .Some(q) { q.1 } else { 0 }
+    .Some(Alert { key: "$id|$what|${(p.resets + 1800) / 3600}", until: p.resets, text: if p.left > 0.0 && out > 0 { "à ce rythme, $what épuisée ${around(out, now, zone)}" } else { "$what épuisée · retour dans ${wait(p.resets - now)}" } })
+}
+priv fn alerts(id: str, s: State, now: u64, zone: i64) -> Vec<Alert> {
+    let out: Vec<Alert> = []
+    // De vieux chiffres peuvent décrire une journée finie.
+    if now < s.read + 3600 { for p in s.parts { if p.alert(id, now, zone) is .Some(a) { out.push(a.clone()) } } }
+    for r in s.resets { if r.expires > now && r.expires < now + 86400 { out.push(Alert { key: "reset|${r.id}", until: r.expires, text: "une réinitialisation offerte expire dans ${wait(r.expires - now)}" }) } }
+    out
+}
+
+/// Le compte du fil va manquer : clé, compte et phrase.
+pub fn low(d: desk.Desk, c: chat.Chat) -> Option<(str, str, str)> {
+    if !d.alerts { return .None }
+    let p = pair(c.value("model"))?
+    let k = rank(p.0)?
+    let s: view State = d.board.all[k]
+    if d.clock > s.read + 3600 { return .None }
+    let best: Option<Alert> = .None
+    for x in s.parts { if x.covers(p.1) && x.alert(p.0, d.clock, d.zone) is .Some(a) { if best is .None || (best is .Some(b) && a.until > b.until) { best = .Some(a.clone()) } } }
+    let a = best?
+    if c.quiet == a.key { .None } else { .Some((a.key.clone(), NAMES[k].clone(), capital(a.text))) }
+}
+
+/// Un modèle d'un autre compte, s'il a vraiment de la place.
+pub fn relay(d: desk.Desk, c: chat.Chat) -> Option<(str, str)> {
+    if !c.ready() || c.shared() { return .None }
+    let from = pair(c.value("model"))?.0
+    let now = d.clock
+    let best: Option<(u64, f32)> = .None
+    for k in 0..KNOWN.len() {
+        let s: view State = d.board.all[k]
+        if KNOWN[k] == from || s.trouble != .None || s.parts.len() == 0 { continue }
+        let left: f32 = 100.0
+        let tight = false
+        for r in s.rings() { let p: view Part = s.parts[r]; if p.short(now) { tight = true }; if !p.over(now) { left = std.num.min<f32>(left, p.left) } }
+        if tight || left < 30.0 { continue }
+        if best is .None || (best is .Some(b) && left > b.1) { best = .Some((k, left)) }
+    }
+    let k = best?.0
+    let found: Option<modeles.Model> = .None
+    for m in modeles.sort(d.library) {
+        let .Some(p) = pair(m.id) else { continue }
+        if p.0 != KNOWN[k] || d.board.all[k].parts.any({ x => x.model != "" && x.short(now) && x.covers(p.1) }) { continue }
+        if m.favorite { return .Some((m.id.clone(), m.name.clone())) }
+        if found is .None { found = .Some(m.clone()) }
+    }
+    let m = found?
+    .Some((m.id.clone(), m.name.clone()))
+}
+
+// ------------------------------------------------------------------------------------------ Lecture
+
+priv fn sooner(mut s: State, wait: u64) { if s.trouble != .Busy { s.next = std.num.min<u64>(s.next, s.tried + wait) } }
+pub fn refresh(mut d: desk.Desk) { for s in mut d.board.all { sooner(mut s, ASKED) } }
+/// Un tour vient d'utiliser ce compte.
+pub fn spent(mut d: desk.Desk, model: str) { if pair(model) is .Some(p) && rank(p.0) is .Some(k) { sooner(mut d.board.all[k], TURN) } }
+/// Un compte a été ajouté, remplacé ou retiré.
+pub fn forget(mut d: desk.Desk) { d.board.round += 1; d.board.all = [State {}, State {}, State {}, State {}] }
+
+/// Rien d'étrange entre les guillemets du réglage de `curl`.
+priv fn plain(s: str) -> bool { if s == "" { return false }; for i in 0..s.len() { let b = s.byte(i); if b <= 32 || b > 126 || b == '"' || b == '\\' { return false } }; true }
+
+/// Ce qu'il faut pour que le fournisseur réponde, en réglages de `curl`.
+priv fn headers(d: desk.Desk, k: u64) -> Result<str, Trouble> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("${d.home}/.unharnessed/auth.json") ?? "") catch { std.json.Bad { .. } => return .Err(.Absent) }
+    let .Some(e) = v.get_view(KNOWN[k]) else { return .Err(.Absent) }
+    if acp.text_at(e, ["type"]) != "oauth" { return .Err(.Absent) }
+    if k == GEMINI { return .Err(.Closed) }
+    let token = acp.text_at(e, ["access"])
+    if !plain(token) { return .Err(.Unreadable) }
+    if acp.number_at(e, ["expires"]) is .Some(t) && t / 1000 <= d.clock { return .Err(.Expired) }
+    let out = "header = \"Authorization: Bearer $token\"\n"
+    if k == CLAUDE { out.push("header = \"anthropic-beta: oauth-2025-04-20\"\n") }
+    let account = acp.text_at(e, ["accountId"])
+    if k == CHATGPT && plain(account) { out.push("header = \"chatgpt-account-id: $account\"\n") }
+    .Ok(out)
+}
+
+/// Sous le nom de l'application, sans suivre aucune redirection : le jeton ne part pas ailleurs. Il
+/// passe par l'entrée, car tout programme peut lire les arguments d'un autre.
+priv fn ask(mut d: desk.Desk, k: u64, urls: Vec<str>, config: str, step: u8) needs { desk.World } {
+    let args: Vec<str> = ["-q", "-s", "--proto", "=https", "--max-time", "20", "-A", "Unharnessed-Blood", "-w", "\\n%{http_code}\u{1}"]
+    for u in urls { args.push("--url"); args.push(u.clone()) }
+    args.push("-K")
+    args.push("-")
+    taches.start(mut d, .Quota { who: k, round: d.board.round, step }, "/usr/bin/curl", args, "/", config)
+}
+
+/// Lit un compte si son heure est venue.
+priv fn want(mut d: desk.Desk, k: u64) needs { desk.World } {
+    if d.board.all[k].busy || d.clock < d.board.all[k].next { return }
+    match headers(d, k) {
+        .Err(t) => settle(mut d, k, .Err(t))
+        .Ok(config) => {
+            d.board.all[k].busy = true
+            let plan = d.board.all[k].plan == "" || d.clock > d.board.all[k].planned + PLAN
+            let urls: Vec<str> = if k == CLAUDE { ["https://api.anthropic.com/api/oauth/usage"] } else if k == CHATGPT { ["https://chatgpt.com/backend-api/wham/usage"] } else { ["https://cli-chat-proxy.grok.com/v1/billing?format=credits"] }
+            if plan && k == CLAUDE { urls.push("https://api.anthropic.com/api/oauth/profile") }
+            if plan && k == GROK { urls.push("https://cli-chat-proxy.grok.com/v1/user?include=subscription") }
+            ask(mut d, k, urls, config, 0)
+        }
+    }
+}
+
+priv fn settle(mut d: desk.Desk, k: u64, got: Result<(Vec<Part>, str, Vec<Reset>), Trouble>) {
+    let now = d.clock
+    d.board.all[k].busy = false
+    d.board.all[k].tried = now
+    d.board.all[k].next = now + (if got is .Err(.Expired) { ASKED } else { CALM })
+    match got {
+        .Ok(r) => {
+            d.board.all[k].parts = r.0.clone()
+            d.board.all[k].resets = r.2.clone()
+            if r.1 != "" { d.board.all[k].plan = r.1.clone(); d.board.all[k].planned = now }
+            d.board.all[k].read = now
+            d.board.all[k].trouble = .None
+        }
+        .Err(t) => { if t == .Absent { d.board.all[k].parts.clear(); d.board.all[k].resets.clear() }; d.board.all[k].trouble = t }
+    }
+}
+
+/// Une réponse de `curl` : le corps, puis le code HTTP.
+priv fn answer(text: str) -> Result<std.json.Value, Trouble> {
+    let cut = std.text.rfind(text, "\n") catch { NotFound {} => return .Err(.Unreadable) }
+    match text[cut + 1..] {
+        "200" => .Ok(std.json.Value.parse(text[..cut]) catch { std.json.Bad { .. } => return .Err(.Unreadable) })
+        "401" => .Err(.Expired)
+        "429" => .Err(.Busy)
+        _ => .Err(.Unreadable)
+    }
+}
+
+pub fn answered(mut d: desk.Desk, k: u64, round: u64, step: u8, out: str) needs { desk.World } {
+    if round != d.board.round { return }
+    let parts = out.split("\u{1}")
+    let first = answer(parts[0])
+    if step == 2 {
+        // Une réinitialisation vient d'être demandée.
+        let r: Redeem = match first { .Ok(v) => match acp.text_at(v, ["code"]) { "reset" | "already_redeemed" => .Done, "nothing_to_reset" => .Nothing, "no_credit" => .Gone, _ => .Unsure }, .Err(_) => .Unsure }
+        if r != .Unsure { d.board.name = "" }
+        d.board.all[CHATGPT].redeem = r
+        d.board.all[CHATGPT].next = 0
+        return
+    }
+    if step == 1 {
+        let v: std.json.Value = match first { .Ok(x) => x.clone(), .Err(_) => std.json.Value.Null }
+        d.board.all[k].resets = resets(v, d.board.count, d.clock)
+        return
+    }
+    match first {
+        .Err(t) => settle(mut d, k, .Err(t))
+        .Ok(v) => {
+            let list = if k == CLAUDE { claude(v) } else if k == CHATGPT { chatgpt(v) } else { grok(v) }
+            if list.len() == 0 { settle(mut d, k, .Err(.Unreadable)); return }
+            let plan = if k == CHATGPT { title(acp.text_at(v, ["plan_type"])) } else { "" }
+            if parts.len() > 2 && answer(parts[1]) is .Ok(p) { plan = if k == CLAUDE { claude_plan(p) } else { title(acp.text_at(p, ["subscriptionTier"])) } }
+            settle(mut d, k, .Ok((list, plan, [])))
+            let count = acp.number_at(v, ["rate_limit_reset_credits", "available_count"]) ?? 0
+            if k == CHATGPT && count > 0 && headers(d, k) is .Ok(config) { d.board.count = count; ask(mut d, k, [RESETS], config, 1) }
+        }
+    }
+}
+
+const RESETS: str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+
+/// Utilise une réinitialisation, pour de bon. Seulement après le second clic.
+priv fn redeem(mut d: desk.Desk, credit: str) needs { desk.World } {
+    if d.board.all[CHATGPT].redeem == .Sending { return }
+    let .Ok(config) = headers(d, CHATGPT) else { d.board.all[CHATGPT].redeem = .Unsure; return }
+    if d.board.credit != credit || d.board.name == "" { d.board.credit = credit.clone(); d.board.name = uuid(d.now ^ d.started) }
+    let body = "{\"redeem_request_id\":\"${d.board.name}\"${if credit != "" { ",\"credit_id\":${acp.quote(credit)}" } else { "" }}}"
+    d.board.all[CHATGPT].redeem = .Sending
+    ask(mut d, CHATGPT, ["$RESETS/consume"], "${config}header = \"Content-Type: application/json\"\ndata = \"${body.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n", 2)
+}
+priv fn uuid(seed: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..32u64 { if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }; let n = if i == 12 { 4 } else if i == 16 { 8 + r.below(4) } else { r.below(16) }; out.push(hex[n..n + 1]) }
+    out
+}
+
+priv fn date(v: std.json.Value, path: [str]) -> u64 { let t = acp.text_at(v, path); if t.ends_with("Z") || t.ends_with("+00:00") { pastille.iso(t) ?? 0 } else { 0 } }
+priv fn float(v: std.json.Value, path: [str]) -> Option<f64> { if acp.dig(v, path) is .Some(x) { x.as_f64() } else { .None } }
+priv fn left(used: f64) -> f32 { std.num.clamp<f64>(100.0 - used, 0.0, 100.0).to_f32() }
+priv fn span(s: u64) -> str { let d = s / 86400; if d == 7 { "Semaine" } else if d >= 28 && d <= 31 { "Mois" } else if d > 0 { "$d j" } else if s >= 3600 { "${s / 3600} h" } else { "${s / 60} min" } }
+
+/// « prolite », « GrokPro », « plus » : une formule, telle que le fournisseur l'écrit.
+priv fn title(raw: str) -> str {
+    let r = if raw == "prolite" { "pro_lite" } else { raw.clone() }
+    let out = ""
+    for i in 0..std.num.min<u64>(r.len(), 32) {
+        let b = r.byte(i)
+        let fresh = out == "" || out.ends_with(" ")
+        let low = b >= 'a' && b <= 'z'
+        let high = b >= 'A' && b <= 'Z'
+        if (b == '_' || b == '-' || b == ' ') { if !fresh { out.push(" ") }; continue }
+        if !(low || high || (b >= '0' && b <= '9')) { continue }
+        if fresh { out.push(r[i..i + 1].upper()) } else { if high { out.push(" ") }; out.push(r[i..i + 1]) }
+    }
+    out.trim()
+}
+/// Seule la formule est gardée : la même réponse contient un nom et une adresse.
+priv fn claude_plan(v: std.json.Value) -> str {
+    let tier = acp.text_at(v, ["organization", "rate_limit_tier"])
+    if tier.starts_with("default_claude_max_") { return title("max_${tier[19..]}") }
+    let kind = acp.text_at(v, ["organization", "organization_type"])
+    if kind.starts_with("claude_") { title(kind[7..]) } else { "" }
+}
+priv fn claude(v: std.json.Value) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if v.get_view("limits") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(l) = list.at_view(i) else { continue }
+            let group = acp.text_at(l, ["group"])
+            if group != "session" && group != "weekly" { continue }
+            let precise = float(l, ["percent_precise"])
+            let .Some(used) = if precise is .Some(_) { precise } else { float(l, ["percent"]) } else { continue }
+            let model = ""
+            // Une limite sur quelque chose d'inconnu n'est pas la limite générale.
+            if l.get_view("scope") is .Some(s) && !s.is_null() { model = acp.text_at(s, ["model", "display_name"]); if model == "" { continue } }
+            out.push(Part { period: if group == "session" { "5 h" } else { "Semaine" }, model, left: left(used), resets: date(l, ["resets_at"]), length: if group == "session" { 18000 } else { WEEK } })
+        }
+    }
+    if out.len() > 0 { return out }
+    for (key, period, length) in [("five_hour", "5 h", 18000u64), ("seven_day", "Semaine", WEEK)] { if float(v, [key.clone(), "utilization"]) is .Some(used) { out.push(Part { period: period.clone(), left: left(used), resets: date(v, [key.clone(), "resets_at"]), length }) } }
+    out
+}
+priv fn windows(limit: std.json.Value, model: str, mut out: Vec<Part>) {
+    for key in ["primary_window", "secondary_window"] {
+        let .Some(w) = limit.get_view(key) else { continue }
+        if float(w, ["used_percent"]) is .Some(used) && acp.number_at(w, ["limit_window_seconds"]) is .Some(time) { out.push(Part { period: span(time), model: model.clone(), left: left(used), resets: acp.number_at(w, ["reset_at"]) ?? 0, length: time }) }
+    }
+}
+priv fn chatgpt(v: std.json.Value) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if v.get_view("rate_limit") is .Some(l) { windows(l, "", mut out) }
+    if v.get_view("additional_rate_limits") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("rate_limit") is .Some(l) { let name = acp.text_at(x, ["limit_name"]); if name != "" { windows(l, name, mut out) } } } }
+    out
+}
+priv fn grok(v: std.json.Value) -> Vec<Part> {
+    let .Some(used) = float(v, ["config", "creditUsagePercent"]) else { return [] }
+    let kind = acp.text_at(v, ["config", "currentPeriod", "type"])
+    let (a, b) = (date(v, ["config", "currentPeriod", "start"]), date(v, ["config", "currentPeriod", "end"]))
+    [Part { period: if kind == "USAGE_PERIOD_TYPE_WEEKLY" { "Semaine" } else if kind == "USAGE_PERIOD_TYPE_MONTHLY" { "Mois" } else { "Période" }, left: left(used), resets: b, length: if a > 0 && b > a { b - a } else { 0 } }]
+}
+/// La prochaine à expirer d'abord. La liste peut manquer : le nombre suffit.
+priv fn resets(v: std.json.Value, count: u64, now: u64) -> Vec<Reset> {
+    let out: Vec<Reset> = []
+    if v.get_view("credits") is .Some(list) && !list.is_null() {
+        for i in 0..list.len() { if list.at_view(i) is .Some(c) { let e = date(c, ["expires_at"]); if acp.text_at(c, ["status"]) == "available" && (e == 0 || e > now) { out.push(Reset { id: acp.text_at(c, ["id"]), expires: e }) } } }
+        out.sort_by { a, b => (if a.expires == 0 { 0xffffffffffu64 } else { a.expires }).cmp(if b.expires == 0 { 0xffffffffffu64 } else { b.expires }) }
+    } else { out.push(Reset { id: "", expires: 0 }) }
+    out.truncate(count)
+    out
+}
+
+// -------------------------------------------------------------------------------------- À chaque tic
+
+/// Devant, tous les comptes ; derrière d'autres applications, seulement ceux des agents au travail.
+pub fn watch(mut d: desk.Desk) needs { desk.World } {
+    if !d.free || d.tour is .Some(_) { return }
+    if d.info.focused { for k in 0..KNOWN.len() { want(mut d, k) } } else {
+        for i in 0..d.chats.len() { if d.chats[i].busy() && pair(d.chats[i].value("model")) is .Some(p) && rank(p.0) is .Some(k) { want(mut d, k) } }
+    }
+    if d.clock < d.board.checked + 5 { return }
+    d.board.checked = d.clock
+    let now = d.clock
+    d.board.sent.retain { k => { let p = k.split("|"); k.starts_with("reset|") || (std.num.parse_u64(p[p.len() - 1]) ?? 0) * 3600 + 3600 >= now } }
+    if !d.alerts { return }
+    for k in 0..KNOWN.len() {
+        for a in alerts(KNOWN[k], d.board.all[k], now, d.zone) {
+            if d.board.sent.contains(a.key) { continue }
+            if !d.info.focused { desk.post(d, "${NAMES[k]} : ${a.text}") }
+            d.board.sent.push(a.key.clone())
+        }
+    }
+    while d.board.sent.len() > 24 { let _ = try d.board.sent.remove(0) }
+}
+
+/// La carte s'ouvre sous le pointeur et reste tant qu'il est dessus.
+pub fn hover(mut d: desk.Desk) needs { desk.World } {
+    let goal: Option<u64> = .None
+    for k in 0..KNOWN.len() { if d.tree.inside(toile.name("cadran", k)) { goal = .Some(k) } }
+    if goal is .None && d.board.open is .Some(k) && d.tree.inside(toile.name("carte-quota")) { goal = .Some(k) }
+    let day: Option<u64> = .None
+    for n in 0..compte.DAYS { if d.tree.inside(toile.name("jour", n)) { day = .Some(compte.DAYS - 1 - n) } }
+    d.board.day = day
+    if goal == d.board.open { d.board.due = 0; d.board.goal = goal; return }
+    if goal != d.board.goal || d.board.due == 0 {
+        d.board.goal = goal
+        d.board.due = d.now + (if goal is .Some(_) { if d.board.open is .Some(_) { 80 } else { 130 } } else if d.board.slow { 1300 } else { 220 }) * 1_000_000
+        if goal is .Some(_) { count(mut d) }
+        return
+    }
+    if d.now < d.board.due { return }
+    d.board.due = 0
+    d.board.open = goal
+    d.board.slow = false
+    d.board.ask = .None
+    if goal is .Some(k) {
+        if d.board.all[CHATGPT].redeem != .Sending { d.board.all[CHATGPT].redeem = .None }
+        for a in alerts(KNOWN[k], d.board.all[k], d.clock, d.zone) { if !d.board.seen.contains(a.key) { d.board.seen.push(a.key.clone()) } }
+    }
+}
+pub fn close(mut d: desk.Desk) { d.board.open = .None; d.board.goal = .None; d.board.due = 0 }
+
+/// Compte les jetons dans un processus à part.
+priv fn count(mut d: desk.Desk) needs { desk.World } {
+    if d.clock < d.board.tallied + 30 || taches.running(d, .Tally) { return }
+    taches.start(mut d, .Tally, std.sys.Process.self_path() ?? "", ["--jetons", d.home.clone(), "${d.clock}", "${d.zone}"], "/")
+}
+pub fn counted(mut d: desk.Desk, out: str) { let got = std.json.decode<Vec<compte.Tally>>(out) catch { std.json.Bad { .. } => return }; d.board.tally = move got; d.board.tallied = d.clock }
+
+pub fn act(mut d: desk.Desk, a: Act) needs { desk.World } {
+    match a {
+        .More => { d.board.brief = !d.board.brief; d.board.slow = true; d.board.ask = .None }
+        .Reset(k) => d.board.ask = k
+        .Use(id) => { d.board.ask = .None; redeem(mut d, id) }
+        .Day(_) | .Top(_) => {}
+    }
+}
+
+/// Le fil gourmand de ce rang, sur la carte ouverte.
+pub fn top(d: desk.Desk, n: u64) -> Option<compte.Top> {
+    let k = d.board.open?
+    for t in d.board.tally { if t.id == KNOWN[k] && n < t.top.len() { return .Some(t.top[n].clone()) } }
+    .None
+}
+
+// --------------------------------------------------------------------------------------------- Vue
+
+pub fn dials(d: desk.Desk, mut t: toile.Tree) {
+    for k in 0..KNOWN.len() {
+        let s: view State = d.board.all[k]
+        if s.parts.len() == 0 && (s.trouble == .None || s.trouble == .Absent || s.trouble == .Closed) { continue }
+        t.row(toile.Box { id: toile.name("cadran", k), w: 35.0, h: 35.0, radius: 17.5, justify: .Center, group: true, glide: 0x272729ff, fade: if s.trouble != .None { 0.5 } else { 1.0 } }) { mut t =>
+            t.on(.Providers)
+            let rings = s.rings()
+            if rings.len() == 0 { t.gauge(15.5, 2.0, 0.0, look.DIM, 35.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
+            for n in 0..rings.len() { let p: view Part = s.parts[rings[n]]; t.gauge(15.5 - n.to_f32() * 3.5, 2.0, if p.over(d.clock) { 0.0 } else { p.left / 100.0 }, p.tone(), 35.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
+            bouts.small(mut t, marques.provider(KNOWN[k], false), 14.0)
+            if d.alerts && alerts(KNOWN[k], s, d.clock, d.zone).any({ a => !d.board.seen.contains(a.key) }) { t.rect(toile.Box { abs: true, right: 0.0, top: 0.0, w: 7.0, h: 7.0, radius: 3.5, bg: 0xffbf89ff }) }
+        }
+    }
+}
+
+priv fn small(mut t: toile.Tree, text: str, ink: u32 = 0x909091ff, b: toile.Box = toile.Box {}, size: f32 = 11.5, wrap: bool = false) { t.text(text, toile.Type { size, line: if size > 12.0 { 17.0 } else { 16.0 }, ink, wrap }, b) }
+priv fn strong(mut t: toile.Tree, text: str, size: f32 = 13.5) { t.text(text, toile.Type { size, line: 19.0 }) }
+priv fn rule(mut t: toile.Tree) { t.rect(toile.Box { h: 1.0, mt: 9.0, mb: 9.0, bg: 0xffffff12 }) }
+priv fn bar(mut t: toile.Tree, w: f32, part: f32, ink: u32, h: f32 = 3.0) { t.row(toile.Box { w, h, radius: h * 0.5, bg: 0xffffff1c }) { mut t => t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: w * part, h, radius: std.num.min<f32>(h * 0.5, 2.0), bg: ink }) } }
+
+const WIDTH: f32 = 306.0
+
+/// La carte, à côté de son cadran et au-dessus de tout le reste.
+pub fn hovering(d: desk.Desk, mut t: toile.Tree) needs { prose.Ruler } {
+    let .Some(k) = d.board.open else { return }
+    let .Some(at) = t.keep.rect(toile.name("cadran", k)) else { return }
+    let s: view State = d.board.all[k]
+    let tall = if t.keep.rect(toile.name("carte-quota")) is .Some(r) { r.h } else { 0.0 }
+    let low = std.num.max<f32>(t.h - at.y - at.h, 10.0)
+    if t.h - low - tall < 10.0 { low = std.num.max<f32>(t.h - tall - 10.0, 10.0) }
+    let inner = WIDTH - 30.0
+    t.col(toile.Box { id: toile.name("carte-quota"), abs: true, left: at.x + 43.0, bottom: low, w: WIDTH, px: 14.0, py: 12.0, rise: 5.0, rise_ms: 150.0, ..bouts.popover() }) { mut t =>
+        t.row(toile.Box {}) { mut t => strong(mut t, NAMES[k], 15.0); t.space(); if s.plan != "" { small(mut t, s.plan, look.DIM, toile.Box {}, 13.0) } }
+        if verdict(s, d.clock, d.zone) is .Some(v) { small(mut t, v.0, if v.1 { 0xf5b82eff } else { look.SOFT }, toile.Box { mt: 2.0 }, 12.5, true) }
+        for n in 0..s.parts.len() { limit(d, s, n, inner, mut t) }
+        if s.trouble != .None { small(mut t, if s.parts.len() > 0 { "Relevé : ${chat.clock(s.read, d.clock, d.zone)} · ${s.trouble.text()}" } else { s.trouble.text() }, look.DIM, toile.Box { mt: 8.0 }, 11.5, true) }
+        t.row(toile.Box { mt: 8.0, gap: 6.0 }) { mut t => t.on(.Quota(.More)); t.chevron(!d.board.brief, false, 11.0); small(mut t, "Détails", look.SOFT) }
+        if !d.board.brief { reserve(d, k, s, mut t); rule(mut t); usage(d, k, inner, mut t) }
+    }
+}
+
+priv fn limit(d: desk.Desk, s: State, n: u64, w: f32, mut t: toile.Tree) {
+    let p: view Part = s.parts[n]
+    let now = d.clock
+    let rings = s.rings()
+    let place: Option<u64> = .None
+    for k in 0..rings.len() { if rings[k] == n { place = .Some(k) } }
+    let pace = if p.over(now) { Option<(f32, u64)>.None } else { p.pace(now) }
+    t.col(toile.Box { mt: 8.0 }) { mut t =>
+        if !p.over(now) {
+            let hint = if rings.len() > 1 && place is .Some(k) { if k == 0 { "Anneau extérieur · " } else { "Anneau intérieur · " } } else { "" }
+            if pace is .Some(q) { let spare = std.f32.round(p.left - q.0).to_i64(); let even = std.f32.round(q.0).to_i64(); hint.push(if spare == 0 { "Usage régulier : $even % comme prévu" } else if spare > 0 { "Usage régulier : il resterait $even %. Réserve : $spare %" } else { "Usage régulier : il resterait $even %. Dépassement : ${0 - spare} %" }) } else { hint.push("Trop tôt pour juger du rythme") }
+            t.tip(hint)
+        }
+        t.row(toile.Box { gap: 7.0 }) { mut t =>
+            if rings.len() > 1 {
+                t.row(toile.Box { w: 15.0, h: 15.0 }) { mut t =>
+                    if place is .Some(k) { t.gauge(6.25, 1.75, if k == 0 { 1.0 } else { 0.0 }, p.tone(), 15.0, toile.Box { abs: true, left: 0.0, top: 0.0 }); t.gauge(3.25, 1.75, if k == 1 { 1.0 } else { 0.0 }, p.tone(), 15.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
+                }
+            }
+            strong(mut t, if p.model != "" { p.model } else { p.period })
+            if !p.over(now) { small(mut t, "Reste ${p.share()}", look.TEXT); t.space(); if p.resets > 0 { small(mut t, "Retour dans ${wait(p.resets - now)}") } }
+        }
+        if p.over(now) { small(mut t, "Renouvelé depuis le dernier relevé"); return }
+        // Le repère sur la barre est là où mènerait un usage régulier.
+        t.row(toile.Box { h: 5.0, mt: 4.0, mb: 4.0 }) { mut t =>
+            bar(mut t, w, p.left / 100.0, p.tone(), 5.0)
+            if pace is .Some(q) { t.row(toile.Box { abs: true, top: 0.0, left: w * std.num.clamp<f32>(q.0, 1.5, 98.5) / 100.0 - 3.0, w: 6.0, h: 5.0, justify: .Center, bg: 0x202022ff }) { mut t => t.rect(toile.Box { w: 2.0, h: 5.0, bg: p.tone() }) } }
+        }
+        let out = if pace is .Some(q) { q.1 } else { 0 }
+        if p.left <= 0.0 || out > 0 {
+            t.row(toile.Box {}) { mut t =>
+                small(mut t, if p.left <= 0.0 { "Épuisée" } else { "Épuisée ${around(out, now, d.zone)}" }, 0xf5b82eff)
+                t.space()
+                if out > 0 && pace is .Some(q) { small(mut t, "${std.f32.round(q.0 - p.left).to_i64()} % au-dessus du rythme") }
+            }
+        }
+    }
+}
+
+priv fn choice(mut t: toile.Tree, text: str, main: bool, a: Act) {
+    t.row(toile.Box { h: 26.0, px: 10.0, radius: 7.0, rim: 0xffffff1c, bg: if main { look.TEXT } else { 0 }, hover: if main { 0xffffffff } else { 0xffffff12 } }) { mut t => t.on(.Quota(a.clone())); t.text(text, toile.Type { size: 12.0, ink: if main { 0x1a1a1bff } else { look.TEXT } }) }
+}
+
+/// Les réinitialisations offertes par le fournisseur, à usage unique.
+priv fn reserve(d: desk.Desk, k: u64, s: State, mut t: toile.Tree) {
+    if k != CHATGPT || (s.resets.len() == 0 && s.redeem == .None) { return }
+    let n = s.resets.len()
+    rule(mut t)
+    t.row(toile.Box {}) { mut t => strong(mut t, "Réinitialisations", 12.5); t.space(); small(mut t, if n == 0 { "Aucune en réserve" } else { "$n en réserve" }) }
+    if s.redeem != .None {
+        t.row(toile.Box { mt: 4.0, gap: 8.0 }) { mut t => if s.redeem == .Sending { t.orb(orbe.still(.Think), look.ICE, 20.0) }; small(mut t, s.redeem.text(), if s.redeem == .Done || s.redeem == .Sending { look.TEXT } else { 0xf5b82eff }, toile.Box { flex: 1.0 }, 11.5, true) }
+        if s.redeem == .Sending { return }
+    }
+    if n > 0 { small(mut t, "Remet tes limites à zéro. À garder pour quand il reste 10 % ou moins.", look.DIM, toile.Box {}, 11.5, true) }
+    for i in 0..std.num.min<u64>(n, 3) {
+        let r: view Reset = s.resets[i]
+        let soon = r.expires > 0 && r.expires < d.clock + 86400
+        t.col(toile.Box { mt: 7.0 }) { mut t =>
+            if d.board.ask != .Some(i) {
+                t.row(toile.Box {}) { mut t =>
+                    t.col(toile.Box {}) { mut t =>
+                        strong(mut t, "Réinitialisation ${i + 1}")
+                        small(mut t, if r.expires > 0 { "Expire dans ${wait(r.expires.saturating_sub(d.clock))}" } else { "Sans date limite" }, if soon { 0xf5b82eff } else { look.DIM })
+                    }
+                    t.space()
+                    choice(mut t, "Utiliser", false, .Reset(.Some(i)))
+                }
+                return
+            }
+            let left: f32 = 100.0
+            for n in s.rings() { left = std.num.min<f32>(left, s.parts[n].left) }
+            small(mut t, "Il te reste ${std.f32.floor(left).to_u64()} %. Cette réinitialisation sera consommée, sans retour possible.", look.TEXT, toile.Box {}, 11.5, true)
+            t.row(toile.Box { mt: 6.0, gap: 8.0, justify: .End }) { mut t => choice(mut t, "Garder", false, .Reset(.None)); choice(mut t, "Utiliser maintenant", true, .Use(r.id.clone())) }
+        }
+    }
+}
+
+/// Les jetons des fils de l'application, sans le cache : il fait l'essentiel du total et dit peu.
+priv fn usage(d: desk.Desk, k: u64, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    if d.board.tally.len() <= k { small(mut t, "Lecture des sessions…"); return }
+    let y: view compte.Tally = d.board.tally[k]
+    if y.periods[2].tokens == 0 { small(mut t, "Aucun jeton dans Unharnessed sur 30 jours"); return }
+    t.row(toile.Box {}) { mut t => small(mut t, "Jetons dans Unharnessed"); t.space(); small(mut t, "hors cache") }
+    t.row(toile.Box { mt: 5.0 }) { mut t =>
+        for p in 0..3u64 {
+            let sum = y.periods[p].clone()
+            t.col(toile.Box { flex: 1.0 }) { mut t => t.tip("${if sum.threads == 1 { "1 fil" } else { "${sum.threads} fils" }} · ${compte.short(sum.tokens)} avec le cache"); strong(mut t, compte.short(sum.fresh())); small(mut t, compte.PERIODS[p].0) }
+        }
+    }
+    let most: u64 = 1
+    for n in y.days { most = std.num.max<u64>(most, n) }
+    let peak: u64 = 0
+    for n in 0..y.days.len() { if y.days[n] == most { peak = n; break } }
+    let back = d.board.day ?? (compte.DAYS - 1 - peak)
+    t.row(toile.Box { mt: 8.0, h: 38.0, align: .Stretch }) { mut t =>
+        for n in 0..y.days.len() {
+            let v = y.days[n]
+            let on = d.board.day == .Some(compte.DAYS - 1 - n)
+            t.col(toile.Box { id: toile.name("jour", n), w: w / 30.0, h: 38.0, px: 1.0, justify: .End }) { mut t =>
+                t.on_over(.Quota(.Day(n)))
+                t.rect(toile.Box { h: std.num.max<f32>(v.to_f32() / most.to_f32() * 38.0, if v > 0 { 3.0 } else { 1.5 }), radius: 1.5, bg: if v == 0 { 0xffffff1c } else if on { look.TEXT } else { 0x5f9fb5ff } })
+            }
+        }
+    }
+    let day = compte.day(d.clock, back, d.zone)
+    let shown = y.days[compte.DAYS - 1 - back]
+    t.row(toile.Box { mt: 3.0 }) { mut t => small(mut t, "30 jours"); t.space(); small(mut t, if d.board.day is .Some(_) { if shown == 0 { "$day · aucun jeton" } else { "$day · ${compte.short(shown)}" } } else { "Pic : ${compte.short(shown)} · $day" }) }
+    if y.top.len() == 0 { return }
+    small(mut t, "Les plus gourmands sur 7 jours", look.DIM, toile.Box { mt: 9.0, mb: 1.0 })
+    for n in 0..y.top.len() {
+        let x: view compte.Top = y.top[n]
+        let own: Option<u64> = .None
+        for i in 0..d.chats.len() { if d.chats[i].id == x.session && x.session != "" { own = .Some(i) } }
+        let name = if own is .Some(i) { d.chats[i].title() } else if x.title == "" { "Sans titre" } else { x.title.clone() }
+        let can = own is .Some(_) || x.here
+        t.row(toile.Box { h: 24.0, ml: -6.0, mr: -6.0, px: 6.0, gap: 10.0, radius: 6.0, hover: if can { 0xffffff0e } else { 0 }, fade: if can { 1.0 } else { 0.6 } }) { mut t =>
+            if can { t.on(.Quota(.Top(n))) } else { t.tip("Le dossier de ce fil n’existe plus") }
+            t.text(name, toile.Type { size: 12.0, ink: look.SOFT, melt: true }, toile.Box { flex: 1.0 })
+            small(mut t, compte.short(x.tokens), look.TEXT)
+        }
+    }
+}
+
+/// Sous un compte, dans les réglages.
+pub fn known(d: desk.Desk, id: str) -> bool { if rank(id) is .Some(k) { d.board.all[k].trouble != .Absent && (d.board.all[k].read > 0 || d.board.all[k].trouble != .None || d.board.all[k].busy) } else { false } }
+pub fn account(d: desk.Desk, id: str, mut t: toile.Tree) {
+    let .Some(k) = rank(id) else { return }
+    let s: view State = d.board.all[k]
+    let note = if s.trouble != .None { s.trouble.text() } else if s.parts.len() == 0 { "Lecture du quota…" } else { "" }
+    if s.trouble != .None && s.parts.len() > 0 { note = "Relevé : ${chat.clock(s.read, d.clock, d.zone)} · $note" }
+    t.col(toile.Box { pl: 48.0, pr: 4.0, pb: 11.0, gap: 2.0 }) { mut t =>
+        for p in s.parts {
+            t.row(toile.Box { gap: 12.0, h: 20.0 }) { mut t =>
+                t.text(if p.model != "" { "${p.period} · ${p.model}" } else { p.period }, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { w: 130.0 })
+                if p.over(d.clock) { bouts.label(mut t, "Renouvelé depuis le dernier relevé"); return }
+                t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(p.left / 100.0, 3.0, 0xffffff1c, p.ink(look.ICE)) }
+                bouts.label(mut t, "${p.share()} restants", 12.0, p.ink(look.TEXT), toile.Box { w: 92.0 })
+                bouts.label(mut t, if p.resets > 0 { "Retour : ${chat.clock(p.resets, d.clock, d.zone)}" } else { "" }, 12.0, look.DIM, toile.Box { w: 150.0 })
+            }
+        }
+        if note != "" { bouts.label(mut t, note) }
+    }
+}
+
+/// Ce qui reste du compte de ce modèle, dans la fiche du projet.
+pub fn card(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
+    let .Some(m) = pair(c.value("model")) else { return }
+    let .Some(k) = rank(m.0) else { return }
+    let s: view State = d.board.all[k]
+    let old = s.trouble != .None
+    let first = true
+    for p in s.parts {
+        if p.over(d.clock) || !p.covers(m.1) { continue }
+        if first {
+            first = false
+            t.rect(toile.Box { h: 1.0, ml: -12.0, mr: -12.0, mt: 7.0, mb: 7.0, bg: 0xffffff12 })
+            t.row(toile.Box { h: 29.0, gap: 9.0 }) { mut t => bouts.small(mut t, marques.provider(m.0, false), 15.0); t.text("Quota restant", toile.Type { size: 12.5 }) }
+        }
+        t.row(toile.Box { h: 25.0, gap: 9.0, fade: if old { 0.6 } else { 1.0 } }) { mut t =>
+            t.tip("${if p.resets > 0 { "Quota renouvelé : ${chat.clock(p.resets, d.clock, d.zone)}" } else { "Quota restant" }}${if old { " · relevé : ${chat.clock(s.read, d.clock, d.zone)}" } else { "" }}")
+            t.text(if p.model != "" { p.model } else { p.period }, toile.Type { size: 12.5, cut: true }, toile.Box { w: 66.0 })
+            t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(p.left / 100.0, 3.0, 0xffffff1c, p.ink(look.TEXT)) }
+            t.text(p.share(), toile.Type { size: 12.5, ink: p.ink(look.SOFT) })
+        }
+    }
+}
+
+test "les réponses des fournisseurs deviennent des limites, et le rythme se juge" {
+    let v = std.json.Value.parse(r#"{"limits":[{"group":"session","percent":40,"resets_at":"2026-12-24T14:09:00Z","scope":null},{"group":"weekly","percent_precise":12.5,"resets_at":"2026-12-30T00:00:00+00:00","scope":{"model":{"display_name":"Opus"}}}]}"#)?
+    let p = claude(v)
+    assert p.len() == 2 && p[0].left == 60.0 && p[0].resets == 1798121340 && p[1].model == "Opus" && p[1].left == 87.5
+    let g = std.json.Value.parse(r#"{"rate_limit":{"primary_window":{"used_percent":97,"limit_window_seconds":18000,"reset_at":1798121340}}}"#)?
+    let c = chatgpt(g)
+    // Deux heures sont passées sur cinq : 3 % ne tiendront pas.
+    assert c.len() == 1 && c[0].period == "5 h" && c[0].short(1798110540) && c[0].pace(1798110540) is .Some(q) && q.0 == 60.0 && q.1 > 1798110540
+    assert title("prolite") == "Pro Lite" && title("GrokPro") == "Grok Pro" && title("max_20x") == "Max 20x"
+    assert wait(594000) == "6 j 21 h" && wait(11100) == "3 h 05" && wait(20) == "1 min"
+    assert answer("{\"a\":1}\n200") is .Ok(_) && answer("x\n429") is .Err(.Busy)
+}
