@@ -17,7 +17,7 @@ priv fn lay(mut d: Desk, kind: palette.Kind, path: str = "") {
 priv fn lift(mut d: Desk) -> bool {
     if d.over is .None { return false }
     d.over = .None
-    d.focus = if d.prefs is .Some(_) { Focus.Prefs(1) } else { Focus.Draft }
+    d.focus = if d.prefs is .Some(_) { Focus.Prefs(0) } else { Focus.Draft }
     true
 }
 
@@ -176,11 +176,18 @@ pub fn Desk.seek_passage(mut d: Desk, i: u64, p: cherche.Passage) {
 }
 
 /// Une ligne de favori gardée en place : l'ordre ne change qu'à la prochaine ouverture.
-priv fn pin_found(mut d: Desk, i: u64) {
-    let .Some(old) = d.over else { return }
-    if old.job.busy { return }
+/// Les favoris du menu, de la recherche et du clavier suivent la même règle.
+priv fn favorite(mut d: Desk, i: u64) -> bool needs { World } {
+    if i >= d.chats.len() || d.chats[i].meta.deleted { return false }
+    if d.chats[i].meta.pinned && d.device.ask_unpin && !sure(d, "Retirer « ${d.chats[i].title()} » des favoris ?", "La conversation reste dans son projet.", "Annuler", "Retirer") { return false }
     d.chats[i].meta.pinned = !d.chats[i].meta.pinned
     stir(mut d)
+    true
+}
+
+priv fn pin_found(mut d: Desk, i: u64) needs { World } {
+    let .Some(old) = d.over else { return }
+    if old.job.busy || !favorite(mut d, i) { return }
     if !old.job.favorites || d.chats[i].meta.pinned { return }
     let o = old.clone()
     o.job.rows.retain { f => f.index != i }
@@ -220,7 +227,7 @@ pub fn perform(mut d: Desk, i: u64, act: menus.Act, mut cmds: ui.Cmds<Post>) nee
         .Close => hide(mut d, i)
         .Reopen => handle(mut d, .Reopen, mut cmds)
         .Rename => { let _ = lift(mut d); lay(mut d, .Rename(i)) }
-        .Pin => { d.chats[i].meta.pinned = !d.chats[i].meta.pinned; stir(mut d) }
+        .Pin => { let _ = favorite(mut d, i) }
         .Unread => { d.chats[i].unread = !d.chats[i].unread; d.chats[i].held = d.chats[i].unread; stir(mut d) }
         .Later(at) => {
             d.chats[i].meta.until = at
@@ -252,8 +259,9 @@ pub fn perform(mut d: Desk, i: u64, act: menus.Act, mut cmds: ui.Cmds<Post>) nee
 }
 
 /// Vers les archives, ou de retour.
-priv fn archive(mut d: Desk, i: u64) {
-    if d.chats[i].busy() { return }
+priv fn archive(mut d: Desk, i: u64, confirmed: bool = false) needs { World } {
+    if i >= d.chats.len() || d.chats[i].busy() || d.chats[i].meta.deleted { return }
+    if !confirmed && d.device.ask_archive && !d.chats[i].meta.archived && !sure(d, "Archiver « ${d.chats[i].title()} » ?", "Tu pourras restaurer cette conversation dans les archives.", "Annuler", "Archiver") { return }
     d.chats[i].meta.archived = !d.chats[i].meta.archived
     d.chats[i].meta.until = 0
     d.chats[i].queue.pause()
@@ -287,7 +295,7 @@ priv fn due(mut d: Desk) needs { World } {
         if c.meta.until <= d.clock { c.unread = true; title = c.title() }
         c.meta.until = 0
     }
-    if title != "" { stir(mut d); if d.free { natif.Mac.attention(); if d.notify { post(d, "À reprendre : $title") } } }
+    if title != "" { stir(mut d); if d.free { natif.Mac.attention(); if d.device.notifications { post(d, "À reprendre : $title") } } }
 }
 
 /// Aucun texte de conversation ne part vers le centre de notifications.

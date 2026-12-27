@@ -1,0 +1,164 @@
+/// Fenêtre modale, navigation et recherche des réglages. La conversation reste en place dessous.
+namespace reglages
+
+const PANEL: u32 = 0x121214ff
+const RAIL: u32 = 0x0d0d0fff
+const CARD: u32 = 0x161618ff
+const BORDER: u32 = 0xffffff0e
+const MUTED: u32 = 0x9b9ba3ff
+
+/// Le rail se replie sur les icônes avant de rogner les commandes à droite.
+pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub rail: f32, pub body: f32 }
+pub fn frame(w: f32, h: f32) -> Frame {
+    let x = std.f32.floor(std.num.max<f32>(if w < 940.0 { 10.0 } else { 28.0 }, (w - 1280.0) * 0.5))
+    let y: f32 = if h < 690.0 { 36.0 } else { 48.0 }
+    let width = w - x * 2.0
+    let rail: f32 = if width < 820.0 { 56.0 } else if width < 1000.0 { 204.0 } else { 240.0 }
+    let room = width - rail - 2.0
+    Frame { x, y, w: width, h: h - y - (if h < 690.0 { 26.0 } else { 40.0 }), rail, body: std.num.min<f32>(848.0, room - (if room < 650.0 { 28.0 } else { 52.0 })) }
+}
+
+priv fn group(p: Page) -> str {
+    match p { .Providers => "Agents", .Projects => "Code", .Mcp => "Connexions", _ => "" }
+}
+
+pub fn matches(raw: str) -> Vec<Page> {
+    let query = cherche.fold(raw.trim())
+    let out: Vec<Page> = []
+    if query == "" { for p in PAGES { out.push(p) }; return out }
+    let rest: Vec<Page> = []
+    let section = ""
+    for p in PAGES {
+        let (name, _, extra, _) = p.info()
+        if group(p) != "" || p == .Maintenance { section = group(p) }
+        if cherche.fold(name).contains(query) { out.push(p); continue }
+        let words = cherche.fold("$section $name $extra")
+        if query.split(" ").all({ w => words.contains(w) }) { rest.push(p) }
+    }
+    for p in rest { out.push(p) }
+    out
+}
+
+pub fn Panel.form(p: Panel) -> bool { p.confirm is .Some(_) || p.skill is .Some(_) || p.role is .Some(_) }
+pub fn Panel.locked(p: Panel) -> bool { p.form() || p.recording != "" || p.editing() }
+
+priv fn navigation(d: desk.Desk, p: Panel, width: f32, mut t: toile.Tree) {
+    let tiny = width < 100.0
+    let searching = d.focus == .Prefs(5)
+    let filtered = p.search.text.trim() != ""
+    let rows = matches(p.search.text)
+    t.col(toile.Box { w: width, h: toile.FULL, bg: RAIL, rim_r: BORDER, px: 8.0, fade: if p.locked() { 0.48 } else { 1.0 } }) { mut t =>
+        t.row(toile.Box { h: 48.0, px: if tiny { 0.0 } else { 8.0 }, gap: 6.0, justify: if tiny { .Center } else { .Start } }) { mut t =>
+            if !p.locked() { t.on(go(.Search)) }
+            t.icon(icones.SEARCH, 16.0, if searching { look.TEXT } else { MUTED })
+            if tiny { t.tip("Rechercher un réglage  /") } else {
+                t.hole(SEARCH, toile.Box { id: SEARCH.to_u64(), flex: 1.0, h: 30.0, cursor: .Text })
+                if filtered && !p.locked() { bouts.action(mut t, icones.CLOSE, "Effacer", go(.ClearSearch), 22.0) } else { t.text("/", toile.Type { ink: MUTED, size: 12.0, at: 0.5 }, toile.Box { radius: 4.0, w: 20.0, bg: 0xffffff10 }) }
+            }
+        }
+        t.col(toile.Box { id: NAV, scroll: true, flex: 1.0, pb: 12.0, gap: 4.0 }) { mut t =>
+            if rows.len() == 0 { t.text("Aucun résultat", toile.Type { ink: MUTED, size: 13.0, wrap: true }, toile.Box { px: 10.0 }) }
+            for k in 0..rows.len() {
+                let a = rows[k]
+                let (name, icon, _, _) = a.info()
+                if !filtered && (group(a) != "" || a == .Maintenance) {
+                    if tiny || a == .Maintenance { t.rect(toile.Box { h: 1.0, bg: BORDER, mt: 8.0, mb: 8.0, ml: 8.0, mr: 8.0 }) } else { bouts.label(mut t, group(a), 12.0, 0x898990ff, toile.Box { mt: 14.0, px: 9.0 }) }
+                }
+                let on = if searching { k == p.cursor } else { a == p.page }
+                let ink: u32 = if on { look.TEXT } else { 0x97979eff }
+                t.row(toile.Box { id: toile.name("rubrique", index_of(a)), h: 32.0, radius: 8.0, px: if tiny { 0.0 } else { 10.0 }, gap: 9.0, justify: if tiny { .Center } else { .Start }, group: true, bg: if on { 0xffffff0b } else { 0 }, glide: 0xffffff09 }) { mut t =>
+                    if !p.locked() { t.on(go(.Go(a))) }
+                    t.icon(icon, 15.0, ink, look.TEXT)
+                    if tiny { t.tip(name) } else { t.text(name, toile.Type { size: 14.0, ink, hot: look.TEXT, cut: true }, toile.Box { flex: 1.0 }) }
+                }
+            }
+        }
+    }
+}
+
+pub fn view(d: desk.Desk, p: Panel, mut t: toile.Tree) needs { prose.Ruler } {
+    let f = frame(d.info.w, d.info.h)
+    let drawer = f.rail < 100.0 && p.narrow && !p.locked()
+    t.col(toile.Box { abs: true, top: 0.0, left: 0.0, w: d.info.w, h: d.info.h, block: true, bg: if t.keep.opaque { 0x000000cb } else { 0x0000008d }, veil: true, frost: true }) { mut t =>
+        if !p.locked() { t.on(.Settings) }
+    }
+    t.row(toile.Box { id: toile.name("paramètres"), abs: true, top: f.y, left: f.x, w: f.w, h: f.h, block: true, bg: PANEL, radius: 16.0, rim: 0xffffff1a, shadow: 2, clip: true, rise: 5.0, rise_ms: 145.0 }) { mut t =>
+        if drawer { t.rect(toile.Box { w: f.rail }) } else { navigation(d, p, f.rail, mut t) }
+        t.col(toile.Box { flex: 1.0, h: toile.FULL }) { mut t =>
+            header(p, f, mut t)
+            t.col(toile.Box { id: LIST, scroll: true, scrollbar: true, flex: 1.0, w: toile.FULL, align: .Center }) { mut t =>
+                t.col(toile.Box { id: toile.name("reglage", index_of(p.page)), w: f.body, pt: 26.0, pb: 36.0, rise: 3.0, rise_ms: 125.0 }) { mut t =>
+                    page(d, p, f.body, mut t)
+                }
+            }
+        }
+        if drawer {
+            t.col(toile.Box { abs: true, top: 0.0, left: 0.0, w: toile.FULL, h: toile.FULL, block: true, bg: 0x00000066 }) { mut t => t.on(go(.ClearSearch)) }
+            t.row(toile.Box { abs: true, top: 0.0, left: 0.0, h: toile.FULL, w: 240.0, block: true }) { mut t => navigation(d, p, 240.0, mut t) }
+        }
+    }
+    if p.popup is .Some(c) { popup(d, p, c, f, mut t) }
+}
+
+priv fn header(p: Panel, f: Frame, mut t: toile.Tree) {
+    let (name, _, _, method) = p.page.info()
+    let resettable = p.page == .General || p.page == .Look || p.page == .Chat || p.page == .Voice || p.page == .Diff || p.page == .Worktrees || p.page == .Keys || p.page == .Projects || p.page == .Threads
+    t.row(toile.Box { h: 48.0, pl: 20.0, pr: 8.0, gap: 12.0, rim_b: BORDER }) { mut t =>
+        t.on_down(.Grab)
+        bouts.label(mut t, "Réglages", 14.0, MUTED)
+        bouts.label(mut t, "/", 14.0, MUTED)
+        t.text(name, toile.Type { size: 14.0, cut: true }, toile.Box { flex: 1.0 })
+        if !p.locked() {
+            if method != "" && p.asked == "" { bouts.action(mut t, icones.REFRESH6, "Actualiser", go(.Reload), 28.0) }
+            if resettable {
+                t.row(toile.Box { h: 28.0, px: 6.0, gap: 6.0, radius: 6.0, glide: 0xffffff09 }) { mut t =>
+                    t.on(go(.Reset)); t.tip("Rétablir les réglages de ce Mac")
+                    t.icon(icones.HISTORY, 14.0, MUTED)
+                    if f.body > 605.0 { t.text("Rétablir les réglages de ce Mac", toile.Type { size: 12.0 }) }
+                }
+            }
+        }
+        bouts.action(mut t, icones.CLOSE, "Fermer les réglages  Échap", .Settings, 28.0)
+    }
+}
+
+/// Les raccourcis peuvent atteindre une rubrique hors de la partie visible du menu.
+pub fn reveal(page: Page, width: f32, mut k: toile.Keep) {
+    let tiny = frame(width, 800.0).rail < 100.0
+    let y: f32 = 0.0
+    for a in PAGES {
+        if group(a) != "" || a == .Maintenance { y += if tiny || a == .Maintenance { 21.0 } else { 37.5 } }
+        if a == page { k.reveal(NAV, y, 42.0); return }
+        y += 36.0
+    }
+}
+
+test "les réglages restent centrés et accessibles dans une fenêtre détachée" {
+    let normal = frame(1512.0, 945.0)
+    assert normal.x == 116.0 && normal.y == 48.0 && normal.w == 1280.0 && normal.h == 857.0
+    assert normal.rail == 240.0 && normal.body == 848.0
+    for w in [620.0f32, 790.0, 860.0, 1024.0, 1512.0, 2560.0] {
+        let f = frame(w, 480.0)
+        assert f.x * 2.0 + f.w == w && f.body >= 500.0 && f.body + f.rail < f.w
+        assert f.y >= 36.0 && f.y + f.h <= 480.0
+    }
+}
+
+test "la recherche reconnaît les accents, les catégories et les noms des réglages" {
+    assert matches("").len() == 17 && matches("  VOIX ") == [Page.Voice]
+    assert matches("dictee")[0] == .Voice && matches("reglage-inexistant").len() == 0
+    assert matches("compaction")[0] == .Threads && matches("code prefixe")[0] == .Worktrees
+    assert matches("CLE api")[0] == .Providers && matches("quota").contains(.General)
+    assert HOT[1] == .Providers && HOT[6] == .Look && HOT[7] == .Keys
+    for p in PAGES { assert matches(p.info().0)[0] == p }
+}
+
+test "les valeurs inconnues d’un ancien espace n’indexent jamais une liste hors limites" {
+    let d = desk.Desk.new()
+    d.device = vault.Device { language: 88, branch: 9, order: 32, morning: 99, snooze: 99 }
+    for c in [Choice.Language, .Branch, .Order] { assert c.current(d) == 0 && c.current(d) < c.labels().len() }
+    assert Choice.Morning.current(d) == 2 && Choice.Snooze.current(d) == 2
+    assert matches("rappel matin")[0] == .Threads && matches("format heure")[0] == .Look
+    assert Page.General.info().3 == "" && Page.Keys.info().3 == "" && Page.Look.info().3 == ""
+    assert Page.Chat.info().3 == "settings/get" && Page.Threads.info().3 == "settings/get"
+}

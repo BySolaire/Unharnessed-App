@@ -32,7 +32,7 @@ fn run(mut d: desk.Desk, dir: str) needs { desk.World } {
                 d.host = host
                 d.live = true
                 d.free = std.sys.Env.var("UH_BLOOD_SEUL") is .None
-                d.tree.keep.still = (natif.Mac.wishes() & 1) != 0
+                d.tree.keep.accessibility(natif.Mac.wishes())
                 d.tree.keep.forget()
                 if r.window(win) is .Some(info) && info.w > 0.0 { d.info = info }
                 provide { prose.Ruler.Host(host) } { d.arrange() }

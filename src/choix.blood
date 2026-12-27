@@ -35,7 +35,10 @@ pub fn rows(d: desk.Desk, c: chat.Chat) -> Vec<Option_> {
         }
         return out
     }
-    for (name, detail) in c.commands { if out.len() < 8 && name.lower().starts_with(t.1.lower()) { out.push(Option_ { mark: marques.skill(name), key: name.clone(), title: name.clone(), detail: detail.clone() }) } }
+    for (name, detail) in c.commands {
+        if d.device.hide_skills && name.starts_with("/skill:") { continue }
+        if out.len() < 8 && name.lower().starts_with(t.1.lower()) { out.push(Option_ { mark: marques.skill(name), key: name.clone(), title: name.clone(), detail: detail.clone() }) }
+    }
     out
 }
 

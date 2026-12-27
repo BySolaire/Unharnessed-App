@@ -20,7 +20,7 @@ priv fn packs(b: toile.Brush) -> Vec<Pack> {
     for i in 0..b.ops.len() {
         let o = b.ops[i]
         let r = rank(o)
-        let cut = i > from && (o.clip != b.ops[from].clip || (r == 0 && (hits(o, words) || hits(o, rest))) || (r == 1 && hits(o, rest)))
+        let cut = i > from && (b.foreground == .Some(i) || o.clip != b.ops[from].clip || (r == 0 && (hits(o, words) || hits(o, rest))) || (r == 1 && hits(o, rest)))
         if cut {
             out.push(Pack { from, to: i, clip: b.ops[from].clip })
             from = i
@@ -43,7 +43,18 @@ pub fn draw(b: toile.Brush, win: u64, mut v: ui.View<desk.Post>) {
     let root = v.style(ui.Style { bg: if b.gap.w > 0.0 { .None } else { .Some(look.c(look.BG)) } })
     v.stack("racine", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         let all = packs(b)
-        for n in 0..all.len() { pack(b, all[n], n, mut v) }
+        let first = all.len()
+        for n in 0..all.len() {
+            if b.foreground == .Some(all[n].from) { first = n; break }
+            pack(b, all[n], n, mut v)
+        }
+        // Le même calque Metal porte les réglages et leurs menus : le flou ne touche que le chat.
+        if first < all.len() {
+            let frost = v.style(ui.Style { overlay: true, blocks_input: false, frost: 0.985 })
+            v.stack("reglages", ui.Box { w: .Fill, h: .Fill, style: frost }) { mut v =>
+                for n in first..all.len() { pack(b, all[n], n, mut v) }
+            }
+        }
     }
     v.describe(0, "Unharnessed")
     v.on_input { move ev => match input(ev) { .Send(m) => .Send(desk.Post { win, m }), .Take => .Take, .Pass => .Pass } }

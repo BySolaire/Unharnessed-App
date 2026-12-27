@@ -2,29 +2,36 @@
 /// l'application. Aucune clé ne passe par ici plus longtemps que le temps de la transmettre.
 namespace reglages
 
-@derive(Copy, Eq) pub enum Page { General, Providers, Models, Mcp, Skills, Agents, Look, Keys }
-pub const PAGES: [Page; 8] = [.General, .Providers, .Models, .Mcp, .Skills, .Agents, .Look, .Keys]
+@derive(Copy, Eq) pub enum Page { General, Look, Chat, Diff, Keys, Voice, Providers, Models, Agents, Threads, Projects, Worktrees, Mcp, Skills, Maintenance, About, Archives }
+pub const PAGES: [Page; 17] = [.General, .Look, .Chat, .Keys, .Voice, .Providers, .Models, .Agents, .Threads, .Projects, .Diff, .Worktrees, .Mcp, .Skills, .Maintenance, .About, .Archives]
+/// Les raccourcis des huit rubriques d’origine ne changent pas.
+pub const HOT: [Page; 8] = [.General, .Providers, .Models, .Mcp, .Skills, .Agents, .Look, .Keys]
 
+/// Titre, icône, mots supplémentaires pour la recherche et requête éventuelle auprès du moteur.
 pub fn Page.info(p: Page) -> (str, u32, str, str) {
     match p {
-        .General => ("Général", icones.ADJUST, "Comportement du CLI pour tous les projets.", "settings/get")
-        .Providers => ("Fournisseurs", icones.ACCOUNTS, "Comptes, abonnements et clés gérés par le CLI.", "providers/list")
-        .Models => ("Modèles", icones.MODEL7, "Le CLI mémorise aussi le modèle et l’effort pour les prochaines sessions.", "settings/get")
-        .Mcp => ("Serveurs MCP", icones.MCP, "Connexions et catalogue du CLI · actifs au prochain démarrage.", "mcp/list")
-        .Skills => ("Skills", icones.SKILL7, "Les changements s’appliquent au lancement d’un nouvel agent.", "skills/list")
-        .Agents => ("Rôles", icones.LAYERS, "Des agents Unharnessed avec leur modèle et leurs consignes, appelés avec @.", "")
-        .Look => ("Apparence", icones.IMAGE, "Couleurs et confort de lecture. Les changements sont immédiats.", "")
-        .Keys => ("Raccourcis", icones.COMMAND_KEY, "Clique sur un raccourci, puis tape le nouveau. Échap annule.", "")
+        .General => ("Général", icones.ADJUST, "alertes notifications macOS son signal sonore dock pastille non lus quotas confirmation archiver quitter favoris désépingler désépinglage barre latérale ordre projets tri navigation recherche mission control", "")
+        .Look => ("Apparence", icones.IMAGE, "thème couleurs accent taille texte largeur du fil fond animations transitions liquid glass verre quotas consommé restant format heure horloge 12 24", "")
+        .Chat => ("Chat", icones.THREAD, "rédaction réponses suggérées envoi messages file attente redimensionner bloquer images pièces jointes chemins fichiers Finder liens animation progressive streaming raccourci entrée outils actions étapes skills commandes", "settings/get")
+        .Diff => ("Diffs et pull requests", icones.DIFF, "différences modifications affichage couleurs comparaison côte à côte revue GitHub PR actualisation", "")
+        .Keys => ("Raccourcis", icones.COMMAND_KEY, "clavier touches commandes", "")
+        .Voice => ("Voix", icones.MIC, "dictée micro langue reconnaissance vocale ponctuation transcription", "")
+        .Providers => ("Fournisseurs", icones.ACCOUNTS, "claude gpt gemini grok clé api abonnement comptes connexion anthropic openai", "providers/list")
+        .Models => ("Modèles", icones.MODEL7, "effort réflexion auxiliaire image session", "settings/get")
+        .Agents => ("Rôles", icones.LAYERS, "agents architecte codeur relecteur consignes", "")
+        .Threads => ("Conversations", icones.HISTORY, "fils rappels remettre plus tard matin délai heure contexte résumé compaction compacter réserve tokens limites erreur réessayer reprise tentatives fournisseur secours quota", "settings/get")
+        .Projects => ("Projets", icones.FOLDER, "dossiers logo icônes épingler favoris serveur développement Finder", "")
+        .Worktrees => ("Worktrees", icones.BRANCH6, "branches Git création préfixe nom copie arbre de travail", "")
+        .Mcp => ("Serveurs MCP", icones.MCP, "outils connexions catalogue jeton", "mcp/list")
+        .Skills => ("Skills", icones.SKILL7, "compétences instructions commandes", "skills/list")
+        .Maintenance => ("Maintenance", icones.ADJUST, "moteur CLI exécutable détection diagnostic stockage dossier données locales", "")
+        .About => ("À propos", icones.QUESTION, "version application Blood licence GitHub code source guide aide", "")
+        .Archives => ("Archives", icones.ARCHIVE, "restaurer fils conversations archivées", "")
     }
 }
-/// Ce que l'on cherche, au-delà du titre.
-priv fn Page.words(p: Page) -> str {
-    match p {
-        .General => "compaction contexte budget tentatives reprise images limite son notification dock pastille", .Providers => "claude gpt gemini grok cle api abonnement connexion", .Models => "effort reflexion auxiliaire image"
-        .Mcp => "serveur outils connexion", .Skills => "competences", .Agents => "architecte codeur relecteur consignes", .Look => "theme couleur accent fond texte taille largeur verre animation", .Keys => "clavier touches"
-    }
-}
-priv fn index_of(p: Page) -> u64 { for k in 0..8u64 { if PAGES[k] == p { return k } }; 0 }
+priv fn index_of(p: Page) -> u64 { for k in 0..PAGES.len() { if PAGES[k] == p { return k } }; 0 }
+pub fn Page.filter(p: Page) -> bool { p == .Providers || p == .Models || p == .Mcp || p == .Skills || p == .Archives || p == .Keys }
+
 
 const FLAGS: [(str, str, str, u32); 6] = [
     ("compaction.enabled", "Compacter le contexte", "Résumer les messages anciens quand le contexte se remplit.", 0),
@@ -39,12 +46,6 @@ const COUNTS: [(str, str, u64, u64); 4] = [
     ("retry.maxRetries", "Nombre de tentatives", 1, 100), ("retry.baseDelayMs", "Délai initial (ms)", 250, 3600000),
 ]
 
-priv fn sign(key: str) -> u32 {
-    match key {
-        "compaction.enabled" => icones.LAYERS, "retry.enabled" => icones.REFRESH6, "retry.failover.enabled" => icones.SWAP, "images.autoResize" => icones.IMAGE, "images.blockImages" => icones.BLOCK
-        "compaction.reserveTokens" => icones.CHIP, "compaction.keepRecentTokens" => icones.HISTORY, "retry.maxRetries" => icones.HASH, _ => icones.CLOCK
-    }
-}
 
 /// Un fournisseur, un serveur ou une skill.
 pub struct Item {
@@ -106,8 +107,14 @@ pub struct Login { pub url: bool = false, pub info: str = "", pub prompt: Option
 pub struct Form { pub index: Option<u64>, pub name: draft.Draft, pub text: draft.Draft, pub model: str, pub read: bool }
 
 pub struct Panel {
-    /// La liste des pages, avant d'en choisir une.
-    pub index: bool = true
+    pub return_to: desk.Focus = .Draft
+    pub origin: Option<u64> = .None
+    /// Recherche globale, indépendante du filtre du catalogue affiché.
+    pub search: draft.Draft = draft.Draft.from("")
+    pub cursor: u64 = 0
+    pub popup: Option<Choice> = .None
+    pub choice_at: u64 = 0
+    pub narrow: bool = false
     pub page: Page = .General
     pub query: draft.Draft
     pub data: Option<Data> = .None
@@ -116,6 +123,7 @@ pub struct Panel {
     pub client: rpc.Client
     /// La demande en cours, depuis quand, et si son effet attend un nouvel agent.
     pub asked: str = ""
+    pub ticket: u64 = 0
     pub since: u64 = 0
     pub limit_ns: u64 = 40_000_000_000
     pub later: bool = false
@@ -140,7 +148,14 @@ pub struct Panel {
 pub fn Panel.editing(p: Panel) -> bool { p.asked != "" && !(p.asked == "settings/get" || p.asked == "providers/list" || p.asked == "mcp/list" || p.asked == "skills/list" || p.asked == "providers/reload") }
 
 pub enum Act {
-    Index
+    Search
+    ClearSearch
+    Toggle(Choice)
+    Switch(Flag)
+    Choose(Choice, u64)
+    Reset
+    Recover(u64)
+    ShowFolder
     Go(Page)
     Reload
     Set { key: str, value: str }
@@ -163,15 +178,9 @@ pub enum Act {
     SaveRole
     DropRole(u64)
     ResetRoles
-    Accent(str)
-    Base(str)
-    Size(str)
-    Width(str)
-    PlainLook
     Record(str)
     Forget(str)
     Suggest
-    Chime(u64)
     Alerts
 }
 
@@ -179,6 +188,8 @@ pub const QUERY: u32 = 30
 pub const NAME: u32 = 31
 pub const DETAIL: u32 = 32
 pub const TEXT: u32 = 33
+pub const SEARCH: u32 = 34
+pub const NAV: u64 = 0x7265676c6168
 pub const LIST: u64 = 0x7265676c6167
 
 const GREEN: u32 = 0x94dab8ff
@@ -194,11 +205,11 @@ pub fn valid_skill(name: str, detail: str) -> bool {
 
 priv fn go(a: Act) -> desk.Msg { .Prefs(a.clone()) }
 priv fn tile(mut t: toile.Tree, h: f32, body: |mut toile.Tree| -> ()) { t.row(toile.Box { min_h: h, py: if h < 50.0 { 6.0 } else { 10.0 }, px: 4.0, gap: 12.0, rim_b: 0xffffff0f }) { mut t => body(mut t) } }
-priv fn heading(mut t: toile.Tree, text: str) { bouts.label(mut t, text, 13.0, 0xb9b9bfff, toile.Box { mt: 16.0, mb: 4.0 }) }
+
 priv fn desc(mut t: toile.Tree, name: str, detail: str) {
     t.col(toile.Box { flex: 1.0, gap: 2.0 }) { mut t =>
         t.text(name, toile.Type { size: 14.0, line: 20.0, wrap: true })
-        if detail != "" { t.text(detail, toile.Type { size: 12.5, line: 18.0, ink: look.DIM, wrap: true }) }
+        if detail != "" { t.text(detail, toile.Type { size: 12.0, line: 18.0, ink: 0x9b9ba3ff, wrap: true }) }
     }
 }
 priv fn pill(mut t: toile.Tree, text: str, ink: u32) { t.text(text, toile.Type { size: 11.5, ink }, toile.Box { bg: (ink & 0xffffff00) | 22, radius: 12.5, px: 8.0, py: 3.0 }) }
@@ -227,76 +238,6 @@ priv fn wrap(mut t: toile.Tree, room: f32, widths: Vec<f32>, one: |u64, mut toil
 
 // ---------------------------------------------------------------------------------------- Fenêtre
 
-pub fn view(d: desk.Desk, p: Panel, rail: f32, left: f32, mut t: toile.Tree) needs { prose.Ruler } {
-    let side = !d.solo && d.info.w > 980.0
-    t.row(toile.Box { h: 48.0, pl: rail + (if side { left + 16.0 } else { 46.0 }), pr: 10.0, gap: 4.0 }) { mut t =>
-        if !p.index { bouts.action(mut t, icones.BACK, "Tous les réglages", go(.Index)) }
-        t.text("Réglages", toile.Type { size: 13.5 }, toile.Box { px: 8.0 })
-        t.col(toile.Box { flex: 1.0, h: toile.FULL }) { mut t => t.on_down(.Grab) }
-        bouts.action(mut t, icones.CLOSE, "Fermer les réglages  Échap", .Settings)
-    }
-    t.row(toile.Box { flex: 1.0, w: toile.FULL, align: .Start }) { mut t =>
-        if !d.solo { cadre.strip(d, rail, mut t) }
-        if side { t.col(toile.Box { w: left + 16.0, h: toile.FULL, clip: true }) { mut t => cote.view(d, left, mut t) } }
-        t.col(toile.Box { flex: 1.0, h: toile.FULL, pr: 8.0, pb: 8.0 }) { mut t =>
-            t.row(toile.Box { flex: 1.0, w: toile.FULL, justify: .Center, align: .Stretch, radius: 16.0, bg: look.BG, clip: true }) { mut t =>
-                t.col(toile.Box { id: toile.name(if p.index { "reglages-liste" } else { "reglages-page" }), max_w: if p.index { 640.0 } else { 796.0 }, flex: 1.0, px: 24.0, pt: if p.index { 26.0 } else { 31.0 }, pb: 24.0, gap: if p.index { 14.0 } else { 16.0 }, rise: 6.0, rise_ms: 170.0 }) { mut t => if p.index { index(p, mut t) } else { page(d, p, d.page.width - 48.0, mut t) } }
-            }
-        }
-    }
-}
-
-/// La première page que montre la recherche.
-pub fn first(p: Panel) -> Page {
-    let q = cherche.fold(p.query.text.trim())
-    for k in PAGES { let (name, _, about, _) = k.info(); let text = cherche.fold("$name $about ${k.words()}"); if q.split(" ").all({ w => text.contains(w) }) { return k } }
-    .General
-}
-
-priv fn index(p: Panel, mut t: toile.Tree) {
-    t.row(toile.Box { h: 40.0, px: 12.0, gap: 8.0, radius: 11.0, bg: 0xffffff0b }) { mut t => t.icon(icones.SEARCH, 16.0, look.DIM); t.hole(QUERY, toile.Box { flex: 1.0, h: 30.0, cursor: .Text }) }
-    let q = cherche.fold(p.query.text.trim())
-    let none = true
-    t.col(toile.Box { gap: 2.0 }) { mut t =>
-        for k in 0..8u64 {
-            let (name, icon, about, _) = PAGES[k].info()
-            let text = cherche.fold("$name $about ${PAGES[k].words()}")
-            if !q.split(" ").all({ w => text.contains(w) }) { continue }
-            none = false
-            t.row(toile.Box { id: toile.name("section", k), h: 40.0, px: 10.0, gap: 12.0, radius: 9.0, group: true, hover: 0xffffff0b, rise: 7.0, rise_ms: 150.0 + k.to_f32() * 22.0 }) { mut t =>
-                t.on(go(.Go(PAGES[k])))
-                t.control(icon, 17.0, look.SOFT)
-                t.text(name, toile.Type { size: 14.0 })
-                t.text(about, toile.Type { size: 12.0, ink: look.DIM, cut: true, at: 1.0 }, toile.Box { flex: 1.0 })
-                bouts.keycap(mut t, "⌘${k + 1}")
-            }
-        }
-    }
-    if none { bouts.label(mut t, "Aucun réglage trouvé", 12.0, look.DIM, toile.Box { px: 12.0 }) }
-}
-
-priv fn page(d: desk.Desk, p: Panel, room: f32, mut t: toile.Tree) needs { prose.Ruler } {
-    let (name, _, about, method) = p.page.info()
-    let w = std.num.min<f32>(room, 748.0)
-    let busy = p.asked != ""
-    let local = method == ""
-    t.row(toile.Box { gap: 12.0 }) { mut t =>
-        t.col(toile.Box { flex: 1.0, gap: 4.0 }) { mut t => t.text(name, toile.Type { size: 24.0, line: 31.0 }); t.text(about, toile.Type { size: 13.0, line: 19.0, ink: look.DIM, wrap: true }) }
-        if !busy && p.confirm is .None && p.skill is .None && !local { bouts.action(mut t, icones.REFRESH6, "Actualiser", go(.Reload)) }
-    }
-    if p.source is .Some(i) && i < d.chats.len() && d.chats[i].gate is .Some(_) { t.row(toile.Box {}) { mut t => pill(mut t, "L’agent attend ton accord · retourne à la conversation.", AMBER) } }
-    if p.note != "" { t.text(p.note, toile.Type { size: 12.0, ink: if p.bad { AMBER } else { GREEN }, wrap: true }, toile.Box { px: 8.0, py: 8.0, bg: 0x192028ff, radius: 6.0 }) }
-    if busy && p.login is .None { t.row(toile.Box { gap: 8.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, if p.editing() { "Enregistrement…" } else { "Lecture du CLI…" }) } }
-    let filtered = !local && p.confirm is .None && p.skill is .None && p.data is .Some(_) && p.page != .General
-    if filtered { filters(p, mut t) }
-    t.col(toile.Box { id: LIST, flex: 1.0, w: toile.FULL, scroll: true }) { mut t =>
-        t.col(toile.Box { id: toile.name("reglage", index_of(p.page)), w: toile.FULL, pb: 16.0, rise: 4.0, rise_ms: 145.0 }) { mut t =>
-            if p.confirm is .Some(op) { access(p, op, mut t) } else if p.skill is .Some(_) { skill_form(mut t) } else if p.page == .Agents { if p.role is .Some(f) { role_form(d, f, w, mut t) } else { roles(d, mut t) } } else if p.page == .Look { looks(d, w, mut t) } else if p.page == .Keys { keys(d, p, mut t) } else if p.data is .Some(got) {
-                match p.page { .General => general(d, got, mut t), .Models => models(d, p, got, w, mut t), _ => catalog(d, p, got, mut t) }
-            }
-        }
-    }
-}
 
 priv fn filters(p: Panel, mut t: toile.Tree) {
     let empty = p.query.text.trim() == ""
@@ -308,6 +249,7 @@ priv fn filters(p: Panel, mut t: toile.Tree) {
             t.hole(QUERY, toile.Box { flex: 1.0, h: 30.0, cursor: .Text })
             if empty { bouts.keycap(mut t, "⌘ F") } else { bouts.action(mut t, icones.CLOSE, "Effacer la recherche", go(.Clear(false)), 23.0) }
         }
+        if p.page == .Keys || p.page == .Archives { return }
         t.row(toile.Box { gap: 2.0, px: 3.0, py: 3.0, radius: 9.0, bg: 0xffffff08 }) { mut t =>
             for k in 0..3u64 {
                 let on = k == p.scope
@@ -321,68 +263,7 @@ priv fn filters(p: Panel, mut t: toile.Tree) {
     }
 }
 
-// --------------------------------------------------------------------------------------- Général
 
-priv fn switch(mut t: toile.Tree, icon: u32, name: str, detail: str, on: bool, m: desk.Msg) { tile(mut t, 55.0) { mut t => t.icon(icon, 18.0, look.DIM); desc(mut t, name, detail); bouts.toggle(mut t, on, m) } }
-
-priv fn badge(mut t: toile.Tree, key: str) { t.row(toile.Box { w: 28.0, h: 28.0, radius: 6.0, justify: .Center, bg: 0xffffff09 }) { mut t => t.icon(sign(key), 15.0, 0xb9b9bfff) } }
-
-priv fn general(d: desk.Desk, got: Data, mut t: toile.Tree) needs { prose.Ruler } {
-    heading(mut t, "Apparence sur ce Mac")
-    switch(mut t, icones.LAYERS, "Liquid Glass", "Onglet actif et saisie · sur macOS 26 et ultérieur", !d.mat, .Mat)
-    heading(mut t, "Mises à jour")
-    tile(mut t, 55.0) { mut t => t.icon(icones.REFRESH6, 18.0, look.DIM); desc(mut t, "Version ${palette.VERSION}", "Construite sur ce Mac · « ./bundle.sh » dans son dossier la remplace") }
-    heading(mut t, "Rédaction")
-    switch(mut t, icones.THREAD, "Réponses suggérées", "Ta prochaine réponse probable, en gris · Tab pour la reprendre · une petite requête par tour", d.suggest, go(.Suggest))
-    heading(mut t, "Fin de réponse")
-    tile(mut t, 64.0) { mut t =>
-        t.icon(icones.CHECKS, 18.0, look.DIM)
-        desc(mut t, "Signal sonore", "La pastille du Dock indique le nombre de fils non lus.")
-        t.row(toile.Box { gap: 2.0, bg: 0xffffff0d, radius: 9.0, px: 3.0, py: 3.0 }) { mut t =>
-            let modes = ["Jamais", "En arrière-plan", "Toujours"]
-            for k in 0..modes.len() {
-                let on = k == d.chime
-                t.row(toile.Box { px: 9.0, h: 26.0, radius: 6.0, bg: if on { 0xffffff19 } else { 0 }, glide: 0xffffff15 }) { mut t =>
-                    t.on(go(.Chime(k)))
-                    t.text(modes[k], toile.Type { size: 12.5, ink: if on { look.TEXT } else { look.DIM } })
-                }
-            }
-        }
-    }
-    heading(mut t, "Quotas")
-    switch(mut t, icones.GAUGE, "Alertes", "Quand une limite ne tiendra pas, ou qu’une réinitialisation ChatGPT expire", d.alerts, go(.Alerts))
-    for k in 0..FLAGS.len() {
-        let (key, name, detail, _) = FLAGS[k].clone()
-        if k == 0 { heading(mut t, "Contexte") } else if k == 1 { heading(mut t, "Fiabilité") } else if k == 4 { heading(mut t, "Images") }
-        let now = got.get(key)
-        if now != "true" && now != "false" { continue }
-        let on = now == "true"
-        tile(mut t, 55.0) { mut t =>
-            badge(mut t, key)
-            desc(mut t, name, detail)
-            if got.restart.contains(key) { pill(mut t, "Nouvel agent", AMBER) }
-            if got.own(key) != "null" { reset(mut t, key) }
-            bouts.toggle(mut t, on, go(.Set { key: key.clone(), value: if on { "false" } else { "true" } }))
-        }
-    }
-    heading(mut t, "Limites et délais")
-    for c in COUNTS {
-        let (key, name, step, max) = c.clone()
-        let read: Option<u64> = try std.num.parse_u64(got.get(key))
-        let .Some(n) = read else { continue }
-        tile(mut t, 55.0) { mut t =>
-            badge(mut t, key)
-            t.text(name, toile.Type { size: 14.0, line: 20.0 }, toile.Box { flex: 1.0 })
-            if got.restart.contains(key) { pill(mut t, "Nouvel agent", AMBER) }
-            if got.own(key) != "null" { reset(mut t, key) }
-            bouts.button(mut t, "−", go(.Set { key: key.clone(), value: "${n.saturating_sub(step)}" }))
-            t.row(toile.Box { min_w: 62.0, justify: .Center }) { mut t => t.text(palette.number(n), toile.Type { size: 12.0, face: look.FACE_MENLO }) }
-            bouts.button(mut t, "+", go(.Set { key: key.clone(), value: "${std.num.min<u64>(n + step, max)}" }))
-        }
-    }
-}
-
-// --------------------------------------------------------------------------------------- Modèles
 
 priv fn reference(value: str) -> str { let pair = std.json.decode<Vec<str>>(value) ?? []; if pair.len() == 2 && pair[0] != "" && pair[1] != "" { "${pair[0]}/${pair[1]}" } else { "" } }
 
@@ -498,7 +379,7 @@ priv fn skill(v: Item, mut t: toile.Tree) {
         t.text(if v.place == "" { source } else { "$source  ·  ${v.place}" }, toile.Type { size: 12.0, ink: look.DIM, cut: true })
     }
     pill(mut t, if v.on != v.active { "En attente" } else if v.active { "Active" } else { "Inactive" }, if v.on != v.active { AMBER } else if v.active { GREEN } else { look.DIM })
-    bouts.toggle(mut t, v.on, go(.Skill { path: v.path.clone(), on: !v.on }))
+    toggle(mut t, v.on, go(.Skill { path: v.path.clone(), on: !v.on }))
 }
 
 priv fn server(v: Item, mut t: toile.Tree) {
@@ -614,7 +495,7 @@ priv fn role_form(d: desk.Desk, f: Form, w: f32, mut t: toile.Tree) needs { pros
             for o in offers { widths.push(t.keep.width(o.2, 13.0, 0) + 26.0 + (if o.1 is .Some(_) { 23.0 } else { 0.0 })) }
             wrap(mut t, w - 32.0, widths) { k, mut t => let o = offers[k].clone(); chip(mut t, o.2, o.0 == f.model, go(.RoleModel(o.0.clone()))) { mut t => if o.1 is .Some(m) { bouts.small(mut t, m, 15.0) } } }
         }
-        t.row(toile.Box { gap: 12.0 }) { mut t => desc(mut t, "Ne modifie aucun fichier", "Consigne donnée au modèle : le CLI ne l’impose pas."); bouts.toggle(mut t, f.read, go(.RoleRead)) }
+        t.row(toile.Box { gap: 12.0 }) { mut t => desc(mut t, "Ne modifie aucun fichier", "Consigne donnée au modèle : le CLI ne l’impose pas."); toggle(mut t, f.read, go(.RoleRead)) }
         t.col(toile.Box { gap: 8.0 }) { mut t =>
             bouts.label(mut t, "Consignes  ·  ⇧ ↵ pour une nouvelle ligne")
             field(mut t, TEXT, std.num.clamp<f32>(f.text.rows.len().to_f32() * draft.LEAD + 8.0, 96.0, 140.0))
@@ -625,36 +506,20 @@ priv fn role_form(d: desk.Desk, f: Form, w: f32, mut t: toile.Tree) needs { pros
 
 // -------------------------------------------------------------------------------------- Apparence
 
-priv fn line(mut t: toile.Tree, name: str, detail: str, body: |mut toile.Tree| -> ()) { t.col(toile.Box { gap: 12.0, py: 16.0, rim_b: 0xffffff0f }) { mut t => desc(mut t, name, detail); body(mut t) } }
-
-priv fn looks(d: desk.Desk, _w: f32, mut t: toile.Tree) {
-    line(mut t, "Accent", "Sélection, liens et éléments actifs.") { mut t =>
-        t.row(toile.Box { gap: 8.0 }) { mut t => for k in 0..look.ACCENTS.len() { let a = look.ACCENTS[k].clone(); chip(mut t, a.1, d.style.accent == a.0, go(.Accent(a.0.clone()))) { mut t => t.dot(look.tone(0x86defcff, k, 0), 13.0, 6.5) } } }
-    }
-    line(mut t, "Fond", "Teinte et profondeur des surfaces.") { mut t =>
-        t.row(toile.Box { gap: 8.0 }) { mut t =>
-            for k in 0..look.BASES.len() {
-                let b = look.BASES[k].clone()
-                chip(mut t, b.1, d.style.base == b.0, go(.Base(b.0.clone()))) { mut t => t.row(toile.Box { w: 18.0, h: 18.0, justify: .Center }) { mut t => t.dot(look.tone(look.BG, 0, k), 18.0, 5.0, 0xffffff24, toile.Box { abs: true, left: 0.0, top: 0.0 }); t.dot(look.tone(look.RAISED_2, 0, k), 8.0, 2.0) } }
-            }
-        }
-    }
-    line(mut t, "Texte des réponses", "Prose, code et tableaux du chat.") { mut t => t.row(toile.Box { gap: 8.0 }) { mut t => for s in look.SIZES { chip(mut t, s.1, d.style.text == s.0, go(.Size(s.0.clone()))) { mut t => let _ = t } } } }
-    line(mut t, "Largeur du fil", "Si la fenêtre le permet.") { mut t => t.row(toile.Box { gap: 8.0 }) { mut t => for s in look.WIDTHS { chip(mut t, s.1, d.style.width == s.0, go(.Width(s.0.clone()))) { mut t => let _ = t } } } }
-    tile(mut t, 55.0) { mut t => desc(mut t, "Verre", "Surfaces translucides de macOS. Désactivé : rendu mat."); bouts.toggle(mut t, !d.mat, .Mat) }
-    tile(mut t, 55.0) { mut t => desc(mut t, "Fond animé", "Vagues de l’accueil et des chats vides."); bouts.toggle(mut t, !d.field_paused, .PauseField) }
-    t.row(toile.Box { pt: 16.0 }) { mut t => bouts.button(mut t, "Rétablir l’apparence d’origine", go(.PlainLook)) }
-}
 
 priv fn keys(d: desk.Desk, p: Panel, mut t: toile.Tree) {
+    let any = false
     for (id, name, _) in raccourcis.LIST {
+        if !cherche.fold("$name ${raccourcis.shown(raccourcis.binding(id, d.keys, d.device.command_send))}").contains(cherche.fold(p.query.text.trim())) { continue }
+        any = true
         let now = p.recording == id
         tile(mut t, 44.0) { mut t =>
             t.text(name, toile.Type { size: 14.0 }, toile.Box { flex: 1.0 })
             if d.keys.any({ k => k.0 == id }) { bouts.action(mut t, icones.REFRESH6, "Revenir au raccourci d’origine", go(.Forget(id.clone()))) }
-            chip(mut t, if now { "Tape le raccourci…" } else { raccourcis.shown(raccourcis.of(id, d.keys)) }, now, go(.Record(id.clone()))) { mut t => let _ = t }
+            chip(mut t, if now { "Tape le raccourci…" } else { raccourcis.shown(raccourcis.binding(id, d.keys, d.device.command_send)) }, now, go(.Record(id.clone()))) { mut t => let _ = t }
         }
     }
+    if !any { bouts.label(mut t, "Aucun raccourci trouvé.", 13.0, MUTED, toile.Box { py: 12.0 }) }
 }
 
 test "les réponses du CLI deviennent des lignes, connectées d'abord" {

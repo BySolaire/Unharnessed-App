@@ -40,7 +40,7 @@ pub struct Stage {
     consent: Option<bool> = .None
     over: Option<palette.Overlay> = .None
     sought: u64 = 0
-    prefs: Option<reglages.Panel> = .None
+    pub prefs: Option<reglages.Panel> = .None
     leaving: bool = false
     held: Option<(u64, f32, f32)> = .None
     clicks: u32 = 1
@@ -146,14 +146,20 @@ pub fn Desk.stirring(d: Desk) -> u64 {
 /// Reçoit un message de n'importe quelle fenêtre, puis remet les autres à jour : un même agent peut être
 /// visible ailleurs.
 pub fn Desk.deliver(mut d: Desk, move p: Post, mut cmds: ui.Cmds<Post>) needs { World } {
-    if p.win != 0 && p.win != d.here { d.enter(p.win); quotas.close(mut d) }
+    if p.win != 0 && p.win != d.here {
+        d.enter(p.win)
+        if d.here != p.win { return }
+        quotas.close(mut d)
+    }
     d.on(p.m, mut cmds)
+    retire_panels(mut d)
     if d.others.len() == 0 { return }
     let back = d.here
     d.guest = true
     for w in d.windows() {
         if w == back { continue }
         d.enter(w)
+        if d.prefs is .Some(_) { tend_prefs(mut d) }
         provide { prose.Ruler.Host(d.host) } { d.arrange() }
         let places = chemins.seek(mut d)
         if liens.fetch(mut d) || places { provide { prose.Ruler.Host(d.host) } { d.arrange() } }
@@ -173,6 +179,7 @@ priv fn detach(mut d: Desk, i: u64) needs { World } {
     let s = Stage { win: MAIN + d.windowed, solo: true, index: i, tabs: [i] }
     s.tree.keep.photos.folder = "${d.dir}/sites"
     s.tree.keep.still = d.tree.keep.still
+    s.tree.keep.opaque = d.tree.keep.opaque
     d.others.push(move s)
 }
 
@@ -187,6 +194,8 @@ priv fn rejoin(mut d: Desk, win: u64) {
         if d.others[k].win != win { continue }
         let s = d.others.remove(k) catch { NotFound {} => return }
         back = s.tabs.clone()
+        // Une éviction (ex. archivage depuis une autre fenêtre) peut aussi fermer ce panneau.
+        if move s.prefs is .Some(p) { d.retired.push(move p) }
         break
     }
     let now = d.here
@@ -228,12 +237,17 @@ priv fn risks(d: Desk) -> Vec<str> {
 }
 
 /// Une écriture est en cours : on attend qu'elle finisse.
-priv fn blocked(d: Desk) -> bool { (if d.prefs is .Some(p) { p.editing() } else { false }) || d.chats.any({ c => c.review.busy }) }
+priv fn blocked(d: Desk) -> bool {
+    if d.prefs is .Some(p) && p.editing() { return true }
+    for s in d.others { if s.prefs is .Some(p) && p.editing() { return true } }
+    d.chats.any({ c => c.review.busy })
+}
 
 priv fn quit(mut d: Desk, mut cmds: ui.Cmds<Post>) needs { World } {
     if d.asking || blocked(d) { return }
     d.save()
     let list = risks(d)
+    if list.len() == 0 && d.device.ask_quit && !sure(d, "Quitter Unharnessed Blood ?", "Tes conversations et tes brouillons seront disponibles à la prochaine ouverture.", "Annuler", "Quitter") { return }
     if list.len() > 0 && d.free {
         for c in mut d.chats { c.queue.pause() }
         d.asking = true
@@ -260,4 +274,14 @@ test "une fenêtre détachée rend ses fils en se fermant" {
     d.others.push(Stage { win: 3, solo: true, index: 2, tabs: [2] })
     evict(mut d, 2)
     assert d.others.len() == 0 && d.tabs == [0, 1]
+}
+
+test "les réglages suivent leur fenêtre même quand une autre récupère le clavier" {
+    let d = Desk.new()
+    d.others.push(Stage { win: 2, prefs: .Some(reglages.Panel { page: .Providers, source: .Some(1), asked: "providers/login", client: rpc.Client.none(), query: draft.Draft.from("") }) })
+    assert d.prefs_for(1) == .Some(2) && d.prefs_for(0) is .None && blocked(d)
+    d.enter(2)
+    assert d.prefs_for(1) == .Some(2) && d.in_settings() && blocked(d)
+    d.enter(MAIN)
+    assert !d.in_settings() && d.prefs_for(1) == .Some(2)
 }

@@ -101,10 +101,17 @@ pub fn slug(title: str) -> str {
     out
 }
 
+/// Le préfixe vient de la liste des réglages. Le titre reste normalisé avant le contrôle de Git.
+pub fn tree_name(title: str, copy: bool, mode: u64) -> str {
+    let prefix = match mode { 1 => "feature/", 2 => "fix/", 3 => "", _ => if copy { "fil/" } else { "agent/" } }
+    let s = slug(title)
+    "$prefix${if s == "" { "copie" } else { s }}"
+}
+
 pub fn make_tree(mut d: desk.Desk, i: u64, copy: bool) needs { desk.World } {
-    let s = slug(d.chats[i].title())
+    let name = tree_name(d.chats[i].title(), copy, d.device.branch)
     let dir = d.chats[i].path.clone()
-    taches.script(mut d, .Tree { chat: i, copy }, dir, TREE, ["${if copy { "fil" } else { "agent" }}/${if s == "" { "copie" } else { s }}"])
+    taches.script(mut d, .Tree { chat: i, copy }, dir, TREE, [name])
 }
 
 test "l'état du dépôt et la liste des fichiers se lisent" {
@@ -113,4 +120,11 @@ test "l'état du dépôt et la liste des fichiers se lisent" {
     assert read_facts("") == Facts {}
     assert read_files(std.bytes.of_str("./a b\0src/é.rs\0")).len() == 2 && read_files(std.bytes.of_str("./a b\0"))[0] == "a b"
     assert slug("Réparer l’accueil !") == "reparer-l-accueil" && slug("…") == ""
+}
+
+test "les préfixes des worktrees ne reprennent jamais les séparateurs du titre" {
+    assert tree_name("Réparer l’accueil", true, 0) == "fil/reparer-l-accueil"
+    assert tree_name("…", false, 0) == "agent/copie"
+    assert tree_name("../a; b/", true, 1) == "feature/a-b"
+    assert tree_name("-Ticket", false, 2) == "fix/ticket" && tree_name("Sans", false, 3) == "sans"
 }

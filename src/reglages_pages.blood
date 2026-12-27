@@ -1,0 +1,215 @@
+/// Les options du Mac restent disponibles, même si le moteur ne répond pas.
+namespace reglages
+
+priv fn page(d: desk.Desk, p: Panel, w: f32, mut t: toile.Tree) needs { prose.Ruler } {
+    if p.source is .Some(i) && i < d.chats.len() && d.chats[i].gate is .Some(_) { bouts.label(mut t, "Une demande d’autorisation attend dans la conversation.", 13.0, AMBER, toile.Box { mb: 12.0 }) }
+    if p.note != "" { t.text(p.note, toile.Type { size: 13.0, ink: if p.bad { AMBER } else { GREEN }, wrap: true }, toile.Box { px: 12.0, py: 8.0, mb: 12.0, bg: CARD, radius: 8.0 }) }
+    if p.asked != "" && p.login is .None { t.row(toile.Box { gap: 8.0, mb: 12.0 }) { mut t => t.orb(orbe.still(.Think), look.ICE, 20.0); bouts.label(mut t, if p.editing() { "Enregistrement…" } else { "Lecture des réglages…" }) } }
+    if p.confirm is .Some(op) { access(p, op, mut t); return }
+    if p.skill is .Some(_) { skill_form(mut t); return }
+    if p.role is .Some(f) { role_form(d, f, w, mut t); return }
+    if p.page.filter() {
+        t.col(toile.Box { mb: 18.0 }) { mut t => filters(p, mut t) }
+    }
+    match p.page {
+        .General => general(d, mut t)
+        .Look => looks(d, mut t)
+        .Chat => writing(d, p, mut t)
+        .Diff => {
+            section(mut t, "Différences") { mut t =>
+                select(d, mut t, "Disposition", "Disposition à l’ouverture de la revue du dernier tour.", .Layout)
+                select(d, mut t, "Couleurs des changements", "Couleurs des suppressions et des ajouts dans la revue.", .Palette)
+            }
+            section(mut t, "Pull requests") { mut t => select(d, mut t, "Actualisation GitHub", "Pour le fil actif. Si un contrôle est en attente, Blood vérifie toutes les 10 secondes.", .Interval) }
+        }
+        .Voice => {
+            section(mut t, "Dictée") { mut t =>
+                select(d, mut t, "Langue", "Utilisée par la reconnaissance vocale d’Apple à la prochaine dictée.", .Language)
+                switch(mut t, "Ponctuation automatique", "Ajouter les points et les virgules pendant la transcription.", !d.device.no_punctuation, go(.Switch(.Punctuation)))
+                switch(mut t, "Transcrire uniquement sur ce Mac", "Si la langue n’est pas disponible hors ligne, la dictée ne démarre pas.", d.device.on_device, go(.Switch(.Local)))
+            }
+        }
+        .Keys => section(mut t, "Raccourcis clavier") { mut t =>
+            t.col(toile.Box { px: 12.0, py: 8.0 }) { mut t =>
+                bouts.label(mut t, "Clique sur une combinaison pour la modifier. Échap annule.", 12.0, MUTED, toile.Box { py: 6.0 })
+                keys(d, p, mut t)
+            }
+        }
+        .Threads => {
+            section(mut t, "Remettre à plus tard") { mut t =>
+                select(d, mut t, "Rappel rapide", "Premier délai proposé au clic droit sur une conversation.", .Snooze)
+                select(d, mut t, "Heure du matin", "Pour les prochains rappels « Demain matin » et « Lundi matin ».", .Morning)
+            }
+            if p.data is .Some(g) {
+                section(mut t, "Contexte") { mut t => flag(g, 0, mut t); count(g, 0, mut t); count(g, 1, mut t) }
+                section(mut t, "Reprise après une erreur") { mut t => flag(g, 1, mut t); flag(g, 2, mut t); flag(g, 3, mut t); count(g, 2, mut t); count(g, 3, mut t) }
+            }
+        }
+        .Agents => section(mut t, "Agents personnalisés") { mut t => t.col(toile.Box { px: 16.0, pb: 16.0 }) { mut t => roles(d, mut t) } }
+        .Projects => projects(d, mut t)
+        .Worktrees => section(mut t, "Branches") { mut t =>
+            select(d, mut t, "Préfixe de branche", "En mode automatique, une copie de fil utilise fil/ et un nouvel agent utilise agent/.", .Branch)
+            row(mut t, "Exemple", "Pour une conversation intitulée « Réparer l’accueil ».") { mut t => t.text(git.tree_name("Réparer l’accueil", true, d.device.branch), toile.Type { size: 12.0, face: look.FACE_MENLO, ink: look.SOFT }) }
+        }
+        .Maintenance => maintenance(d, mut t)
+        .About => about(d, mut t)
+        .Archives => archives(d, p, mut t)
+        .Models | .Providers | .Mcp | .Skills => if p.data is .Some(g) {
+            let heading = match p.page { .Models => "Catalogue", .Providers => "Comptes et accès", .Mcp => "Serveurs du moteur", _ => "Instructions réutilisables" }
+            section(mut t, heading) { mut t =>
+                t.col(toile.Box { px: 12.0, py: 8.0 }) { mut t =>
+                    if p.page == .Models { models(d, p, g, w - 26.0, mut t) } else { catalog(d, p, g, mut t) }
+                }
+            }
+        }
+    }
+}
+
+priv fn general(d: desk.Desk, mut t: toile.Tree) {
+    section(mut t, "Notifications") { mut t =>
+        switch(mut t, "Notifications macOS", "Quand Blood est en arrière-plan, signaler les réponses, les erreurs et les demandes d’autorisation.", d.device.notifications, .Notify)
+        select(d, mut t, "Son de fin de réponse", "Jouer un son quand l’agent termine sa réponse. Choisis une option pour l’écouter.", .Sound)
+        switch(mut t, "Seulement si tu dois intervenir", "Limiter les alertes des fils aux questions, aux erreurs et aux demandes d’autorisation.", d.device.needs_input, go(.Switch(.Needs)))
+        switch(mut t, "Notifications dans Blood", "Afficher une bannière quand un autre fil se termine ou attend ta réponse.", d.device.banner, go(.Switch(.Banner)))
+        switch(mut t, "Pastille du Dock", "Afficher le nombre de conversations non lues.", !d.device.hide_badge, go(.Switch(.Badge)))
+        switch(mut t, "Alertes de quota", "Prévenir si le quota risque de s’épuiser avant son renouvellement.", d.alerts, go(.Alerts))
+    }
+    section(mut t, "Barre latérale") { mut t =>
+        select(d, mut t, "Regrouper les conversations", "Par dossier de projet ou par état de l’agent.", .Group)
+        select(d, mut t, "Ordre des projets", "Les projets épinglés restent en tête de liste.", .Order)
+    }
+    section(mut t, "Navigation") { mut t =>
+        switch(mut t, "Recherche", "Afficher la loupe dans la barre latérale.", !d.device.hide_find, go(.Switch(.Find)))
+        switch(mut t, "Favoris", "Afficher le raccourci vers les conversations épinglées.", !d.device.hide_favorites, go(.Switch(.Favorites)))
+        switch(mut t, "Mission Control", "Afficher le raccourci vers les agents et leurs tâches.", !d.device.hide_missions, go(.Switch(.Missions)))
+    }
+    section(mut t, "Confirmations") { mut t =>
+        switch(mut t, "Désépinglage", "Demander confirmation avant de désépingler un projet ou de retirer un fil des favoris.", d.device.ask_unpin, go(.Switch(.Unpin)))
+        switch(mut t, "Quitter Blood", "Toujours demander confirmation. Si un travail est en cours, Blood te prévient dans tous les cas.", d.device.ask_quit, go(.Switch(.Quit)))
+        switch(mut t, "Archivage", "Demander confirmation avant d’archiver une conversation ou un groupe de fils.", d.device.ask_archive, go(.Switch(.Archive)))
+    }
+}
+
+priv fn looks(d: desk.Desk, mut t: toile.Tree) {
+    section(mut t, "Couleurs et thème") { mut t =>
+        select(d, mut t, "Fond", "Teinte de la fenêtre et des panneaux.", .Base)
+        select(d, mut t, "Couleur d’accent", "Liens, sélection et commandes actives.", .Accent)
+        switch(mut t, "Liquid Glass", "Transparence de l’onglet actif et de la saisie avec le fond Graphite sur macOS 26 ou ultérieur.", !d.mat, .Mat)
+    }
+    section(mut t, "Interface") { mut t =>
+        select(d, mut t, "Taille du texte", "Réponses, blocs de code et tableaux.", .Size)
+        select(d, mut t, "Largeur du chat", "Largeur maximale de la conversation.", .Width)
+        select(d, mut t, "Format de l’heure", "Pour les réponses, les rappels et les quotas.", .Time)
+        switch(mut t, "Quota utilisé", "Afficher la part consommée au lieu de la part restante.", d.device.consumed, go(.Switch(.Consumed)))
+        switch(mut t, "Transitions", "Animer l’ouverture des panneaux et les changements de réglage.", !d.device.no_transitions, go(.Switch(.Transitions)))
+        switch(mut t, "Fond animé", "Animer les vagues sur l’accueil et dans les nouveaux fils.", !d.field_paused, .PauseField)
+    }
+}
+
+priv fn writing(d: desk.Desk, p: Panel, mut t: toile.Tree) {
+    section(mut t, "Rédaction") { mut t =>
+        let follow = raccourcis.shown(raccourcis.binding("queue", d.keys, d.device.command_send))
+        select(d, mut t, "Raccourci d’envoi", if d.device.command_send { "Entrée passe à la ligne. $follow envoie après le tour en cours." } else { "Maj Entrée passe à la ligne. $follow envoie après le tour en cours." }, .Send)
+        switch(mut t, "Skills dans le menu /", "Proposer les commandes /skill: du moteur pendant la saisie.", !d.device.hide_skills, go(.Switch(.Skills)))
+        switch(mut t, "Réponses suggérées", "Appuie sur Tab pour reprendre la suggestion. Chaque proposition utilise une requête supplémentaire.", d.suggest, go(.Suggest))
+        if p.data is .Some(g) { flag(g, 4, mut t); flag(g, 5, mut t) }
+    }
+    section(mut t, "Messages de suivi") { mut t => select(d, mut t, "Pendant une réponse", "Envoyer le message à l’agent en cours ou attendre la fin du tour.", .Follow) }
+    section(mut t, "Fichiers") { mut t => select(d, mut t, "Ouvrir les liens locaux", "Blood ouvre les textes du projet et les images compatibles. Les autres fichiers s’affichent dans le Finder.", .Links) }
+    section(mut t, "Activité") { mut t =>
+        switch(mut t, "Déplier les actions des outils", "Les groupes que tu as déjà ouverts ou fermés gardent leur état.", d.device.show_steps, go(.Switch(.Steps)))
+        select(d, mut t, "Affichage des réponses", "L’animation progressive respecte le réglage de macOS « Réduire les animations ».", .Flow)
+    }
+}
+
+priv fn flag(g: Data, k: u64, mut t: toile.Tree) {
+    let (key, name, detail, _) = FLAGS[k].clone()
+    let value = g.get(key)
+    if value != "true" && value != "false" { return }
+    let on = value == "true"
+    row(mut t, name, detail) { mut t =>
+        if g.restart.contains(key) { pill(mut t, "Nouvel agent", AMBER) }
+        if g.own(key) != "null" { reset(mut t, key) }
+        toggle(mut t, on, go(.Set { key: key.clone(), value: if on { "false" } else { "true" } }))
+    }
+}
+
+priv fn count(g: Data, k: u64, mut t: toile.Tree) {
+    let (key, name, step, max) = COUNTS[k].clone()
+    let read: Option<u64> = try std.num.parse_u64(g.get(key))
+    let .Some(n) = read else { return }
+    row(mut t, name, if g.restart.contains(key) { "S’applique au prochain lancement de l’agent." } else { "" }) { mut t =>
+        if g.own(key) != "null" { reset(mut t, key) }
+        t.row(toile.Box { gap: 10.0 }) { mut t =>
+            button(mut t, "−", go(.Set { key: key.clone(), value: "${n.saturating_sub(step)}" }))
+            t.text(palette.number(n), toile.Type { size: 12.0, face: look.FACE_MENLO, at: 0.5 }, toile.Box { w: 70.0 })
+            button(mut t, "+", go(.Set { key: key.clone(), value: "${std.num.min<u64>(n, max - step) + step}" }))
+        }
+    }
+}
+
+priv fn projects(d: desk.Desk, mut t: toile.Tree) {
+    section(mut t, "Affichage") { mut t =>
+        switch(mut t, "Logos des projets", "Utiliser l’icône du projet dans la barre latérale quand elle est disponible.", !d.device.hide_logos, go(.Switch(.Logos)))
+        select(d, mut t, "Ordre des projets", "Les projets épinglés restent en tête de liste.", .Order)
+    }
+    section(mut t, "Projets sur ce Mac") { mut t =>
+        let rows = projets.active(d)
+        if rows.len() == 0 { row(mut t, "Aucun projet", "Ouvre un dossier pour le retrouver ici.") { mut t => let _ = t } }
+        for r in rows {
+            let path = r.path.clone()
+            t.row(toile.Box { min_h: 66.0, px: 15.0, gap: 12.0, rim_b: BORDER }) { mut t =>
+                if d.device.hide_logos || !blason.paint(d, path, 20.0, mut t) { t.icon(icones.FOLDER, 18.0, MUTED) }
+                t.col(toile.Box { flex: 1.0, gap: 3.0 }) { mut t =>
+                    t.text(projets.name(d, path), toile.Type { size: 14.0, cut: true })
+                    t.text(path, toile.Type { size: 12.0, ink: MUTED, cut: true })
+                }
+                button(mut t, if projets.pinned(d, path) { "Désépingler" } else { "Épingler" }, .Project { path: path.clone(), act: .Fix })
+                bouts.action(mut t, icones.REVEAL, "Afficher dans le Finder", .Project { path: path.clone(), act: .Reveal })
+                bouts.action(mut t, icones.MORE, "Actions du projet", .Folder(path.clone()))
+            }
+        }
+    }
+}
+
+priv fn archives(d: desk.Desk, p: Panel, mut t: toile.Tree) {
+    let q = cherche.fold(p.query.text.trim())
+    section(mut t, "Conversations archivées") { mut t =>
+        let n: u64 = 0
+        for i in 0..d.chats.len() {
+            let c: view chat.Chat = d.chats[i]
+            if !c.meta.archived || c.meta.deleted { continue }
+            let title = c.title()
+            let folder = projets.name(d, c.path)
+            if !cherche.fold("$title $folder").contains(q) { continue }
+            n += 1
+            if n > p.most { continue }
+            row(mut t, title, folder) { mut t => button(mut t, "Restaurer", go(.Recover(i))) }
+        }
+        if n == 0 { bouts.label(mut t, if q == "" { "Aucune conversation archivée." } else { "Aucun résultat." }, 13.0, MUTED, toile.Box { px: 16.0, py: 18.0 }) }
+        if n > p.most { t.row(toile.Box { px: 14.0, py: 10.0 }) { mut t => button(mut t, "Afficher plus", go(.More)) } }
+    }
+}
+
+priv fn maintenance(d: desk.Desk, mut t: toile.Tree) {
+    section(mut t, "Moteur") { mut t =>
+        row(mut t, "Unharnessed CLI", if d.cli is .Some(c) { if c.own != "" { "Moteur intégré à l’application." } else { "Moteur externe." } } else { "Aucun exécutable détecté." }) { mut t => button(mut t, "Choisir le CLI…", .PickCli) }
+        if d.picked { row(mut t, "Détection automatique", "Oublier le choix manuel pour les prochaines sessions.") { mut t => button(mut t, "Rétablir", .DetectCli) } }
+        if d.notice != "" { t.text(d.notice, toile.Type { size: 13.0, ink: MUTED, wrap: true }, toile.Box { px: 16.0, py: 12.0 }) }
+    }
+    section(mut t, "Données locales") { mut t =>
+        row(mut t, "Dossier de Blood", "Préférences, état des fenêtres et fichiers temporaires sur ce Mac.") { mut t => button(mut t, "Afficher dans le Finder", go(.ShowFolder)) }
+    }
+}
+
+priv fn about(d: desk.Desk, mut t: toile.Tree) {
+    let repo = "https://github.com/BySolaire/Unharnessed-App"
+    section(mut t, "Application") { mut t =>
+        row(mut t, "Unharnessed Blood", "Version ${palette.VERSION} pour macOS.") { mut t => button(mut t, "Code source", .Browse("$repo/tree/blood")) }
+        row(mut t, "Moteur", if d.cli is .Some(c) { if c.own != "" { "Unharnessed CLI intégré" } else { "Unharnessed CLI externe" } } else { "Aucun moteur disponible" }) { mut t => button(mut t, "Maintenance", go(.Go(.Maintenance))) }
+        row(mut t, "Guide", "Commandes et raccourcis de l’application.") { mut t => button(mut t, "Ouvrir", .Guide) }
+    }
+    section(mut t, "Informations légales") { mut t =>
+        row(mut t, "Licence MIT", "Projet indépendant, sans affiliation avec Unharnessed.") { mut t => button(mut t, "Lire la licence", .Browse("$repo/blob/blood/LICENSE")) }
+    }
+}

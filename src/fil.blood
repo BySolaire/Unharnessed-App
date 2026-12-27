@@ -30,7 +30,7 @@ pub struct Entry {
     pub group: Option<bool> = .None
     pub finish: Option<Finish> = .None
     /// Heure de la fin du tour, quand il s'est terminé dans cette fenêtre.
-    pub at: str = ""
+    pub at: Option<(u64, u64)> = .None
     pub motion: folio.Motion = folio.Motion {}
     pub cited: Vec<str> = []
     pub places: Vec<(str, str)> = []
@@ -54,6 +54,7 @@ pub struct Run { pub from_ns: u64, pub prompt: u64 }
 pub struct Copied { pub entry: u64, pub block: Option<u64>, pub at: u64 }
 
 pub struct Thread {
+    pub show_steps: bool = false
     pub entries: Vec<Entry> = []
     pub rows: Vec<Row> = []
     pub visible: Option<(u64, u64)> = .None
@@ -221,7 +222,7 @@ pub fn Thread.settle(mut t: Thread, now: u64) {
     for i in 0..t.entries.len() { if t.entries[i].running() { t.entries[i].status = "stopped"; land(mut t, i, now) } }
 }
 
-pub fn Thread.stop(mut t: Thread, end: acp.End, now: u64, clock: str) {
+pub fn Thread.stop(mut t: Thread, end: acp.End, now: u64, clock: Option<(u64, u64)>) {
     end_thought(mut t, now)
     t.settle(now)
     let .Some(run) = t.run else { return }
@@ -234,7 +235,7 @@ pub fn Thread.stop(mut t: Thread, end: acp.End, now: u64, clock: str) {
     }
     let last = t.entries.len() - 1
     t.entries[last].finish = .Some(Finish { end, spent_ns: now.saturating_sub(run.from_ns), actions: count, failed })
-    t.entries[last].at = clock.clone()
+    t.entries[last].at = clock
 }
 
 /// L'étape en cours : la forme de l'orbe et une phrase pour la pastille.
@@ -386,7 +387,7 @@ const WARN: u32 = 0xf5ae93ff
 /// La place de la pastille, qui flotte sur la fin du fil.
 pub const FOOT: f32 = 54.0
 
-pub struct Look { pub id: u64, pub tint: u32 = look.ICE, pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub gutter: f32 = 0.0, pub room: f32 = 600.0, pub foot: f32 = FOOT, pub pinned: bool = false, pub ready: bool = true, pub mark: marques.Mark = marques.Mark { icon: icones.GLYPH, ink: look.FROST } }
+pub struct Look { pub id: u64, pub show_steps: bool = false, pub immediate: bool = false, pub twelve: bool = false, pub tint: u32 = look.ICE, pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub gutter: f32 = 0.0, pub room: f32 = 600.0, pub foot: f32 = FOOT, pub pinned: bool = false, pub ready: bool = true, pub mark: marques.Mark = marques.Mark { icon: icones.GLYPH, ink: look.FROST } }
 
 /// Relit les messages qui ont changé, seulement dans les lignes montrées.
 priv fn refresh(mut t: Thread, row: u64) {
@@ -424,7 +425,9 @@ priv fn refresh(mut t: Thread, row: u64) {
 
 /// Choisit les lignes visibles et relit celles qui ont changé.
 pub fn prepare(mut t: Thread, o: Look) -> Span {
-    if t.width != o.width * o.scale { t.width = o.width * o.scale; for r in mut t.rows { r.h = 0.0 } }
+    if t.width != o.width * o.scale || t.show_steps != o.show_steps {
+        t.width = o.width * o.scale; t.show_steps = o.show_steps; t.remeasure()
+    }
     let n = t.rows.len()
     // La place du bas compte dans la dernière ligne : sa hauteur suit sans attendre l'image suivante.
     if n > 0 && t.rows[n - 1].h > 0.0 { t.rows[n - 1].h += o.foot - t.foot }
@@ -520,7 +523,7 @@ priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs 
         tr.col(toile.Box { id: group, gap: 8.0 }) { mut tr =>
             let block: Option<u64> = if t.copied is .Some(c) && c.entry == i { c.block } else { .None }
             let waiting = !writing && i + 1 == t.entries.len() && t.question() is .Some(_)
-            let wave: Option<toile.Wave> = if i + 1 == t.entries.len() && t.anchor is .None && t.range() is .None { e.motion.wave(now, tr.keep.still) } else { .None }
+            let wave: Option<toile.Wave> = if i + 1 == t.entries.len() && t.anchor is .None && t.range() is .None { e.motion.wave(now, tr.keep.still || o.immediate) } else { .None }
             if wave is .Some(_) { tr.keep.drift = true }
             tr.col(toile.Box {}) { mut tr => folio.view(e.blocs, i, folio.Look { wave, places: e.places.clone(), short: o.short, scale: o.scale, width: o.width, live: writing, waiting, copied: block }, mut tr) }
             if writing || wave is .Some(_) {
@@ -531,7 +534,7 @@ priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs 
                     small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.72 }, .Copy { entry: i, block: .None })
                     small(mut tr, icones.BRANCH6, "Branches Git du projet", false, if over { 1.0 } else { 0.0 }, .Branches)
                     small(mut tr, icones.PIN, if o.pinned { "Retirer des favoris  ⌘ D" } else { "Ajouter aux favoris  ⌘ D" }, o.pinned, if o.pinned || over { 1.0 } else { 0.72 }, .Favorite)
-                    if e.at != "" { bouts.label(mut tr, e.at, 11.5, 0x808087ff, toile.Box { ml: 4.0 }) }
+                    if e.at is .Some(time) { bouts.label(mut tr, chat.hour(time.0, time.1, o.twelve), 11.5, 0x808087ff, toile.Box { ml: 4.0 }) }
                 }
             }
         }
@@ -744,7 +747,7 @@ test "les étapes voisines partagent une ligne, et le défilement s'accroche aux
     assert t.anchor is .Some(a) && a.0 == 1 && (a.1 - 100.0).abs() < 0.1
     t.wheel(500.0, 400.0)
     assert !t.away()
-    t.stop(.Success, 9_000_000_003, "11:09")
+    t.stop(.Success, 9_000_000_003, .Some((11, 9)))
     assert t.entries[4].finish is .Some(f) && f.actions == 3 && f.spent_ns == 9_000_000_002
 }
 

@@ -7,7 +7,7 @@ priv fn perform_in(mut d: Desk, path: str, act: menus.Act) needs { World } {
         .Read => { for i in menus.under(d, path) { d.chats[i].unread = false; d.chats[i].held = false }; stir(mut d) }
         .CopyFolder => copy(d, path)
         .Reveal => if d.free { natif.reveal(path) }
-        .Fix => fix(mut d, path)
+        .Fix => if !projets.pinned(d, path) || !d.device.ask_unpin || sure(d, "Désépingler « ${projets.name(d, path)} » ?", "Le projet reste dans la liste.", "Annuler", "Désépingler") { fix(mut d, path) }
         .Rename => { let _ = lift(mut d); lay(mut d, .Project, path) }
         .Move => ask_place(mut d, path)
         .Archive => for i in menus.under(d, path) { archive(mut d, i) }
@@ -48,8 +48,16 @@ priv fn name_project(mut d: Desk, path: str, name: str) {
 priv fn forget(mut d: Desk, path: str) needs { World } {
     let ids = menus.under(d, path)
     if ids.any({ i => d.chats[i].busy() }) { return }
-    for i in ids { archive(mut d, i) }
-    if projets.pinned(d, path) { fix(mut d, path) }
+    // Confirmer en une fois, avant tout retrait de fil ou d’épingle.
+    let pinned = projets.pinned(d, path)
+    if (ids.len() > 0 && d.device.ask_archive) || (pinned && d.device.ask_unpin) {
+        let action = if ids.len() == 0 { "" } else if ids.len() == 1 { "La conversation sera archivée. " } else { "Les ${ids.len()} conversations seront archivées. " }
+        let pin = if pinned { "Le projet sera désépinglé. " } else { "" }
+        let label = if ids.len() > 0 { "Retirer et archiver" } else { "Retirer" }
+        if !sure(d, "Retirer « ${projets.name(d, path)} » de la liste ?", "${pin}${action}Les fichiers du projet restent en place.", "Annuler", label) { return }
+    }
+    for i in ids { archive(mut d, i, true) }
+    if pinned { fix(mut d, path) }
     d.recent.retain { p => p != path }
     vault.keep_recents(d.dir, d.recent)
     serveur.halt(mut d, path)
@@ -111,4 +119,25 @@ test "un projet déplacé garde ses fils, son nom et sa place" {
     name_project(mut d, "/neuf", "neuf")
     fix(mut d, "/neuf")
     assert d.projects.len() == 0
+}
+
+test "annuler le retrait d’un projet conserve son épingle et tous ses fils" {
+    provide { World } {
+        if std.sys.Env.var("UH_BLOOD_OUI") is .Some(_) { return }
+        let d = Desk.new()
+        d.free = false
+        d.recent = ["/p"]
+        d.chats.push(chat.open(vault.Entry { path: "/p" }))
+        d.chats.push(chat.open(vault.Entry { path: "/p" }))
+        d.device.ask_unpin = true
+        perform_in(mut d, "/p", .Fix)
+        perform_in(mut d, "/p", .Fix)
+        assert projets.pinned(d, "/p")
+        forget(mut d, "/p")
+        assert projets.pinned(d, "/p") && d.recent == ["/p"] && menus.under(d, "/p").len() == 2
+        d.device.ask_unpin = false
+        d.device.ask_archive = true
+        forget(mut d, "/p")
+        assert projets.pinned(d, "/p") && d.recent == ["/p"] && menus.under(d, "/p").len() == 2
+    }
 }

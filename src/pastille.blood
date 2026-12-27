@@ -198,7 +198,7 @@ priv fn foot_of(d: desk.Desk, c: chat.Chat, k: Kind, open: bool) -> Foot {
         .Question => Foot { icon: icones.QUESTION, title: "Question", note: if !open && c.asks() is .Some(q) { q.0 } else { "" } }
         .Limit => {
             let l = c.limit ?? chat.Limit {}
-            let note = if l.resets is .Some(at) { "${if l.resume { "Reprise" } else { "Retour" }} ${chat.clock(at, d.clock, d.zone)}" } else { "" }
+            let note = if l.resets is .Some(at) { "${if l.resume { "Reprise" } else { "Retour" }} ${chat.clock(at, d.clock, d.zone, d.device.twelve)}" } else { "" }
             Foot { icon: icones.GAUGE, title: "Limite atteinte", note, tools: (if l.resets is .None { 80.0 } else if l.resume { 74.0 } else { 148.0 }) + 28.0 }
         }
         .Low => Foot { icon: icones.GAUGE }

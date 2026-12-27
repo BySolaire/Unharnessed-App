@@ -9,6 +9,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
     let pane = if d.glass { d.pane() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
     let glassy = pane.w > 0.0
     let t = std.mem.replace(mut d.tree, toile.Tree {})
+    t.keep.instant = d.device.no_transitions
     t.brush.accent = d.accent
     t.brush.base = d.base
     t.keep.photos.writing = d.at() is .Some(w) && d.chats[w].busy()
@@ -57,8 +58,8 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
     if d.over is .Some(p) { let q = p.clone(); q.query.layout(20000.0); d.over = .Some(move q) }
     if d.prefs is .Some(_) {
         // Les consignes d'un rôle reviennent à la ligne dans leur cadre.
-        let wide = std.num.min<f32>(d.info.w - rail - (if !d.solo && d.info.w > 980.0 { l + 16.0 } else { 0.0 }) - 56.0, 748.0) - 56.0
-        for n in [1u8, 2, 3, 4] { pref_field(mut d, n) { mut e => { e.layout(if n == 4 { wide } else { 20000.0 }); if n == 4 { e.follow(132.0) } } } }
+        let wide = reglages.frame(d.info.w, d.info.h).body - 56.0
+        for n in [1u8, 2, 3, 4, 5] { pref_field(mut d, n) { mut e => { e.layout(if n == 4 { wide } else { 20000.0 }); if n == 4 { e.follow(132.0) } } } }
     }
     if at is .Some(i) {
         d.chats[i].review.name.layout(20000.0)
@@ -67,7 +68,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
         for n in mut d.chats[i].review.notes { n.text.layout(20000.0) }
     }
     let vista: f32 = if at is .Some(i) { t.keep.slide(2000 + i, if d.chats[i].is_empty() { 1.0 } else { 0.0 }, 460.0) } else { 0.0 }
-    let want = fil.Look { id: d.index, short, scale: apparence.scale(d.style), width: m.column, gutter: m.gap(), room: m.view }
+    let want = fil.Look { twelve: d.device.twelve, show_steps: d.device.show_steps, immediate: d.device.immediate, id: d.index, short, scale: apparence.scale(d.style), width: m.column, gutter: m.gap(), room: m.view }
     let span = fil.Span {}
     if at is .Some(i) {
         want.pinned = d.chats[i].meta.pinned
@@ -90,13 +91,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
     let now = d.now
     t.brush.under = 0x202021ff
     t.brush.solid = false
-    if d.prefs is .None && d.tour is .Some(q) { visite.view(d, q, mut t) } else if d.prefs is .Some(p) {
-        // Les réglages prennent toute la fenêtre ; les fils restent à portée, à gauche.
-        let from = rail + (if !d.solo && d.info.w > 980.0 { l + 16.0 } else { 46.0 - rail })
-        d.page = cadre.Page { x: from, top: 48.0, width: d.info.w - from - 8.0, height: d.info.h - 56.0, left: l, right: r, open: true }
-        t.rect(toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h, bg: look.RAISED })
-        reglages.view(d, p, rail, l, mut t)
-    } else {
+    if d.tour is .Some(q) { visite.view(d, q, mut t) } else {
         t.hole(cadre.BACK, toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h })
         cadre.title(d, m, open, mut t)
         t.row(toile.Box { flex: 1.0, align: .Start }) { mut t =>
@@ -120,7 +115,18 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
         }
     }
     if at is .Some(i) && !bare && d.prefs is .None && d.over is .None && d.chats[i].thread.pull.conflicts.len() > 0 && t.hot(carte.link()) && t.keep.rect(carte.link()) is .Some(z) { carte.versions(d.chats[i].thread.pull, z.x, z.y, d.info.h, mut t) }
-    if !d.guest && d.tour is .None { quotas.hovering(d, mut t) }
+    if !d.guest && d.tour is .None && d.prefs is .None { quotas.hovering(d, mut t) }
+    if d.prefs is .Some(p) { reglages.view(d, p, mut t) } else if d.tour is .None && d.over is .None && d.info.focused && d.banner is .Some(b) && b.0 < d.chats.len() {
+        t.row(toile.Box { id: toile.name("alerte-fil", b.0), abs: true, top: 54.0, right: 18.0, w: 318.0, px: 12.0, py: 9.0, gap: 10.0, radius: 11.0, rim: 0xffffff19, bg: look.RAISED, shadow: 2, block: true, rise: 6.0, rise_ms: 150.0 }) { mut t =>
+            t.on(.Go(b.0))
+            t.icon(icones.THREAD, 16.0, look.SOFT)
+            t.col(toile.Box { flex: 1.0 }) { mut t =>
+                t.text(d.chats[b.0].title(), toile.Type { size: 13.5, cut: true })
+                t.text(b.1, toile.Type { size: 12.5, ink: look.SOFT, cut: true })
+            }
+            bouts.action(mut t, icones.CLOSE, "Masquer", .DismissBanner, 24.0)
+        }
+    }
     if d.recovered && !d.guest && d.prefs is .None && d.tour is .None {
         t.row(toile.Box { abs: true, left: 14.0, top: cadre.HEIGHT + 8.0, gap: 8.0, px: 12.0, py: 4.0, radius: 8.0, bg: 0x213341ff, shadow: 2, block: true }) { mut t =>
             t.icon(icones.HISTORY, 16.0, look.ICE)
@@ -146,7 +152,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
         if code == accueil.FIELD {
             let center = if asleep { 0.5 } else { m.stage * 0.43 / m.height }
             let hole: Option<champ.Hole> = if asleep { .None } else { .Some(champ.Hole { at: ui.Rect.new(m.gap(), m.height - m.foot - m.tray, m.column, m.tray), radius: cadre.RADIUS }) }
-            champ.paint(mut stage, z, center, hole, d.field_paused || d.over is .Some(_), focused, px, py, mut k, mut b)
+            champ.paint(mut stage, z, center, hole, d.field_paused || d.over is .Some(_) || d.prefs is .Some(_), focused, px, py, mut k, mut b)
         }
         if at is .Some(i) && code >= volet.CODE && code <= volet.MAP + 1 {
             let p: view volet.Panel = d.chats[i].panel
@@ -162,9 +168,9 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
         if at is .Some(i) && code == carte.GRAPH { carte.paint(d.chats[i].thread.pull.motion, z, mut k, mut b) }
         if at is .Some(i) && code == carte.TITLE { redac.paint_draft(d.chats[i].thread.pull.title, "Titre", z, 4.0, 4.0, focused && d.focus == .Pull, mut k, mut b) }
         if at is .Some(i) && code == revue.NOTE { for n in d.chats[i].review.notes { if d.chats[i].review.editing == .Some(n.at) { redac.paint_draft(n.text, "Commentaire · Entrée pour valider", z, 4.0, 4.0, focused && d.focus == .Note, mut k, mut b) } } }
-        if d.prefs is .Some(p) && code >= reglages.QUERY && code <= reglages.TEXT {
+        if d.prefs is .Some(p) && code >= reglages.QUERY && code <= reglages.SEARCH {
             let n = (code - reglages.QUERY + 1).to_u8()
-            let words: str = match n { 1 => "Rechercher…", 2 => if p.skill is .Some(_) { "Nom · ex. revue-code" } else { "Nom du rôle" }, 3 => "Description", _ => "Ce que cet agent doit faire, et comment…" }
+            let words: str = match n { 5 => "Rechercher", 1 => "Filtrer…", 2 => if p.skill is .Some(_) { "Nom · ex. revue-code" } else { "Nom du rôle" }, 3 => "Description", _ => "Ce que cet agent doit faire, et comment…" }
             redac.paint_draft(pref_text(d, n), words, z, 4.0, 4.0, focused && d.focus == .Prefs(n) && d.over is .None, mut k, mut b)
         }
         if code == palette.SCREEN && d.over is .Some(o) && serveur.of(d, o.path) is .Some(s) { s.shell.paint(z, false, mut b) }

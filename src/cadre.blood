@@ -107,10 +107,10 @@ pub fn strip(d: desk.Desk, w: f32, mut t: toile.Tree) {
     for c in d.chats { waiting = waiting || (c.gate is .Some(_)); busy = busy || c.busy() }
     t.col(toile.Box { w, h: toile.FULL, align: .Center, pt: 6.0, pb: 10.0, gap: 5.0 }) { mut t =>
         tool(mut t, icones.HOME, "Accueil", d.at() is .None, .Home)
-        tool(mut t, icones.SEARCH, "Rechercher  ⌘ F", false, .Find(false))
-        tool(mut t, icones.PIN, "Favoris", false, .Find(true))
-        t.rect(toile.Box { w: 20.0, h: 1.0, mt: 4.0, mb: 4.0, bg: 0xffffff16 })
-        tool(mut t, icones.LAYERS, "Mission Control  ⇧ ⌘ M", d.in_control(), .Missions, if waiting { 0xffbf89ff } else if busy { look.ICE } else { 0 })
+        if !d.device.hide_find { tool(mut t, icones.SEARCH, "Rechercher  ⌘ F", false, .Find(false)) }
+        if !d.device.hide_favorites { tool(mut t, icones.PIN, "Favoris", false, .Find(true)) }
+        if !d.device.hide_missions { t.rect(toile.Box { w: 20.0, h: 1.0, mt: 4.0, mb: 4.0, bg: 0xffffff16 }) }
+        if !d.device.hide_missions { tool(mut t, icones.LAYERS, "Mission Control  ⇧ ⌘ M", d.in_control(), .Missions, if waiting { 0xffbf89ff } else if busy { look.ICE } else { 0 }) }
         t.space()
         quotas.dials(d, mut t)
         let empty = if d.at() is .Some(i) { !d.chats[i].browsing && d.chats[i].is_empty() } else { true }

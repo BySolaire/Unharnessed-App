@@ -42,7 +42,7 @@ pub fn toggle(mut d: desk.Desk) needs { natif.Mac } {
     d.chats[i].error = ""
     d.focus = .Draft
     d.voice = .Some(Session { chat: i, before: d.chats[i].draft.text.clone(), levels: Vec.filled(BARS, 0.0f32) })
-    natif.Mac.voice_start()
+    natif.Mac.voice_start(if d.device.language < 7 { d.device.language.to_i32() } else { 0 }, if d.device.no_punctuation { 0 } else { 1 }, if d.device.on_device { 1 } else { 0 })
 }
 
 /// Garde ce qui a été entendu et s'arrête tout de suite, avant un envoi.

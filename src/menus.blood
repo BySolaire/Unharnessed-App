@@ -64,17 +64,20 @@ priv fn keyed(m: Made, move l: natif.Line, id: str, here: bool) -> natif.Line {
 }
 
 /// Des moments habituels pour revenir à quelque chose, toujours après `now`.
-pub fn moments(now: u64, zone: i64) -> Vec<(str, u64)> {
+pub fn moments(now: u64, zone: i64, snooze: u64 = 0, morning: u64 = 0) -> Vec<(str, u64)> {
     let local = (now.to_i64() + zone).to_u64()
     let midnight = (now.to_i64() - (local % 86400).to_i64()).to_u64()
     let hour = local % 86400 / 3600
     // Le 1er janvier 1970 était un jeudi.
     let day = (local / 86400 + 4) % 7
     let monday = if day == 0 { 1 } else { 8 - day }
-    let out: Vec<(str, u64)> = [("Dans 1 heure", now + 3600)]
-    if hour < 18 { out.push(("Ce soir", midnight + 19 * 3600)) }
-    out.push(("Demain matin", midnight + 86400 + 9 * 3600))
-    if monday > 1 { out.push(("Lundi matin", midnight + monday * 86400 + 9 * 3600)) }
+    let (label, delay) = match snooze { 15 => ("Dans 15 minutes", 900u64), 30 => ("Dans 30 minutes", 1800u64), 120 => ("Dans 2 heures", 7200u64), _ => ("Dans 1 heure", 3600u64) }
+    let start = if morning >= 7 && morning <= 10 { morning } else { 9 }
+    let out: Vec<(str, u64)> = [(label, now + delay)]
+    let evening = midnight + 19 * 3600
+    if hour < 18 && evening > now + delay { out.push(("Ce soir", evening)) }
+    out.push(("Demain matin", midnight + 86400 + start * 3600))
+    if monday > 1 { out.push(("Lundi matin", midnight + monday * 86400 + start * 3600)) }
     out
 }
 
@@ -101,9 +104,9 @@ pub fn thread(d: desk.Desk, i: u64, tab: bool) -> (Vec<natif.Line>, Vec<Act>) {
         put(mut m, move later, .None)
         if c.meta.until > 0 { let l = line(0, "Remettre dans la liste"); l.sub = true; put(mut m, move l, .Later(0)) }
         let first = true
-        for (name, at) in moments(d.clock, d.zone) {
+        for (name, at) in moments(d.clock, d.zone, d.device.snooze, d.device.morning) {
             let (_, _, _, h, min) = chat.civil(at, d.zone)
-            let l = line(0, "$name · ${if h < 10 { "0" } else { "" }}$h:${if min < 10 { "0" } else { "" }}$min")
+            let l = line(0, "$name · ${chat.hour(h, min, d.device.twelve)}")
             l.sub = true
             l.rule = first
             first = false
@@ -170,9 +173,12 @@ pub fn thread(d: desk.Desk, i: u64, tab: bool) -> (Vec<natif.Line>, Vec<Act>) {
 }
 
 /// Les fils rangés sous un projet dans la liste affichée. Un fil remis à plus tard n'y est pas.
+/// Dans Réglages → Projets, les actions visent la liste active, même depuis les archives.
+priv fn archived(d: desk.Desk) -> bool { d.archived && !d.in_settings() }
+
 pub fn under(d: desk.Desk, path: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..d.chats.len() { let c: view chat.Chat = d.chats[i]; if c.path == path && c.meta.archived == d.archived && !c.meta.deleted && c.meta.until == 0 { out.push(i) } }
+    for i in 0..d.chats.len() { let c: view chat.Chat = d.chats[i]; if c.path == path && c.meta.archived == archived(d) && !c.meta.deleted && c.meta.until == 0 { out.push(i) } }
     out
 }
 
@@ -202,7 +208,7 @@ pub fn project(d: desk.Desk, path: str, real: bool, served: bool) -> (Vec<natif.
     let m = Made { keys: d.keys.clone() }
     let ids = under(d, path)
     let busy = ids.any({ i => d.chats[i].busy() })
-    if !d.archived {
+    if !archived(d) {
         let fresh = line(icones.COMPOSE, "Nouveau fil")
         fresh.off = !real
         put(mut m, keyed(m, move fresh, "new", d.at() is .Some(i) && d.chats[i].path == path), .New)
@@ -220,16 +226,16 @@ pub fn project(d: desk.Desk, path: str, real: bool, served: bool) -> (Vec<natif.
     put(mut m, line(icones.COPY, "Copier le chemin"), .CopyFolder)
     let fix = line(icones.PIN, if projets.pinned(d, path) { "Désépingler" } else { "Épingler" })
     let rename = line(icones.RENAME, "Renommer…")
-    if d.archived { rename.rule = true } else { fix.rule = true; put(mut m, move fix, .Fix) }
+    if archived(d) { rename.rule = true } else { fix.rule = true; put(mut m, move fix, .Fix) }
     put(mut m, move rename, .Rename)
     let place = line(icones.FOLDER, "Changer de dossier…")
     // Un agent au travail ne change pas de dossier en route.
     place.off = d.chats.any({ c => c.path == path && c.busy() })
     put(mut m, move place, .Move)
-    let last = if d.archived { line(icones.ARCHIVE, "Restaurer ${if ids.len() == 1 { "le fil" } else { "les ${ids.len()} fils" }}") } else { line(icones.CLOSE, "Retirer de la liste") }
+    let last = if archived(d) { line(icones.ARCHIVE, "Restaurer ${if ids.len() == 1 { "le fil" } else { "les ${ids.len()} fils" }}") } else { line(icones.CLOSE, "Retirer de la liste") }
     last.rule = true
     last.off = busy
-    put(mut m, move last, if d.archived { .Archive } else { .Forget })
+    put(mut m, move last, if archived(d) { .Archive } else { .Forget })
     (move m.lines, move m.acts)
 }
 
@@ -266,4 +272,14 @@ pub fn selection(link: str, selected: bool) -> (Vec<natif.Line>, Vec<Act>) {
         put(mut m, line(icones.COPY, "Copier le lien"), .CopyLink(link.clone()))
     }
     (move m.lines, move m.acts)
+}
+
+test "le rappel du matin est local et les choix ne se chevauchent pas" {
+    let now: u64 = 1798110540
+    let m = moments(now, 3600, 30, 7)
+    assert m[0].1 == now + 1800 && m[0].0 == "Dans 30 minutes"
+    assert chat.civil(m[2].1, 3600).3 == 7 && chat.civil(m[3].1, 3600).3 == 7
+    let late = moments(now + 21600, 0, 120, 10)
+    assert late[1].0 == "Demain matin" && chat.civil(late[1].1, 0).3 == 10
+    assert moments(now, 0, 99, 99) == moments(now, 0)
 }

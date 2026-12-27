@@ -101,7 +101,12 @@ pub fn usable(d: desk.Desk, model: str) -> Option<bool> {
 
 pub fn Part.over(p: Part, now: u64) -> bool { p.resets > 0 && p.resets <= now }
 /// Arrondi vers le bas : ne jamais promettre plus qu'il n'y a.
-pub fn Part.share(p: Part) -> str { if p.left > 0.0 && p.left < 1.0 { "< 1 %" } else { "${p.left.to_u64()} %" } }
+/// Seule la représentation s’inverse. Seuils et prévisions se calculent sur le restant.
+priv fn amount(left: f32, consumed: bool) -> f32 { if consumed { 100.0 - left } else { left } }
+pub fn Part.share(p: Part, consumed: bool = false) -> str {
+    let value = amount(p.left, consumed)
+    if value > 0.0 && value < 1.0 { "< 1 %" } else { "${value.to_u64()} %" }
+}
 pub fn Part.tone(p: Part) -> u32 { if p.left < 15.0 { 0xf07a7aff } else if p.left < 50.0 { 0xf5b82eff } else { 0x22c58bff } }
 priv fn Part.ink(p: Part, usual: u32) -> u32 { if p.left < 15.0 { 0xf2a55cff } else { usual } }
 priv fn Part.covers(p: Part, model: str) -> bool { p.model == "" || model.lower().contains(p.model.lower().replace(" ", "-")) }
@@ -136,15 +141,15 @@ priv fn wait(s: u64) -> str {
     if d == 0 && h == 0 { "${std.num.max<u64>(m, 1)} min" } else if d == 0 { "$h h ${if m < 10 { "0" } else { "" }}$m" } else if h == 0 { "$d j" } else { "$d j $h h" }
 }
 /// Une heure pour aujourd'hui ; plus loin, ce serait trop précis.
-priv fn around(at: u64, now: u64, zone: i64) -> str {
-    let text = chat.clock(at, now, zone)
+priv fn around(at: u64, now: u64, zone: i64, twelve: bool) -> str {
+    let text = chat.clock(at, now, zone, twelve)
     let parts = text.split(" à ")
     if parts.len() < 2 { "vers $text" } else if at > now + 43200 { "le ${parts[0]}" } else { "vers ${parts[1]}" }
 }
 priv fn capital(t: str) -> str { if t == "" { t.clone() } else { let n: u64 = 1; while n < t.len() && !ui.utf8_is_lead(t.byte(n)) { n += 1 }; "${t[..n].upper()}${t[n..]}" } }
 
 /// Toute la carte en une phrase, et si quelque chose ne va pas.
-priv fn verdict(s: State, now: u64, zone: i64) -> Option<(str, bool)> {
+priv fn verdict(s: State, now: u64, zone: i64, twelve: bool) -> Option<(str, bool)> {
     let any = false
     let first: Option<(u64, u64)> = .None
     let least: Option<f32> = .None
@@ -157,23 +162,23 @@ priv fn verdict(s: State, now: u64, zone: i64) -> Option<(str, bool)> {
         if q.1 > 0 && (first is .None || (first is .Some(f) && q.1 < f.0)) { first = .Some((q.1, k)) }
         least = .Some(std.num.min<f32>(least ?? 1000.0, p.left - q.0))
     }
-    if first is .Some(f) { return .Some((capital("à ce rythme, ${s.parts[f.1].subject()} épuisée ${around(f.0, now, zone)}"), true)) }
+    if first is .Some(f) { return .Some((capital("à ce rythme, ${s.parts[f.1].subject()} épuisée ${around(f.0, now, zone, twelve)}"), true)) }
     if !any { return .None }
     .Some((if least is .Some(n) { if n >= 10.0 { "Tu es large jusqu’au retour" } else { "Ça tient jusqu’au retour" } } else { "La période vient de commencer" }, false))
 }
 
 /// Ce qui mérite d'être dit, avec une clé qui ne change pas de toute la période.
 priv struct Alert { key: str, until: u64, text: str }
-priv fn Part.alert(p: Part, id: str, now: u64, zone: i64) -> Option<Alert> {
+priv fn Part.alert(p: Part, id: str, now: u64, zone: i64, twelve: bool) -> Option<Alert> {
     if p.resets == 0 || !p.short(now) { return .None }
     let what = p.subject()
     let out = if p.pace(now) is .Some(q) { q.1 } else { 0 }
-    .Some(Alert { key: "$id|$what|${(p.resets + 1800) / 3600}", until: p.resets, text: if p.left > 0.0 && out > 0 { "à ce rythme, $what épuisée ${around(out, now, zone)}" } else { "$what épuisée · retour dans ${wait(p.resets - now)}" } })
+    .Some(Alert { key: "$id|$what|${(p.resets + 1800) / 3600}", until: p.resets, text: if p.left > 0.0 && out > 0 { "à ce rythme, $what épuisée ${around(out, now, zone, twelve)}" } else { "$what épuisée · retour dans ${wait(p.resets - now)}" } })
 }
-priv fn alerts(id: str, s: State, now: u64, zone: i64) -> Vec<Alert> {
+priv fn alerts(id: str, s: State, now: u64, zone: i64, twelve: bool) -> Vec<Alert> {
     let out: Vec<Alert> = []
     // De vieux chiffres peuvent décrire une journée finie.
-    if now < s.read + 3600 { for p in s.parts { if p.alert(id, now, zone) is .Some(a) { out.push(a.clone()) } } }
+    if now < s.read + 3600 { for p in s.parts { if p.alert(id, now, zone, twelve) is .Some(a) { out.push(a.clone()) } } }
     for r in s.resets { if r.expires > now && r.expires < now + 86400 { out.push(Alert { key: "reset|${r.id}", until: r.expires, text: "une réinitialisation offerte expire dans ${wait(r.expires - now)}" }) } }
     out
 }
@@ -186,7 +191,7 @@ pub fn low(d: desk.Desk, c: chat.Chat) -> Option<(str, str, str)> {
     let s: view State = d.board.all[k]
     if d.clock > s.read + 3600 { return .None }
     let best: Option<Alert> = .None
-    for x in s.parts { if x.covers(p.1) && x.alert(p.0, d.clock, d.zone) is .Some(a) { if best is .None || (best is .Some(b) && a.until > b.until) { best = .Some(a.clone()) } } }
+    for x in s.parts { if x.covers(p.1) && x.alert(p.0, d.clock, d.zone, d.device.twelve) is .Some(a) { if best is .None || (best is .Some(b) && a.until > b.until) { best = .Some(a.clone()) } } }
     let a = best?
     if c.quiet == a.key { .None } else { .Some((a.key.clone(), NAMES[k].clone(), capital(a.text))) }
 }
@@ -439,7 +444,7 @@ pub fn watch(mut d: desk.Desk) needs { desk.World } {
     d.board.sent.retain { k => { let p = k.split("|"); k.starts_with("reset|") || (std.num.parse_u64(p[p.len() - 1]) ?? 0) * 3600 + 3600 >= now } }
     if !d.alerts { return }
     for k in 0..KNOWN.len() {
-        for a in alerts(KNOWN[k], d.board.all[k], now, d.zone) {
+        for a in alerts(KNOWN[k], d.board.all[k], now, d.zone, d.device.twelve) {
             if d.board.sent.contains(a.key) { continue }
             if !d.info.focused { desk.post(d, "${NAMES[k]} : ${a.text}") }
             d.board.sent.push(a.key.clone())
@@ -470,7 +475,7 @@ pub fn hover(mut d: desk.Desk) needs { desk.World } {
     d.board.ask = .None
     if goal is .Some(k) {
         if d.board.all[CHATGPT].redeem != .Sending { d.board.all[CHATGPT].redeem = .None }
-        for a in alerts(KNOWN[k], d.board.all[k], d.clock, d.zone) { if !d.board.seen.contains(a.key) { d.board.seen.push(a.key.clone()) } }
+        for a in alerts(KNOWN[k], d.board.all[k], d.clock, d.zone, d.device.twelve) { if !d.board.seen.contains(a.key) { d.board.seen.push(a.key.clone()) } }
     }
 }
 pub fn close(mut d: desk.Desk) { d.board.open = .None; d.board.goal = .None; d.board.due = 0 }
@@ -508,9 +513,9 @@ pub fn dials(d: desk.Desk, mut t: toile.Tree) {
             t.on(.Providers)
             let rings = s.rings()
             if rings.len() == 0 { t.gauge(15.5, 2.0, 0.0, look.DIM, 35.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
-            for n in 0..rings.len() { let p: view Part = s.parts[rings[n]]; t.gauge(15.5 - n.to_f32() * 3.5, 2.0, if p.over(d.clock) { 0.0 } else { p.left / 100.0 }, p.tone(), 35.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
+            for n in 0..rings.len() { let p: view Part = s.parts[rings[n]]; t.gauge(15.5 - n.to_f32() * 3.5, 2.0, if p.over(d.clock) { 0.0 } else { amount(p.left, d.device.consumed) / 100.0 }, p.tone(), 35.0, toile.Box { abs: true, left: 0.0, top: 0.0 }) }
             bouts.small(mut t, marques.provider(KNOWN[k], false), 14.0)
-            if d.alerts && alerts(KNOWN[k], s, d.clock, d.zone).any({ a => !d.board.seen.contains(a.key) }) { t.rect(toile.Box { abs: true, right: 0.0, top: 0.0, w: 7.0, h: 7.0, radius: 3.5, bg: 0xffbf89ff }) }
+            if d.alerts && alerts(KNOWN[k], s, d.clock, d.zone, d.device.twelve).any({ a => !d.board.seen.contains(a.key) }) { t.rect(toile.Box { abs: true, right: 0.0, top: 0.0, w: 7.0, h: 7.0, radius: 3.5, bg: 0xffbf89ff }) }
         }
     }
 }
@@ -533,9 +538,9 @@ pub fn hovering(d: desk.Desk, mut t: toile.Tree) needs { prose.Ruler } {
     let inner = WIDTH - 30.0
     t.col(toile.Box { id: toile.name("carte-quota"), abs: true, left: at.x + 43.0, bottom: low, w: WIDTH, px: 14.0, py: 12.0, rise: 5.0, rise_ms: 150.0, ..bouts.popover() }) { mut t =>
         t.row(toile.Box {}) { mut t => strong(mut t, NAMES[k], 15.0); t.space(); if s.plan != "" { small(mut t, s.plan, look.DIM, toile.Box {}, 13.0) } }
-        if verdict(s, d.clock, d.zone) is .Some(v) { small(mut t, v.0, if v.1 { 0xf5b82eff } else { look.SOFT }, toile.Box { mt: 2.0 }, 12.5, true) }
+        if verdict(s, d.clock, d.zone, d.device.twelve) is .Some(v) { small(mut t, v.0, if v.1 { 0xf5b82eff } else { look.SOFT }, toile.Box { mt: 2.0 }, 12.5, true) }
         for n in 0..s.parts.len() { limit(d, s, n, inner, mut t) }
-        if s.trouble != .None { small(mut t, if s.parts.len() > 0 { "Relevé : ${chat.clock(s.read, d.clock, d.zone)} · ${s.trouble.text()}" } else { s.trouble.text() }, look.DIM, toile.Box { mt: 8.0 }, 11.5, true) }
+        if s.trouble != .None { small(mut t, if s.parts.len() > 0 { "Relevé : ${chat.clock(s.read, d.clock, d.zone, d.device.twelve)} · ${s.trouble.text()}" } else { s.trouble.text() }, look.DIM, toile.Box { mt: 8.0 }, 11.5, true) }
         t.row(toile.Box { mt: 8.0, gap: 6.0 }) { mut t => t.on(.Quota(.More)); t.chevron(!d.board.brief, false, 11.0); small(mut t, "Détails", look.SOFT) }
         if !d.board.brief { reserve(d, k, s, mut t); rule(mut t); usage(d, k, inner, mut t) }
     }
@@ -561,18 +566,18 @@ priv fn limit(d: desk.Desk, s: State, n: u64, w: f32, mut t: toile.Tree) {
                 }
             }
             strong(mut t, if p.model != "" { p.model } else { p.period })
-            if !p.over(now) { small(mut t, "Reste ${p.share()}", look.TEXT); t.space(); if p.resets > 0 { small(mut t, "Retour dans ${wait(p.resets - now)}") } }
+            if !p.over(now) { small(mut t, if d.device.consumed { "Utilisé : ${p.share(true)}" } else { "Reste ${p.share()}" }, look.TEXT); t.space(); if p.resets > 0 { small(mut t, "Retour dans ${wait(p.resets - now)}") } }
         }
         if p.over(now) { small(mut t, "Renouvelé depuis le dernier relevé"); return }
         // Le repère sur la barre est là où mènerait un usage régulier.
         t.row(toile.Box { h: 5.0, mt: 4.0, mb: 4.0 }) { mut t =>
-            bar(mut t, w, p.left / 100.0, p.tone(), 5.0)
-            if pace is .Some(q) { t.row(toile.Box { abs: true, top: 0.0, left: w * std.num.clamp<f32>(q.0, 1.5, 98.5) / 100.0 - 3.0, w: 6.0, h: 5.0, justify: .Center, bg: 0x202022ff }) { mut t => t.rect(toile.Box { w: 2.0, h: 5.0, bg: p.tone() }) } }
+            bar(mut t, w, amount(p.left, d.device.consumed) / 100.0, p.tone(), 5.0)
+            if pace is .Some(q) { t.row(toile.Box { abs: true, top: 0.0, left: w * std.num.clamp<f32>(amount(q.0, d.device.consumed), 1.5, 98.5) / 100.0 - 3.0, w: 6.0, h: 5.0, justify: .Center, bg: 0x202022ff }) { mut t => t.rect(toile.Box { w: 2.0, h: 5.0, bg: p.tone() }) } }
         }
         let out = if pace is .Some(q) { q.1 } else { 0 }
         if p.left <= 0.0 || out > 0 {
             t.row(toile.Box {}) { mut t =>
-                small(mut t, if p.left <= 0.0 { "Épuisée" } else { "Épuisée ${around(out, now, d.zone)}" }, 0xf5b82eff)
+                small(mut t, if p.left <= 0.0 { "Épuisée" } else { "Épuisée ${around(out, now, d.zone, d.device.twelve)}" }, 0xf5b82eff)
                 t.space()
                 if out > 0 && pace is .Some(q) { small(mut t, "${std.f32.round(q.0 - p.left).to_i64()} % au-dessus du rythme") }
             }
@@ -670,15 +675,15 @@ pub fn account(d: desk.Desk, id: str, mut t: toile.Tree) {
     let .Some(k) = rank(id) else { return }
     let s: view State = d.board.all[k]
     let note = if s.trouble != .None { s.trouble.text() } else if s.parts.len() == 0 { "Lecture du quota…" } else { "" }
-    if s.trouble != .None && s.parts.len() > 0 { note = "Relevé : ${chat.clock(s.read, d.clock, d.zone)} · $note" }
+    if s.trouble != .None && s.parts.len() > 0 { note = "Relevé : ${chat.clock(s.read, d.clock, d.zone, d.device.twelve)} · $note" }
     t.col(toile.Box { pl: 48.0, pr: 4.0, pb: 11.0, gap: 2.0 }) { mut t =>
         for p in s.parts {
             t.row(toile.Box { gap: 12.0, h: 20.0 }) { mut t =>
                 t.text(if p.model != "" { "${p.period} · ${p.model}" } else { p.period }, toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { w: 130.0 })
                 if p.over(d.clock) { bouts.label(mut t, "Renouvelé depuis le dernier relevé"); return }
-                t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(p.left / 100.0, 3.0, 0xffffff1c, p.ink(look.ICE)) }
-                bouts.label(mut t, "${p.share()} restants", 12.0, p.ink(look.TEXT), toile.Box { w: 92.0 })
-                bouts.label(mut t, if p.resets > 0 { "Retour : ${chat.clock(p.resets, d.clock, d.zone)}" } else { "" }, 12.0, look.DIM, toile.Box { w: 150.0 })
+                t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(amount(p.left, d.device.consumed) / 100.0, 3.0, 0xffffff1c, p.ink(look.ICE)) }
+                bouts.label(mut t, if d.device.consumed { "${p.share(true)} utilisés" } else { "${p.share()} restants" }, 12.0, p.ink(look.TEXT), toile.Box { w: 92.0 })
+                bouts.label(mut t, if p.resets > 0 { "Retour : ${chat.clock(p.resets, d.clock, d.zone, d.device.twelve)}" } else { "" }, 12.0, look.DIM, toile.Box { w: if d.device.twelve { 176.0 } else { 150.0 } })
             }
         }
         if note != "" { bouts.label(mut t, note) }
@@ -697,13 +702,13 @@ pub fn card(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
         if first {
             first = false
             t.rect(toile.Box { h: 1.0, ml: -12.0, mr: -12.0, mt: 7.0, mb: 7.0, bg: 0xffffff12 })
-            t.row(toile.Box { h: 29.0, gap: 9.0 }) { mut t => bouts.small(mut t, marques.provider(m.0, false), 15.0); t.text("Quota restant", toile.Type { size: 12.5 }) }
+            t.row(toile.Box { h: 29.0, gap: 9.0 }) { mut t => bouts.small(mut t, marques.provider(m.0, false), 15.0); t.text(if d.device.consumed { "Quota utilisé" } else { "Quota restant" }, toile.Type { size: 12.5 }) }
         }
         t.row(toile.Box { h: 25.0, gap: 9.0, fade: if old { 0.6 } else { 1.0 } }) { mut t =>
-            t.tip("${if p.resets > 0 { "Quota renouvelé : ${chat.clock(p.resets, d.clock, d.zone)}" } else { "Quota restant" }}${if old { " · relevé : ${chat.clock(s.read, d.clock, d.zone)}" } else { "" }}")
+            t.tip("${if p.resets > 0 { "Quota renouvelé : ${chat.clock(p.resets, d.clock, d.zone, d.device.twelve)}" } else { if d.device.consumed { "Quota utilisé" } else { "Quota restant" } }}${if old { " · relevé : ${chat.clock(s.read, d.clock, d.zone, d.device.twelve)}" } else { "" }}")
             t.text(if p.model != "" { p.model } else { p.period }, toile.Type { size: 12.5, cut: true }, toile.Box { w: 66.0 })
-            t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(p.left / 100.0, 3.0, 0xffffff1c, p.ink(look.TEXT)) }
-            t.text(p.share(), toile.Type { size: 12.5, ink: p.ink(look.SOFT) })
+            t.row(toile.Box { flex: 1.0, h: 3.0 }) { mut t => t.level(amount(p.left, d.device.consumed) / 100.0, 3.0, 0xffffff1c, p.ink(look.TEXT)) }
+            t.text(p.share(d.device.consumed), toile.Type { size: 12.5, ink: p.ink(look.SOFT) })
         }
     }
 }

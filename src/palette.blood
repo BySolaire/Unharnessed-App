@@ -372,8 +372,8 @@ priv fn control(d: desk.Desk, mut t: toile.Tree) needs { prose.Ruler } {
                 for i in ids { mission(d, i, mut t) }
             }
             t.row(toile.Box { pt: 12.0, gap: 8.0, rim_t: 0xffffff14 }) { mut t =>
-                bouts.label(mut t, "Notifications macOS pour cette session", 12.0, look.DIM, toile.Box { flex: 1.0 })
-                bouts.toggle(mut t, d.notify, .Notify)
+                bouts.label(mut t, "Notifications macOS", 12.0, look.DIM, toile.Box { flex: 1.0 })
+                bouts.toggle(mut t, d.device.notifications, .Notify)
             }
         }
     }
@@ -460,7 +460,7 @@ priv fn server(d: desk.Desk, path: str, mut t: toile.Tree) {
 
 // ----------------------------------------------------------------------------------------- Guide
 
-pub const VERSION: str = "0.2.8"
+pub const VERSION: str = "0.2.9"
 
 priv fn guide(d: desk.Desk, mut t: toile.Tree) {
     let own = d.cli is .Some(c) && c.own != ""

@@ -36,16 +36,17 @@ pub fn view(d: desk.Desk, i: u64, m: cadre.Page, mut t: toile.Tree) needs { pros
 priv fn controls(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
     let busy = c.busy()
     let text = c.has_draft()
-    let steer = busy && !c.stopping && c.queue.edit is .None
+    let send_key = if d.device.command_send { "⌘ ↵" } else { "↵" }
+    let steer = busy && !d.device.enqueue && !c.stopping && c.queue.edit is .None
     let queue = !steer && (busy || c.queue.waiting() || c.queue.edit is .Some(_))
     let speaking = d.voice is .Some(_)
     t.row(toile.Box { mb: 7.0, px: 2.0, py: 2.0, gap: 2.0, radius: 11.0, bg: 0xffffff0d }) { mut t =>
         if busy && text { bouts.press(mut t, "arret-cote", 0, .Quiet, "Arrêter l’agent", .Stop) }
-        if steer && text { bouts.square(mut t, icones.QUEUE, "Envoyer après ce tour  ⌘ ↵", .Later) } else if !(busy && text) {
+        if steer && text { bouts.square(mut t, icones.QUEUE, "Envoyer après ce tour  ${raccourcis.shown(raccourcis.binding("queue", d.keys, d.device.command_send))}", .Later) } else if !(busy && text) {
             bouts.press(mut t, "voix", icones.MIC, if speaking { .Quiet } else { .Plain }, if speaking { "Terminer la dictée" } else { "Dicter le message" }, .Voice)
         }
         if busy && !text { bouts.press(mut t, "action", 0, .Stop, "Arrêter l’agent", .Stop) } else {
-            bouts.press(mut t, "action", if queue { icones.QUEUE } else { icones.UP }, if text && !c.stopping { .Ready } else { .Off }, if steer { "Envoyer maintenant à l’agent  ↵" } else if queue { "Envoyer après ce tour  ↵" } else { "Envoyer  ↵" }, .Send)
+            bouts.press(mut t, "action", if queue { icones.QUEUE } else { icones.UP }, if text && !c.stopping { .Ready } else { .Off }, if steer { "Envoyer maintenant à l’agent  $send_key" } else if queue { "Envoyer après ce tour  $send_key" } else { "Envoyer  $send_key" }, .Send)
         }
     }
 }

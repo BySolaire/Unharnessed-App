@@ -108,7 +108,7 @@ priv fn folder(d: desk.Desk, r: projets.Row, mut t: toile.Tree) {
         t.row(toile.Box { flex: 1.0, h: toile.FULL, pl: 10.0, pr: if live { 54.0 } else if pin { 26.0 } else { 10.0 }, gap: 9.0, radius: 8.0, group: true, glide: 0x29292bff }) { mut t =>
             t.on(if full { desk.Msg.Fold(path.clone()) } else if r.recent is .Some(k) { desk.Msg.Recent(k) } else { desk.Msg.NewIn(path.clone()) })
             t.tip(path)
-            if !blason.paint(d, path, 16.0, mut t) { t.control(icones.FOLDER, 16.0, look.SOFT) }
+            if d.device.hide_logos || !blason.paint(d, path, 16.0, mut t) { t.control(icones.FOLDER, 16.0, look.SOFT) }
             t.text(projets.name(d, path), toile.Type { size: SIZE, face: look.MEDIUM, ink: if full { look.TEXT } else { look.SOFT }, cut: true }, toile.Box { soft: true })
             if full { t.chevron(open, false, 11.0) }
             // L'épingle laisse sa place au « + » sous le pointeur ; le serveur reste à côté.
@@ -129,7 +129,7 @@ priv fn row(d: desk.Desk, i: u64, width: f32, inset: f32, mut t: toile.Tree) nee
     let why = waits(c)
     let name = c.title()
     let waiting = c.queue.items.len() > 0 && !c.busy()
-    let back = if c.meta.until > 0 { chat.clock(c.meta.until, d.clock, d.zone) } else { "" }
+    let back = if c.meta.until > 0 { chat.clock(c.meta.until, d.clock, d.zone, d.device.twelve) } else { "" }
     let away = d.elsewhere(i) is .Some(_)
     let has = why is .Some(_) || c.busy() || c.unread || away || c.meta.pinned
     let two = c.marks().len() > 1
@@ -281,7 +281,7 @@ priv fn inbox_row(d: desk.Desk, i: u64, g: Group, width: f32, mut t: toile.Tree)
     let on = d.index == i && !d.in_settings()
     let place = projets.name(d, c.path)
     let why = waits(c)
-    let when = if g == .Working { chat.brief(c.lasted(d.now)) } else if g == .Later { chat.clock(c.meta.until, d.clock, d.zone) } else { chat.ago(c.meta.touched, d.clock) }
+    let when = if g == .Working { chat.brief(c.lasted(d.now)) } else if g == .Later { chat.clock(c.meta.until, d.clock, d.zone, d.device.twelve) } else { chat.ago(c.meta.touched, d.clock) }
     let bright = g != .Idle || on
     let long = prose.count(when)
     let room = width - 50.0 - (if long == 0 { 0.0 } else if long > 8 { 92.0 } else { 46.0 })
@@ -300,7 +300,7 @@ priv fn inbox_row(d: desk.Desk, i: u64, g: Group, width: f32, mut t: toile.Tree)
                 if when != "" { bouts.label(mut t, when, 11.5, look.DIM, toile.Box { fade_hover: 0.0 }) }
             }
             t.row(toile.Box { h: 17.0, gap: 6.0 }) { mut t =>
-                if !blason.paint(d, c.path, 15.0, mut t) { initials(mut t, place) }
+                if d.device.hide_logos || !blason.paint(d, c.path, 15.0, mut t) { initials(mut t, place) }
                 t.text(prose.fit(why ?? place, 12.0, 0, std.num.max<f32>(room + 18.0, 18.0)), toile.Type { size: 12.0, ink: look.DIM, cut: true }, toile.Box { flex: 1.0 })
                 if c.meta.pinned { t.icon(icones.PIN, 11.0, look.DIM) }
                 if c.queue.items.len() > 0 && !c.busy() { bouts.label(mut t, "+${c.queue.items.len()}", 11.0, look.ICE) }

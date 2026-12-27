@@ -60,6 +60,22 @@ pub fn shown(key: str) -> str {
     std.text.join(out, " ")
 }
 
+/// Quand ⌘ Entrée sert à envoyer, la file garde une touche dédiée, sauf choix personnel.
+pub fn binding(id: str, own: Vec<(str, str)>, command_send: bool) -> str {
+    let normal = of(id, own)
+    if command_send && id == "queue" && normal == "cmd-enter" { "cmd-shift-enter" } else { normal }
+}
+
+pub fn send_conflict(own: Vec<(str, str)>) -> str {
+    for (id, label, _) in LIST {
+        let key = binding(id, own, true)
+        if key == "cmd-enter" || (id != "queue" && key == binding("queue", own, true)) {
+            return "${shown(key)} sert déjà à « $label ». Modifie ce raccourci avant de changer la touche d’envoi."
+        }
+    }
+    ""
+}
+
 /// Les aides citent la touche d'origine : celle de l'utilisateur la remplace.
 pub fn live(text: str, own: Vec<(str, str)>) -> str {
     for (id, key) in own {
@@ -92,4 +108,11 @@ test "chaque touche mène à une action, et une touche personnelle remplace l'an
     assert refuse("new", "g", []) != "" && refuse("new", "cmd-c", []) != "" && refuse("new", "cmd-k", []) != "" && refuse("new", "cmd-y", []) == ""
     let seen: Vec<str> = []
     for (_, _, k) in LIST { assert !seen.contains(k); seen.push(k.clone()) }
+}
+
+test "⌘ Entrée déplace la file sans écraser un raccourci personnel" {
+    assert binding("queue", [], false) == "cmd-enter" && binding("queue", [], true) == "cmd-shift-enter"
+    assert binding("queue", [("queue", "ctrl-y")], true) == "ctrl-y"
+    assert send_conflict([]) == "" && send_conflict([("review", "cmd-shift-enter")]) != ""
+    assert send_conflict([("queue", "ctrl-y"), ("review", "cmd-enter")]) != ""
 }

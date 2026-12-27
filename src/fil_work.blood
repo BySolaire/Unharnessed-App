@@ -4,6 +4,7 @@ namespace fil
 fn expanded(t: Thread, first: u64, end: u64) -> bool {
     if first >= end { return false }
     if t.entries[first].group is .Some(on) { return on }
+    if t.show_steps { return true }
     // Les avis du moteur restent lisibles. Un outil en échec ne force ni son groupe ni sa sortie.
     let notice = false
     let tools = false
@@ -167,4 +168,14 @@ test "le texte relu ne rejoue pas l'animation et la copie n'attend pas la fin de
         assert t.source(i, .None) == "Une réponse **complète**."
         assert t.entries[i].motion.wave(600000000, false) is .None
     }
+}
+
+test "le réglage des outils respecte chaque groupe ouvert ou fermé à la main" {
+    let t = Thread.new(false)
+    t.add(Entry { role: .Cell, text: "Action", status: "failed" })
+    assert !expanded(t, 0, 1)
+    let _ = prepare(mut t, Look { id: 0, show_steps: true })
+    assert expanded(t, 0, 1) && !t.entries[0].open
+    t.entries[0].group = .Some(false)
+    assert !expanded(t, 0, 1)
 }

@@ -72,6 +72,7 @@ pub enum Msg {
     OpenHit(u64)
     DetectCli
     Notify
+    DismissBanner
     Guide
     Archives
     Context { chat: u64, tab: bool }
@@ -288,6 +289,8 @@ pub struct Desk {
     pub over: Option<palette.Overlay> = .None
     pub sought: u64 = 0
     pub prefs: Option<reglages.Panel> = .None
+    pref_serial: u64 = 0
+    retired: Vec<reglages.Panel> = []
     pub roles: Vec<equipe.Role> = []
     pub suggest: bool = true
     /// Modèles qui n'ont pas su suggérer de réponse, et depuis quand.
@@ -299,7 +302,8 @@ pub struct Desk {
     /// Une navigation vient de quitter les réglages.
     leaving: bool = false
     pub menu: Option<menus.Open> = .None
-    pub notify: bool = false
+    pub device: vault.Device = vault.Device {}
+    pub banner: Option<(u64, str, u64)> = .None
     pub chime: u64 = 0
     pub badge: u64 = 0
     pub jobs: Vec<taches.Job> = []
@@ -381,6 +385,7 @@ pub fn Desk.start(mut d: Desk) needs { World } {
     let (style, keys) = apparence.load(d.dir)
     d.style = style.clone()
     d.keys = keys.clone()
+    if d.device.command_send && raccourcis.send_conflict(d.keys) != "" { d.device.command_send = false }
     d.dress()
     d.zone = natif.Mac.zone(d.clock.to_i64())
     visite.first(mut d)
@@ -412,12 +417,16 @@ priv fn shell_ready(mut d: Desk, path: str) needs { World } {
     for i in 0..d.chats.len() { if d.chats[i].phase == .Waiting { agent.wake(mut d, i) } }
 }
 
-/// Prévient seulement quand la fenêtre n'est pas devant.
-pub fn Desk.call(d: Desk, i: u64, what: str) needs { ui.desktop.Host, natif.Mac } {
-    if d.info.focused || d.others.any({ s => s.info.focused }) || !d.free { return }
+/// Les alertes locales sont réservées aux autres fils. Pas de doublon avec macOS.
+pub fn Desk.call(mut d: Desk, i: u64, what: str, needs_input: bool = true) needs { ui.desktop.Host, natif.Mac } {
+    if d.device.needs_input && !needs_input { return }
+    if d.info.focused || d.others.any({ s => s.info.focused }) {
+        if d.device.banner && !d.reading(i) { d.banner = .Some((i, what.clone(), d.now + 5_000_000_000)) }
+        return
+    }
+    if !d.free { return }
     natif.Mac.attention()
-    if d.notify { post(d, what) }
-    let _ = i
+    if d.device.notifications { post(d, what) }
 }
 
 pub fn Desk.restore(mut d: Desk, s: vault.Space) {
@@ -431,6 +440,7 @@ pub fn Desk.restore(mut d: Desk, s: vault.Space) {
     d.mat = s.mat
     d.access = s.access.clone()
     d.suggest = !s.no_suggestions
+    d.device = s.device.clone()
     d.chime = if s.chime <= 2 { s.chime } else { 0 }
     d.alerts = !s.no_quota_alerts
     d.board.sent = s.quota_sent.clone()
@@ -445,7 +455,7 @@ pub fn Desk.restore(mut d: Desk, s: vault.Space) {
 pub fn Desk.save(mut d: Desk) needs { std.sys.Fs } {
     d.dirty = .None
     if !d.writable { return }
-    let s = vault.Space { left: d.left.to_f64(), right: d.right.to_f64(), sidebar: d.sidebar, collapsed: d.collapsed.clone(), selected: d.at(), welcome: d.welcome.text.clone(), tabs: d.tabs.clone(), by_status: d.by_status, access: d.access.clone(), field_paused: d.field_paused, mat: d.mat, no_suggestions: !d.suggest, chime: d.chime, no_quota_alerts: !d.alerts, quota_sent: d.board.sent.clone(), projects: d.projects.clone() }
+    let s = vault.Space { device: d.device.clone(), left: d.left.to_f64(), right: d.right.to_f64(), sidebar: d.sidebar, collapsed: d.collapsed.clone(), selected: d.at(), welcome: d.welcome.text.clone(), tabs: d.tabs.clone(), by_status: d.by_status, access: d.access.clone(), field_paused: d.field_paused, mat: d.mat, no_suggestions: !d.suggest, chime: d.chime, no_quota_alerts: !d.alerts, quota_sent: d.board.sent.clone(), projects: d.projects.clone() }
     // La fenêtre principale, avec les fils des autres dans ses onglets.
     for w in d.others {
         if w.win == MAIN { s.selected = if w.index < d.chats.len() { .Some(w.index) } else { .None }; s.sidebar = w.sidebar; s.tabs = w.tabs.clone() }
@@ -482,8 +492,14 @@ pub fn Desk.leave(mut d: Desk) needs { World } {
     for c in mut d.chats { c.link.close(); c.thread.pull.link.close(); c.panel.close() }
     for j in mut d.jobs { j.link.close() }
     for e in mut d.errands { e.client.close() }
+    for w in mut d.others {
+        let pending = std.mem.take(mut w.prefs)
+        if move pending is .Some(p) { p.client.close() }
+    }
     let old = std.mem.take(mut d.prefs)
     if move old is .Some(p) { p.client.close() }
+    for p in mut d.retired { p.client.close() }
+    d.retired.clear()
 }
 
 // ---------------------------------------------------------------------------------- Navigation
@@ -532,7 +548,7 @@ priv fn hide(mut d: Desk, i: u64) {
 
 /// Un fil détaché et lu au premier plan ne compte pas comme un nouveau message.
 pub fn Desk.reading(d: Desk, i: u64) -> bool {
-    (d.index == i && d.info.focused) || d.others.any({ s => s.index == i && s.info.focused })
+    (d.index == i && d.info.focused && d.prefs is .None) || d.others.any({ s => s.index == i && s.info.focused && s.prefs is .None })
 }
 
 fn ring(mode: u64, background: bool) -> bool { mode == 2 || (mode == 1 && background) }
@@ -549,7 +565,7 @@ fn count_badge(d: Desk) -> u64 {
 
 priv fn dock_badge(mut d: Desk) needs { ui.desktop.Host } {
     if !d.free { return }
-    let n = count_badge(d)
+    let n = if d.device.hide_badge { 0 } else { count_badge(d) }
     if n == d.badge { return }
     d.badge = n
     let _ = try ui.desktop.set_dock_badge(if n == 0 { .None } else { .Some("$n") })

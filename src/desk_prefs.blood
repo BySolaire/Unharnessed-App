@@ -9,15 +9,12 @@ priv fn toggle_prefs(mut d: Desk) needs { World } {
     if d.prefs is .Some(_) { exit_prefs(mut d); return }
     let _ = lift(mut d)
     let _ = close_menus(mut d)
-    let p = reglages.Panel { query: draft.Draft.from(""), client: rpc.Client.none() }
-    // L'agent du fil affiché répond s'il est là ; sinon, un agent à part, sans session.
-    if d.tour is .None && d.at() is .Some(i) && d.chats[i].phase == .Ready && !d.chats[i].browsing { p.source = .Some(i) } else {
-        let got = agent.program(mut d, d.home, "full", [])
-        match move got { .Ok(l) => p.client.begin(move l), .Err(why) => { p.note = why.clone(); p.bad = true } }
-    }
-    d.prefs = .Some(move p)
-    d.focus = .Prefs(1)
-    load_page(mut d)
+    d.tip = .None
+    d.held = .None; d.writing = false
+    d.prefs = .Some(reglages.Panel { return_to: d.focus, origin: d.at(), query: draft.Draft.from(""), client: rpc.Client.none() })
+    d.focus = .Prefs(0)
+    d.tree.keep.scroll_to(reglages.NAV, 0.0)
+    d.tree.keep.scroll_to(reglages.LIST, 0.0)
 }
 
 priv fn exit_prefs(mut d: Desk) needs { World } {
@@ -26,8 +23,19 @@ priv fn exit_prefs(mut d: Desk) needs { World } {
     if p.editing() { p.note = "Opération en cours · attends la confirmation ou annule la connexion."; p.bad = true; d.prefs = .Some(move p); return }
     if p.login is .Some(_) { unlogin(mut d, mut p) }
     p.client.close()
-    d.focus = .Draft
+    let _ = d.tree.move_bar(true)
+    d.focus = if d.at() == p.origin { p.return_to } else { .Draft }
     if p.linked { refresh_empty(mut d) }
+}
+
+/// Lorsqu’un fil disparaît depuis une autre fenêtre, son client dédié ne doit pas survivre.
+priv fn retire_panels(mut d: Desk) needs { World } {
+    if d.retired.len() == 0 { return }
+    let pending = std.mem.take(mut d.retired)
+    for p in mut pending {
+        if p.login is .Some(_) { unlogin(mut d, mut p) }
+        p.client.close()
+    }
 }
 
 /// Un fil vide parti sans compte garde un modèle que personne ne peut utiliser : il repart.
@@ -51,6 +59,9 @@ priv fn call(mut d: Desk, method: str, params: str, extra: bool = false) needs {
     let .Some(p) = move old else { return }
     if !extra {
         if p.asked != "" { d.prefs = .Some(move p); return }
+        // Chaque lecture porte son propre identifiant, même entre deux pages settings/get.
+        d.pref_serial += 1
+        p.ticket = d.pref_serial
         p.asked = method.clone()
         p.since = d.now
         p.limit_ns = if method == "providers/login" { 600_000_000_000 } else { 40_000_000_000 }
@@ -58,7 +69,7 @@ priv fn call(mut d: Desk, method: str, params: str, extra: bool = false) needs {
         let key = if method == "settings/set" { acp.text_at(std.json.Value.parse(params) catch { std.json.Bad { .. } => std.json.Value.Null }, ["key"]) } else { "" }
         p.later = method == "skills/set" || method == "skills/create" || method == "mcp/logout" || method == "mcp/set_token" || (key != "" && p.data is .Some(g) && g.restart.contains(key))
     } else { p.extra = true }
-    let tag = if extra { "extra" } else { method.clone() }
+    let tag = if extra { "extra:${p.ticket}" } else { "${p.ticket}:$method" }
     if p.source is .Some(i) { d.chats[i].session.prefs(tag, method, params); agent.flush(mut d, i) } else { p.client.call(tag, "_unharnessed/$method", params) }
     d.prefs = .Some(move p)
 }
@@ -67,16 +78,41 @@ priv fn load_page(mut d: Desk) needs { World } {
     let .Some(p) = d.prefs else { return }
     if p.editing() { return }
     let method = p.page.info().3
-    on_prefs(mut d) { mut p => { p.asked = ""; p.data = .None } }
-    if method != "" { call(mut d, method, "{}") }
+    let start = method != "" && p.source is .None && !p.client.is_open()
+    on_prefs(mut d) { mut q => { q.asked = ""; q.data = .None } }
+    if method == "" { return }
+    // Aucun lancement de moteur tant que l’utilisateur reste dans les réglages locaux.
+    if start {
+        if d.tour is .None && d.at() is .Some(i) && d.chats[i].phase == .Ready && !d.chats[i].browsing {
+            on_prefs(mut d) { mut q => q.source = .Some(i) }
+        } else {
+            let got = agent.program(mut d, d.home, "full", [])
+            let old = std.mem.take(mut d.prefs)
+            let .Some(q) = move old else { return }
+            match move got {
+                .Ok(l) => q.client.begin(move l)
+                .Err(why) => { q.note = why.clone(); q.bad = true; d.prefs = .Some(move q); return }
+            }
+            d.prefs = .Some(move q)
+        }
+    }
+    call(mut d, method, "{}")
+}
+
+/// L’agent peut répondre après que le clavier est passé à une autre fenêtre.
+pub fn Desk.prefs_for(d: Desk, i: u64) -> Option<u64> {
+    if d.prefs is .Some(p) && p.source == .Some(i) { return .Some(d.here) }
+    for s in d.others { if s.prefs is .Some(p) && p.source == .Some(i) { return .Some(s.win) } }
+    .None
 }
 
 /// Une réponse du CLI, par l'agent du fil ou par celui des réglages.
-pub fn Desk.answered_prefs(mut d: Desk, tag: str, ok: bool, body: str) needs { World } {
+pub fn Desk.answered_prefs(mut d: Desk, ticket: str, ok: bool, body: str) needs { World } {
     let .Some(old) = d.prefs else { return }
-    if tag == "extra" { on_prefs(mut d) { mut p => { p.extra = false; if !ok { p.note = REFUSED; p.bad = true } } }; return }
+    if old.extra && ticket == "extra:${old.ticket}" { on_prefs(mut d) { mut p => { p.extra = false; if !ok { p.note = REFUSED; p.bad = true } } }; return }
     // La page a changé entre-temps : cette réponse ne concerne plus rien.
-    if old.asked != tag { return }
+    if old.asked == "" || ticket != "${old.ticket}:${old.asked}" { return }
+    let tag = old.asked.clone()
     let page = old.page
     let later = old.later
     let source = old.source
@@ -87,12 +123,14 @@ pub fn Desk.answered_prefs(mut d: Desk, tag: str, ok: bool, body: str) needs { W
     let got: Option<reglages.Data> = if why == "" { reglages.read(tag, v) } else { .None }
     if why == "" && got is .None { why = REFUSED }
     let empty = old.data is .None
+    let creating = old.skill is .Some(_)
     on_prefs(mut d) { mut p => { p.asked = ""; p.extra = false; p.login = .None; p.confirm = .None } }
     if why != "" {
         if empty && tag == "providers/login" { load_page(mut d) }
         on_prefs(mut d) { mut p => { p.note = why.clone(); p.bad = true } }
         return
     }
+    if creating { d.focus = .Prefs(0) }
     if access { quotas.forget(mut d); for i in 0..d.chats.len() { if !d.chats[i].asleep() && source != .Some(i) { d.chats[i].reload_auth = true } } }
     if tag.starts_with("providers/") && got is .Some(g) { quotas.learn(mut d, g.items) }
     let linked = page == .Providers && (tag == "providers/set_api_key" || tag == "providers/login")
@@ -112,6 +150,10 @@ pub fn Desk.answered_prefs(mut d: Desk, tag: str, ok: bool, body: str) needs { W
 /// Ce que le CLI dit pendant une connexion : une page à ouvrir, une question, un état.
 pub fn Desk.login_update(mut d: Desk, raw: str) needs { World } {
     let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return }
+    let .Some(panel) = d.prefs else { return }
+    let .Some(op) = panel.confirm else { return }
+    let provider = acp.text_at(v, ["providerId"])
+    if provider != "" && provider != op.id { return }
     let .Some(u) = v.get_view("update") else { return }
     let kind = acp.text_at(u, ["kind"])
     let prompt = acp.number_at(u, ["promptId"])
@@ -135,7 +177,11 @@ priv fn heard_prefs(mut d: Desk) needs { World } {
     let old = std.mem.take(mut d.prefs)
     let .Some(p) = move old else { return }
     let (replies, open) = p.client.pump()
-    if !open { p.client.close(); p.note = CUT; p.bad = true; p.asked = ""; p.login = .None; p.confirm = .None }
+    if !open {
+        p.client.close()
+        if p.page.info().3 != "" { p.note = CUT; p.bad = true }
+        p.asked = ""; p.login = .None; p.confirm = .None
+    }
     d.prefs = .Some(move p)
     for r in replies {
         if r.tag == "!_unharnessed/providers/login_update" { d.login_update(r.body.encode()) } else if r.tag != "" && !r.tag.starts_with("!") { d.answered_prefs(r.tag, r.ok, r.body.encode()) }
@@ -160,8 +206,12 @@ priv fn tend_prefs(mut d: Desk) needs { World } {
 
 priv fn go_page(mut d: Desk, page: reglages.Page) needs { World } {
     let .Some(p) = d.prefs else { return }
-    if p.editing() { return }
-    on_prefs(mut d) { mut p => { p.index = false; p.page = page; p.confirm = .None; p.skill = .None; p.role = .None; p.recording = ""; p.note = ""; p.scope = 0; p.most = 60; p.query = draft.Draft.from("") } }
+    if p.locked() { return }
+    on_prefs(mut d) { mut q => {
+        q.page = page; q.note = ""; q.scope = 0; q.most = 60; q.query = draft.Draft.from("")
+        q.search = draft.Draft.from(""); q.cursor = 0; q.popup = .None; q.narrow = false
+    } }
+    reglages.reveal(page, d.info.w, mut d.tree.keep)
     d.tree.keep.scroll_to(reglages.LIST, 0.0)
     d.focus = .Prefs(0)
     load_page(mut d)
@@ -205,13 +255,15 @@ priv fn abort_prefs(mut d: Desk) needs { World } {
 /// Échap : ferme d'abord ce qui est ouvert dans la page.
 priv fn leave_prefs(mut d: Desk) needs { World } {
     let .Some(p) = d.prefs else { return }
+    if p.popup is .Some(_) { on_prefs(mut d) { mut q => q.popup = .None }; return }
     if p.recording != "" { on_prefs(mut d) { mut p => p.recording = "" }; return }
     if p.role is .Some(_) || p.confirm is .Some(_) || p.skill is .Some(_) { abort_prefs(mut d); return }
+    if p.search.text != "" || p.narrow || d.focus == .Prefs(5) { clear_search(mut d); return }
     if d.focus == .Prefs(1) && p.query.text != "" { on_prefs(mut d) { mut p => p.query = draft.Draft.from("") }; return }
     exit_prefs(mut d)
 }
 
-priv fn restyle(mut d: Desk) needs { World } {
+priv fn restyle(mut d: Desk) needs { std.sys.Fs } {
     d.dress()
     for c in mut d.chats { c.thread.remeasure() }
     apparence.save(d.dir, d.style, d.keys)
@@ -225,9 +277,15 @@ priv fn record_key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) -> bool needs { Worl
     if k is .Escape && !mods.cmd && !mods.ctrl { on_prefs(mut d) { mut p => p.recording = "" }; return true }
     let key = raccourcis.name(k, mods)
     let why = raccourcis.refuse(id, key, d.keys)
+    if why == "" && d.device.command_send {
+        let trial = d.keys.clone()
+        trial.retain { item => item.0 != id }
+        trial.push((id.clone(), key.clone()))
+        why = if key == "cmd-enter" { "⌘ Entrée est réservé à l’envoi dans Chat." } else { raccourcis.send_conflict(trial) }
+    }
     if why != "" { on_prefs(mut d) { mut p => { p.note = why.clone(); p.bad = true } }; return true }
     d.keys.retain { o => o.0 != id }
-    if raccourcis.of(id, []) != key { d.keys.push((id.clone(), key)) }
+    if raccourcis.binding(id, [], d.device.command_send) != key { d.keys.push((id.clone(), key)) }
     apparence.save(d.dir, d.style, d.keys)
     on_prefs(mut d) { mut p => { p.recording = ""; p.note = "" } }
     true
@@ -243,7 +301,18 @@ priv fn store_roles(mut d: Desk, list: Vec<equipe.Role>, done: str) needs { Worl
 priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
     let .Some(p) = d.prefs else { return }
     match act {
-        .Index => { if !p.editing() { go_page(mut d, .General); on_prefs(mut d) { mut p => p.index = true }; d.focus = .Prefs(1) } }
+        .Search => search_prefs(mut d)
+        .ClearSearch => clear_search(mut d)
+        .Toggle(c) => {
+            let at = c.current(d)
+            on_prefs(mut d) { mut q => { q.popup = if q.popup is .Some(_) { .None } else { .Some(c) }; q.choice_at = at } }
+            d.focus = .Prefs(0)
+        }
+        .Choose(c, k) => if p.popup == .Some(c) { choose_device(mut d, c, k) }
+        .Switch(f) => change_device(mut d, f)
+        .Reset => if !p.locked() && sure(d, "Rétablir les réglages de ce Mac ?", "L’apparence, les raccourcis et les préférences locales retrouveront leurs valeurs d’origine. Tes projets, conversations, rôles, comptes et réglages du moteur restent intacts.", "Annuler", "Rétablir") { reset_device(mut d) }
+        .Recover(i) => if i < d.chats.len() && d.chats[i].meta.archived && !d.chats[i].meta.deleted { archive(mut d, i) }
+        .ShowFolder => if d.free { natif.locate(d.dir, true) }
         .Go(page) => go_page(mut d, page)
         .Reload => { quotas.refresh(mut d); load_page(mut d) }
         .Set { key, value } => call(mut d, "settings/set", "{\"key\":${acp.quote(key)},\"value\":$value}")
@@ -262,7 +331,7 @@ priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { W
         .Effort(v) => if p.source is .Some(i) { agent.wish(mut d, i, "thought_level", v); on_prefs(mut d) { mut p => { p.choice = .Some(("thought_level", v.clone())); p.note = "" } } }
         .Model(v) => if p.source is .Some(i) { agent.wish(mut d, i, "model", v); on_prefs(mut d) { mut p => { p.choice = .Some(("model", v.clone())); p.note = "" } } }
         .Skill { path, on } => call(mut d, "skills/set", "{\"path\":${acp.quote(path)},\"enabled\":$on}")
-        .NewSkill => { on_prefs(mut d) { mut p => { p.note = ""; p.skill = .Some((draft.Draft.from(""), draft.Draft.from(""))) } }; d.focus = .Prefs(2) }
+        .NewSkill => { d.tree.keep.scroll_to(reglages.LIST, 0.0); on_prefs(mut d) { mut p => { p.note = ""; p.skill = .Some((draft.Draft.from(""), draft.Draft.from(""))) } }; d.focus = .Prefs(2) }
         .MakeSkill => if p.skill is .Some(f) {
             let (name, detail) = (f.0.text.trim(), f.1.text.trim())
             if !reglages.valid_skill(name, detail) { on_prefs(mut d) { mut p => { p.note = "Nom court en minuscules, chiffres et tirets · description sur une ligne."; p.bad = true } } } else { call(mut d, "skills/create", "{\"name\":${acp.quote(name)},\"description\":${acp.quote(detail)}}"); d.focus = .Prefs(0) }
@@ -297,15 +366,16 @@ priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { W
             for r in d.roles { if !list.any({ o => o.id == r.id }) { list.push(r.clone()) } }
             store_roles(mut d, list, "Rôles d’origine rétablis, les tiens sont conservés.")
         }
-        .Accent(v) => { d.style.accent = v.clone(); restyle(mut d) }
-        .Base(v) => { d.style.base = v.clone(); restyle(mut d) }
-        .Size(v) => { d.style.text = v.clone(); restyle(mut d) }
-        .Width(v) => { d.style.width = v.clone(); restyle(mut d) }
-        .PlainLook => { d.style = apparence.Interface {}; d.mat = false; d.field_paused = false; restyle(mut d); stir(mut d) }
+
         .Record(id) => { on_prefs(mut d) { mut p => { p.recording = if p.recording == id { "" } else { id.clone() }; p.note = "" } }; d.focus = .Prefs(0) }
-        .Forget(id) => { d.keys.retain { o => o.0 != id }; apparence.save(d.dir, d.style, d.keys) }
+        .Forget(id) => {
+            let trial = d.keys.clone(); trial.retain { o => o.0 != id }
+            let key = raccourcis.binding(id, [], d.device.command_send)
+            if trial.any({ k => k.1 == key }) { on_prefs(mut d) { mut q => { q.note = "Ce raccourci est déjà utilisé."; q.bad = true } }; return }
+            d.keys = trial; apparence.save(d.dir, d.style, d.keys)
+        }
         .Suggest => { d.suggest = !d.suggest; stir(mut d) }
-        .Chime(k) => { d.chime = k; if k > 0 && d.free { natif.Mac.chime() }; stir(mut d) }
+
         .Alerts => { d.alerts = !d.alerts; stir(mut d) }
     }
     let _ = cmds
@@ -314,6 +384,7 @@ priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { W
 /// Le champ des réglages qui a le clavier.
 priv fn pref_field(mut d: Desk, n: u8, f: (mut draft.Draft) -> ()) {
     on_prefs(mut d) { mut p =>
+        if n == 5 { f(mut p.search) }
         if n == 1 { f(mut p.query) }
         if p.skill is .Some(s) && (n == 2 || n == 3) { let c = s.clone(); if n == 2 { f(mut c.0) } else { f(mut c.1) }; p.skill = .Some(move c) }
         if p.role is .Some(r) && (n == 2 || n == 4) { let c = r.clone(); if n == 2 { f(mut c.name) } else { f(mut c.text) }; p.role = .Some(move c) }
@@ -321,6 +392,7 @@ priv fn pref_field(mut d: Desk, n: u8, f: (mut draft.Draft) -> ()) {
 }
 priv fn pref_text(d: Desk, n: u8) -> draft.Draft {
     let .Some(p) = d.prefs else { return draft.Draft.from("") }
+    if n == 5 { return p.search.clone() }
     if n == 1 { return p.query.clone() }
     if p.skill is .Some(s) { return if n == 2 { s.0.clone() } else { s.1.clone() } }
     if p.role is .Some(r) { return if n == 2 { r.name.clone() } else { r.text.clone() } }

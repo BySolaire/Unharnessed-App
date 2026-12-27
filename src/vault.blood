@@ -59,8 +59,44 @@ pub struct Closed { pub index: u64, pub slot: u64 }
 @derive(std.Json)
 pub struct Project { pub path: str, pub name: str = "", pub pinned: bool = false }
 
+/// Préférences locales uniquement. Les comptes et le CLI gardent leurs propres réglages.
+@derive(std.Json)
+pub struct Device {
+    pub notifications: bool = false
+    pub needs_input: bool = false
+    pub banner: bool = false
+    pub hide_badge: bool = false
+    pub order: u64 = 0
+    pub ask_unpin: bool = false
+    pub ask_archive: bool = false
+    pub ask_quit: bool = false
+    pub hide_find: bool = false
+    pub hide_favorites: bool = false
+    pub hide_missions: bool = false
+    pub consumed: bool = false
+    pub twelve: bool = false
+    pub snooze: u64 = 0
+    pub morning: u64 = 0
+    pub no_transitions: bool = false
+    pub hide_logos: bool = false
+    pub immediate: bool = false
+    pub enqueue: bool = false
+    pub command_send: bool = false
+    pub hide_skills: bool = false
+    pub show_steps: bool = false
+    pub finder: bool = false
+    pub split: bool = false
+    pub blue_orange: bool = false
+    pub slow_pr: bool = false
+    pub branch: u64 = 0
+    pub language: u64 = 0
+    pub no_punctuation: bool = false
+    pub on_device: bool = false
+}
+
 @derive(std.Json)
 pub struct Space {
+    pub device: Device = Device {}
     pub version: u64 = 1
     pub left: f64 = 204.0
     pub right: f64 = 360.0
@@ -218,4 +254,15 @@ test "le premier lancement reprend les choix de la version Rust, sans rien y éc
         assert std.sys.Fs.read_text("/blood/models.json")? == "{\"favorites\":[\"a\"]}" && std.sys.Fs.read_text("/blood/roles.json")? == "[2]" && std.sys.Fs.read_text("/blood/threads/t1.json")? == "journal"
         assert std.sys.Fs.read_text("/perso/roles.json")? == "[1]"
     }
+}
+
+test "les préférences locales sont facultatives et se relisent sans modifier les fils" {
+    let .Some(old) = import(r#"{"version":1,"chime":2,"tabs":[0],"entries":[{"path":"/p","draft":"brouillon"}]}"#) else { assert false; return }
+    assert !old.device.hide_badge && !old.device.command_send && !old.device.notifications && old.chime == 2
+    old.device = Device { notifications: true, needs_input: true, order: 2, language: 6, on_device: true, ask_archive: true, enqueue: true, command_send: true, twelve: true, snooze: 30, morning: 7 }
+    let .Some(back) = import(std.json.encode(old)) else { assert false; return }
+    assert back.device.notifications && back.device.needs_input && back.device.order == 2 && back.device.ask_archive
+    assert back.device.on_device && back.device.language == 6 && back.device.enqueue && back.device.command_send
+    assert back.device.twelve && back.device.snooze == 30 && back.device.morning == 7
+    assert back.entries[0].draft == "brouillon" && back.chime == 2
 }

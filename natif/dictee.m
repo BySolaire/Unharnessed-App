@@ -34,19 +34,26 @@ int uh_voice_ready(void) {
     return [b objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] != nil &&
            [b objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"] != nil;
 }
-static void hear(NSUInteger mine) {
+static void hear(NSUInteger mine, int32_t language, BOOL punctuation, BOOL local) {
     if (mine != run || state != ASKING) return;
-    recognizer = [[SFSpeechRecognizer alloc] initWithLocale:NSLocale.currentLocale]
-                     ?: [[SFSpeechRecognizer alloc] init];
+    NSArray<NSString *> *locales = @[@"", @"fr-FR", @"en-US", @"es-ES", @"de-DE", @"it-IT", @"fr-CA"];
+    BOOL system = language <= 0 || (NSUInteger)language >= locales.count;
+    NSLocale *locale = system ? NSLocale.currentLocale : [NSLocale localeWithLocaleIdentifier:locales[language]];
+    recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+    if (system && !recognizer) recognizer = [[SFSpeechRecognizer alloc] init];
     if (!recognizer.isAvailable) {
         fail(@"La reconnaissance vocale n’est pas disponible pour ta langue.");
+        return;
+    }
+    if (local && !recognizer.supportsOnDeviceRecognition) {
+        fail(@"Dictée hors ligne indisponible pour cette langue. Choisis une autre langue dans Réglages → Voix.");
         return;
     }
     request = [SFSpeechAudioBufferRecognitionRequest new];
     request.shouldReportPartialResults = YES;
     // La voix reste sur ce Mac chaque fois que la langue le permet.
-    request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition;
-    if (@available(macOS 13, *)) request.addsPunctuation = YES;
+    request.requiresOnDeviceRecognition = local || recognizer.supportsOnDeviceRecognition;
+    if (@available(macOS 13, *)) request.addsPunctuation = punctuation;
     engine = [AVAudioEngine new];
     AVAudioFormat *format = [engine.inputNode outputFormatForBus:0];
     if (format.sampleRate <= 0 || format.channelCount == 0) {
@@ -93,7 +100,7 @@ static void hear(NSUInteger mine) {
                                       }
                                     }];
 }
-void uh_voice_start(void) {
+void uh_voice_start(int32_t language, int32_t punctuation, int32_t local) {
     if (state == LISTENING || state == ASKING || !uh_voice_ready()) return;
     NSUInteger mine = ++run;
     said = @"";
@@ -110,7 +117,7 @@ void uh_voice_start(void) {
                                  completionHandler:^(BOOL granted) {
                                    dispatch_async(dispatch_get_main_queue(), ^{
                                      if (mine != run) return;
-                                     if (granted) hear(mine);
+                                     if (granted) hear(mine, language, punctuation != 0, local != 0);
                                      else fail(@"Autorise le micro dans Réglages Système → Confidentialité.");
                                    });
                                  }];

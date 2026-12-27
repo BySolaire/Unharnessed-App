@@ -2,7 +2,7 @@
 
 **Projet personnel et non officiel**, sans affiliation avec Unharnessed.
 
-[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.8, pour macOS 15 ou plus récent sur Apple Silicon.
+Cette application reprend [Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App) en [Blood](https://blood-lang.org). Elle conserve les raccourcis, le moteur, les comptes et les conversations de la version Rust 2.15.2. Version 0.2.9, pour macOS 15 ou plus récent sur Apple Silicon.
 
 ## Lancer
 
@@ -19,6 +19,19 @@ Pour l'utiliser, rien d'autre n'est à installer, pas même Perso. Au premier la
 Au premier lancement, elle reprend les fils, les favoris, les rôles et l'apparence de Perso. Elle ne fait que lire ses fichiers. Ensuite, chaque app garde les siens, dans `~/Library/Application Support/Unharnessed Blood`.
 
 **N'ouvre pas le même fil dans les deux apps en même temps** : leurs agents écriraient dans la même session.
+
+## Réglages
+
+**⌘ ,** ouvre un panneau centré devant la conversation. Le fond est flouté, sauf si « Réduire la transparence » est activé dans macOS. Tape **/** pour chercher une rubrique, **↑ ↓** pour la choisir, puis **Entrée**. Dans un catalogue, **⌘ F** filtre les lignes. **Échap** ferme d’abord le menu ou la recherche en cours. Les raccourcis **⌘ 1** à **⌘ 8** conservent leur destination.
+
+- **Général** : notifications, son, pastille du Dock, barre latérale et confirmations. **Apparence** : couleurs, texte, largeur du chat, format de l’heure, affichage des quotas et animations.
+- **Chat** : envoi, suggestions, images, messages en file, liens locaux, outils et affichage des réponses. Si tu choisis **⌘ Entrée** pour envoyer, **Entrée** passe à la ligne et **⇧ ⌘ Entrée** envoie après le tour en cours, sauf raccourci personnalisé.
+- **Raccourcis** et **Voix** : touches personnalisées, langue de dictée, ponctuation et transcription limitée au Mac. Si la langue choisie n’est pas disponible hors ligne, ce dernier mode refuse de démarrer la dictée.
+- **Agents** : fournisseurs, modèles, rôles et conversations. C’est dans **Conversations** que se règlent les rappels, la compaction et les reprises après erreur.
+- **Code** : projets, disposition et couleurs des diffs, actualisation des pull requests et préfixe des branches de worktrees. **Connexions** : serveurs MCP et skills.
+- **Maintenance**, **À propos** et **Archives** : choix du CLI, dossier des données locales, version, guide et restauration des fils archivés.
+
+**Rétablir les réglages de ce Mac** demande confirmation. Cette action réinitialise l’apparence, les raccourcis et les préférences locales, sans toucher aux comptes, aux réglages du CLI, aux rôles, aux projets ni aux conversations.
 
 ## Ce qui change par rapport à Perso
 

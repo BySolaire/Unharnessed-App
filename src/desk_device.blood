@@ -1,0 +1,192 @@
+/// Les options de la fenêtre des réglages ne modifient jamais les comptes du moteur.
+namespace desk
+
+priv fn search_prefs(mut d: Desk) {
+    let .Some(p) = d.prefs else { return }
+    if p.locked() { return }
+    let tiny = reglages.frame(d.info.w, d.info.h).rail < 100.0
+    on_prefs(mut d) { mut q => { q.narrow = tiny; q.search.all(); q.cursor = 0 } }
+    d.focus = .Prefs(5)
+    d.tree.keep.scroll_to(reglages.NAV, 0.0)
+}
+priv fn clear_search(mut d: Desk) {
+    on_prefs(mut d) { mut q => { q.search = draft.Draft.from(""); q.cursor = 0; q.narrow = false } }
+    d.focus = .Prefs(0)
+    if d.prefs is .Some(p) { reglages.reveal(p.page, d.info.w, mut d.tree.keep) }
+}
+
+/// Ne jamais laisser un raccourci de la conversation agir derrière le panneau.
+priv fn prefs_key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Post>) -> bool needs { World, prose.Ruler } {
+    let .Some(p) = d.prefs else { return false }
+    if k is .Escape { leave_prefs(mut d); return true }
+    let id = raccourcis.name(k, mods)
+    if id == "cmd-q" { quit(mut d, mut cmds); return true }
+    if id == "cmd-w" || raccourcis.action(id, d.keys) == "settings" { exit_prefs(mut d); return true }
+    if p.popup is .Some(c) {
+        if k is .Enter | .Space { choose_device(mut d, c, p.choice_at) } else if k is .Down | .Up {
+            let n = c.labels().len()
+            on_prefs(mut d) { mut q => q.choice_at = (q.choice_at + (if k is .Down { 1 } else { n - 1 })) % n }
+        }
+        return true
+    }
+    if mods.cmd && !mods.shift && !mods.opt && k is .Char { ch } {
+        if raccourcis.digit(ch) is .Some(n) && n < reglages.HOT.len() { go_page(mut d, reglages.HOT[n]); return true }
+        if ch == 'f' {
+            if p.page.filter() && !p.locked() && (p.page.info().3 == "" || p.data is .Some(_)) {
+                clear_search(mut d); d.focus = .Prefs(1); d.tree.keep.scroll_to(reglages.LIST, 0.0)
+                on_prefs(mut d) { mut q => q.query.all() }
+            } else { search_prefs(mut d) }
+            return true
+        }
+    }
+    if k is .Tab {
+        if p.role is .Some(_) || p.skill is .Some(_) {
+            d.focus = if d.focus != .Prefs(2) { .Prefs(2) } else if p.role is .Some(_) { .Prefs(4) } else { .Prefs(3) }
+        } else if !p.locked() { if d.focus == .Prefs(5) { clear_search(mut d) } else { search_prefs(mut d) } }
+        return true
+    }
+    if (k is .Up | .Down) && d.focus == .Prefs(5) {
+        let pages = reglages.matches(p.search.text)
+        let n = pages.len()
+        if n > 0 {
+            let at = (p.cursor + (if k is .Down { 1 } else { n - 1 })) % n
+            if p.search.text.trim() == "" { reglages.reveal(pages[at], d.info.w, mut d.tree.keep) } else { d.tree.keep.reveal(reglages.NAV, at.to_f32() * 36.0, 32.0) }
+            on_prefs(mut d) { mut q => q.cursor = at }
+        }
+        return true
+    }
+    if k is .PageDown | .PageUp {
+        let y = d.tree.keep.scroll(reglages.LIST) + d.tree.keep.room(reglages.LIST) * (if k is .PageDown { 0.86 } else { -0.86 })
+        d.tree.keep.scroll_to(reglages.LIST, y); return true
+    }
+    // Les touches ordinaires, le presse-papiers et les commandes de texte vont au champ actif.
+    if d.focus == .Prefs(0) { return true }
+    if ui.edit_key(k, mods) is .Pass { return mods.cmd || mods.ctrl }
+    false
+}
+
+priv fn choose_device(mut d: Desk, c: reglages.Choice, k: u64) needs { World } {
+    if k >= c.labels().len() { return }
+    on_prefs(mut d) { mut q => q.popup = .None }
+    match c {
+        .Sound => { d.chime = k; if k > 0 && d.free { natif.Mac.chime() } }
+        .Group => { d.by_status = k == 1; d.tree.keep.scroll_to(cote.LIST, 0.0) }
+        .Order => { d.device.order = k; d.tree.keep.scroll_to(cote.LIST, 0.0) }
+        .Accent => { d.style.accent = look.ACCENTS[k].0.clone(); restyle(mut d) }
+        .Base => { d.style.base = look.BASES[k].0.clone(); restyle(mut d) }
+        .Size => { d.style.text = look.SIZES[k].0.clone(); restyle(mut d) }
+        .Width => { d.style.width = look.WIDTHS[k].0.clone(); restyle(mut d) }
+        .Send => {
+            let conflict = raccourcis.send_conflict(d.keys)
+            if k == 1 && conflict != "" {
+                on_prefs(mut d) { mut q => { q.note = conflict.clone(); q.bad = true } }
+                d.tree.keep.scroll_to(reglages.LIST, 0.0); return
+            }
+            d.device.command_send = k == 1
+        }
+        .Palette => d.device.blue_orange = k == 1
+        .Flow => d.device.immediate = k == 1
+        .Follow => d.device.enqueue = k == 1
+        .Links => d.device.finder = k == 1
+        .Layout => d.device.split = k == 1
+        .Interval => d.device.slow_pr = k == 1
+        .Branch => d.device.branch = k
+        .Language => d.device.language = k
+        .Time => d.device.twelve = k == 1
+        .Snooze => d.device.snooze = match k { 0 => 15, 1 => 30, 3 => 120, _ => 60 }
+        .Morning => d.device.morning = 7 + k
+    }
+    stir(mut d)
+}
+priv fn change_device(mut d: Desk, f: reglages.Flag) {
+    match f {
+        .Needs => d.device.needs_input = !d.device.needs_input
+        .Banner => d.device.banner = !d.device.banner
+        .Badge => d.device.hide_badge = !d.device.hide_badge
+        .Archive => d.device.ask_archive = !d.device.ask_archive
+        .Unpin => d.device.ask_unpin = !d.device.ask_unpin
+        .Quit => d.device.ask_quit = !d.device.ask_quit
+        .Find => d.device.hide_find = !d.device.hide_find
+        .Favorites => d.device.hide_favorites = !d.device.hide_favorites
+        .Missions => d.device.hide_missions = !d.device.hide_missions
+        .Consumed => d.device.consumed = !d.device.consumed
+        .Transitions => d.device.no_transitions = !d.device.no_transitions
+        .Skills => d.device.hide_skills = !d.device.hide_skills
+        .Steps => d.device.show_steps = !d.device.show_steps
+        .Logos => d.device.hide_logos = !d.device.hide_logos
+        .Local => d.device.on_device = !d.device.on_device
+        .Punctuation => d.device.no_punctuation = !d.device.no_punctuation
+    }
+    stir(mut d)
+}
+priv fn reset_device(mut d: Desk) needs { std.sys.Fs } {
+    d.device = vault.Device {}
+    d.style = apparence.Interface {}
+    d.keys.clear()
+    d.mat = false; d.by_status = false; d.field_paused = false
+    d.suggest = true; d.chime = 0; d.alerts = true
+    restyle(mut d); stir(mut d)
+    on_prefs(mut d) { mut q => { q.note = "Réglages de ce Mac rétablis."; q.bad = false } }
+    d.tree.keep.scroll_to(reglages.LIST, 0.0)
+}
+
+test "la remise à zéro locale préserve projets, conversations, rôles, accès et modèle" {
+    provide { std.sys.MemFs } {
+        let d = Desk.new()
+        d.dir = "/espace"
+        std.sys.Fs.make_dir_all(d.dir)?
+        d.roles = equipe.defaults()
+        d.restore(vault.Space { device: vault.Device { order: 2, notifications: true, on_device: true }, mat: true, chime: 2, projects: [vault.Project { path: "/a", pinned: true }], entries: [vault.Entry { path: "/a", draft: "À envoyer" }] })
+        let roles = d.roles.len()
+        let access = d.access.clone()
+        d.keys = [("review", "cmd-y")]
+        d.style = apparence.Interface { text: "grand" }
+        d.prefs = .Some(reglages.Panel { page: .Chat, client: rpc.Client.none(), query: draft.Draft.from(""), data: .Some(reglages.Data { values: [("auxiliaryModel", "42")] }) })
+        reset_device(mut d)
+        assert d.chime == 0 && !d.device.notifications && d.device.order == 0 && !d.mat && d.keys.len() == 0
+        assert d.projects[0].pinned && d.chats[0].draft.text == "À envoyer" && d.roles.len() == roles && d.access == access
+        assert d.prefs is .Some(p) && p.data is .Some(g) && g.own("auxiliaryModel") == "42"
+        assert apparence.load(d.dir).0.text == "normal" && apparence.load(d.dir).1.len() == 0
+    }
+}
+
+test "recherche globale et filtre des modèles ont chacun leur texte et leur curseur" {
+    let d = Desk.new()
+    d.prefs = .Some(reglages.Panel { page: .Models, client: rpc.Client.none(), query: draft.Draft.from("opus") })
+    d.info = ui.WindowInfo { w: 620.0, h: 480.0 }
+    search_prefs(mut d)
+    pref_field(mut d, 5) { mut q => q.insert("dictée") }
+    assert d.focus == .Prefs(5) && pref_text(d, 1).text == "opus" && pref_text(d, 5).text == "dictée"
+    assert d.prefs is .Some(p) && p.narrow && !p.locked()
+    clear_search(mut d)
+    assert d.focus == .Prefs(0) && pref_text(d, 5).text == "" && pref_text(d, 1).text == "opus"
+}
+
+test "une lecture tardive du même réglage ne remplace pas celle de la page actuelle" {
+    provide { World } {
+        let d = Desk.new()
+        d.prefs = .Some(reglages.Panel { page: .Threads, client: rpc.Client.none(), query: draft.Draft.from(""), asked: "settings/get", ticket: 8 })
+        d.answered_prefs("7:settings/get", false, "null")
+        assert d.prefs is .Some(p) && p.asked == "settings/get" && p.note == ""
+        d.answered_prefs("8:settings/get", true, r#"{"values":{},"defaults":{"retry.enabled":true}}"#)
+        assert d.prefs is .Some(p) && p.asked == "" && p.data is .Some(g) && g.get("retry.enabled") == "true"
+    }
+}
+
+test "les demandes de confirmation ne concernent ni épinglage ni restauration" {
+    provide { World } {
+        if std.sys.Env.var("UH_BLOOD_OUI") is .Some(_) { return }
+        let d = Desk.new()
+        d.free = false
+        d.chats.push(chat.open(vault.Entry { path: "/p" }))
+        change_device(mut d, .Unpin); change_device(mut d, .Archive)
+        assert favorite(mut d, 0) && d.chats[0].meta.pinned
+        assert !favorite(mut d, 0) && d.chats[0].meta.pinned
+        archive(mut d, 0)
+        assert !d.chats[0].meta.archived
+        archive(mut d, 0, true)
+        assert d.chats[0].meta.archived
+        archive(mut d, 0)
+        assert !d.chats[0].meta.archived
+    }
+}

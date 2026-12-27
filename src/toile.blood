@@ -60,6 +60,7 @@ pub struct Box {
     pub clip: bool = false
     /// Le contenu défile ; `id` est alors obligatoire.
     pub scroll: bool = false
+    pub scrollbar: bool = false
     pub scroll_x: bool = false
     /// Rien de ce qui est dessous ne voit le pointeur.
     pub block: bool = false
@@ -72,6 +73,8 @@ pub struct Box {
     pub rise_ms: f32 = 0.0
     /// Un vrai voile : ce qui est dessous reste visible au travers.
     pub veil: bool = false
+    /// Commence la couche au premier plan sur un fond flouté par le compositeur.
+    pub frost: bool = false
     /// Couleurs exactes, sans passer par le thème : pour montrer un autre thème.
     pub raw: bool = false
     pub id: u64 = 0
@@ -169,6 +172,8 @@ pub struct Keep {
     pub drift: bool = false
     /// L'utilisateur a demandé moins de mouvement.
     pub still: bool = false
+    pub opaque: bool = false
+    pub instant: bool = false
     widths: Map<u64, f32> = Map.new<u64, f32>()
     flows: Map<u64, Flow> = Map.new<u64, Flow>()
     slides: Map<u64, Slide> = Map.new<u64, Slide>()
@@ -204,7 +209,7 @@ priv fn mixed(a: u64, b: u64) -> u64 {
 
 /// Une valeur qui rejoint `goal` en douceur, depuis là où elle est.
 pub fn Keep.slide(mut k: Keep, key: u64, goal: f32, ms: f32) -> f32 {
-    if k.still { return goal }
+    if k.still || k.instant { return goal }
     let .Some(s) = k.slides.lookup(key) else {
         k.slides.insert(key, Slide { from: goal, to: goal, at: k.now })
         return goal
@@ -228,7 +233,7 @@ pub fn Keep.spring(mut k: Keep, key: u64, goal: f32) -> f32 {
         k.springs.insert(key, Spring { at: goal, seen: k.now })
         return goal
     }
-    if k.still { s.at = goal; s.speed = 0.0 }
+    if k.still || k.instant { s.at = goal; s.speed = 0.0 }
     let dt = k.now.saturating_sub(s.seen).to_f32() / 1000000000.0
     s.seen = k.now
     if s.at == goal && s.speed == 0.0 { k.springs.insert(key, s); return goal }
@@ -248,7 +253,7 @@ pub fn Keep.seat(mut k: Keep, key: u64, at: f32) { k.springs.insert(key, Spring 
 
 /// Une glissade dont la toute première image part de `from`.
 pub fn Keep.slide_from(mut k: Keep, key: u64, from: f32, goal: f32, ms: f32) -> f32 {
-    if !k.still && k.slides.lookup(key) is .None { k.slides.insert(key, Slide { from, to: from, at: k.now }) }
+    if !k.still && !k.instant && k.slides.lookup(key) is .None { k.slides.insert(key, Slide { from, to: from, at: k.now }) }
     k.slide(key, goal, ms)
 }
 
@@ -257,7 +262,7 @@ pub fn Keep.snap(mut k: Keep, key: u64, goal: f32) { k.slides.insert(key, Slide 
 
 /// L'avancée d'une entrée en scène, qui recommence si l'élément a disparu entre-temps.
 pub fn Keep.enter(mut k: Keep, key: u64, ms: f32) -> f32 {
-    if k.still { return 1.0 }
+    if k.still || k.instant { return 1.0 }
     let from = k.now
     if k.entries.lookup(key) is .Some(e) && e.seen + 1 >= k.frame { from = e.at }
     k.entries.insert(key, Entry { at: from, seen: k.frame })
@@ -346,6 +351,7 @@ pub struct Op {
 /// est connu. La carte graphique mélange en lumière linéaire, la version Rust non.
 pub struct Brush {
     pub ops: Vec<Op> = []
+    pub foreground: Option<u64> = .None
     pub clips: Vec<Clip> = []
     pub text: str = ""
     pub clip: u32 = 0
@@ -392,6 +398,7 @@ pub fn Brush.ink(b: Brush, rgba: u32) -> ui.Color {
 
 pub fn Brush.reset(mut b: Brush, w: f32, h: f32) {
     b.ops.clear()
+    b.foreground = .None
     b.clips.clear()
     b.text = ""
     b.clip = 0
@@ -412,7 +419,11 @@ pub fn Brush.shroud(mut b: Brush, rgba: u32) {
     let was = ui.Color.clear()
     let now = was
     for o in mut b.ops {
-        if o.shape == .Image { o.alpha *= left; continue }
+        if o.shape == .Image {
+            // Les photos du fond sont composées en lumière linéaire plutôt qu’en sRGB.
+            o.alpha *= if b.foreground is .Some(_) { left * left } else { left }
+            continue
+        }
         if !same(o.fill, was) { was = o.fill; now = shade(was, left) }
         o.fill = now
         if o.rim.a > 0.0 { o.rim = shade(o.rim, left) }
@@ -524,6 +535,8 @@ pub struct Tree {
     pub px: f32 = -1.0
     pub py: f32 = -1.0
     pub held: bool = false
+    /// Identifiant, origine du geste, défilement initial, facteur et course maximale.
+    drag_bar: Option<(u64, f32, f32, f32, f32)> = .None
     /// Le pointeur est sur un lien d'un brouillon.
     pub hand: bool = false
     /// Ce qui est sélectionné, du début à la fin.
@@ -1356,6 +1369,7 @@ priv fn draw(mut t: Tree, i: u64, warm: bool, fill: |u32, ui.Rect, mut Keep, mut
     let c = t.brush.clips[t.brush.clip.to_u64()].at
     let shown = n.x < c.x + c.w && n.x + n.w > c.x && n.y < c.y + c.h && n.y + n.h > c.y
     if shown && n.w > 0.0 && n.h > 0.0 {
+        if b.frost && !t.keep.opaque { t.brush.foreground = .Some(t.brush.ops.len()) }
         if b.veil { t.brush.shroud(bg) } else if (bg & 255) != 0 || edge || b.shadow > 0 {
             let fill = if b.raw { linear(bg) } else if (bg & 255) != 0 { t.brush.ink(bg) } else { ui.Color.clear() }
             let under = t.brush.under
@@ -1421,6 +1435,11 @@ priv fn draw(mut t: Tree, i: u64, warm: bool, fill: |u32, ui.Rect, mut Keep, mut
             draw(mut t, c.to_u64(), warm, fill)
             c = t.nodes[c.to_u64()].next
         }
+    }
+    if b.scroll && b.scrollbar && n.full > n.h && n.h > 32.0 {
+        let (y, len, _) = thumb(n)
+        let grab = (n.hot && t.px >= n.x + n.w - 12.0) || (t.drag_bar is .Some(g) && g.0 == b.id)
+        t.brush.plate(n.x + n.w - 8.0, y, 5.0, len, if grab { 0xffffff75 } else if n.hot { 0xffffff5c } else { 0xffffff30 }, 2.5)
     }
     t.brush.fade = old.0
     t.brush.under = old.1
@@ -1543,4 +1562,65 @@ pub fn melted(mut b: Brush, text: str, x: f32, y: f32, line: f32, room: f32, ty:
         b.word(text[stops[k]..stops[k + 1]], x + pens[k], y, line, pens[k + 1] - pens[k], ty.size, ty.face, thin(ink, (shown - k).to_f32() / 8.0))
         k += 1
     }
+}
+
+/// Réglages d’accessibilité de macOS, relus chaque fois que la fenêtre reprend le focus.
+pub fn Keep.accessibility(mut k: Keep, wishes: i32) {
+    k.still = (wishes & 1) != 0
+    k.opaque = (wishes & 2) != 0
+}
+
+test "le flou ne survit pas à la fermeture de la modale" {
+    let k = Keep {}
+    k.accessibility(2)
+    assert k.opaque && !k.still
+    k.accessibility(1)
+    assert !k.opaque && k.still
+    let b = Brush { foreground: .Some(1) }
+    b.reset(620.0, 480.0)
+    assert b.foreground is .None
+}
+
+/// Les calculs de dessin et de glissement partagent les mêmes arrondis.
+priv fn thumb(n: Node) -> (f32, f32, f32) {
+    let track = n.h - 6.0
+    let len = std.num.max<f32>(24.0, track * n.h / n.full)
+    let factor = (n.full - n.h) / (track - len)
+    (n.y + 3.0 + n.slip / factor, len, factor)
+}
+
+pub fn Tree.start_bar(mut t: Tree) -> bool {
+    t.drag_bar = .None
+    for h in t.hots {
+        let n = t.nodes[h.to_u64()]
+        if !n.b.scrollbar || !n.b.scroll || n.h <= 32.0 || n.full <= n.h || t.px < n.x + n.w - 12.0 { continue }
+        let (y, len, factor) = thumb(n)
+        let max = n.full - n.h
+        let at = if t.py >= y && t.py <= y + len { n.slip } else { bounded((t.py - n.y - 3.0 - len * 0.5) * factor, 0.0, max) }
+        t.keep.scroll_to(n.b.id, at)
+        t.drag_bar = .Some((n.b.id, t.py, at, factor, max))
+        return true
+    }
+    false
+}
+
+pub fn Tree.move_bar(mut t: Tree, end: bool) -> bool {
+    let .Some(g) = t.drag_bar else { return false }
+    t.keep.scroll_to(g.0, bounded(g.2 + (t.py - g.1) * g.3, 0.0, g.4))
+    if end { t.drag_bar = .None; t.held = false }
+    true
+}
+
+test "la barre de défilement garde le point saisi, même hors de la piste" {
+    let t = Tree { held: true, px: 95.0, py: 14.0 }
+    t.nodes.push(Node { b: Box { id: 8, scroll: true, scrollbar: true }, kind: .Col, id: 8, parent: NIL, w: 100.0, h: 106.0, full: 424.0 })
+    t.hots.push(0)
+    assert t.start_bar() && t.keep.scroll(8) == 0.0
+    t.py += 37.5
+    assert t.move_bar(false) && t.keep.scroll(8) > 158.9 && t.keep.scroll(8) < 159.1
+    t.py = 900.0
+    assert t.move_bar(true) && t.keep.scroll(8) == 318.0 && !t.held
+    assert !t.move_bar(false)
+    t.px = 50.0
+    assert !t.start_bar()
 }

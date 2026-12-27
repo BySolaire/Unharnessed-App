@@ -13,25 +13,38 @@ pub fn pinned(d: desk.Desk, path: str) -> bool { d.projects.any({ p => p.pinned 
 pub struct Row { pub path: str, pub chats: Vec<u64> = [], pub recent: Option<u64> = .None }
 
 /// Les projets de la barre latérale : les épinglés, ceux qui ont un fil, puis les récents.
-pub fn rows(d: desk.Desk) -> Vec<Row> {
+pub fn rows(d: desk.Desk) -> Vec<Row> { listed(d, d.archived) }
+pub fn active(d: desk.Desk) -> Vec<Row> { listed(d, false) }
+priv fn listed(d: desk.Desk, archived: bool) -> Vec<Row> {
     let all: Vec<Row> = []
     let i = d.chats.len()
     while i > 0 {
         i -= 1
         let c: view chat.Chat = d.chats[i]
-        if c.meta.archived != d.archived || c.meta.deleted || c.meta.until > 0 || chat.loose(c.path) { continue }
+        if c.meta.archived != archived || c.meta.deleted || c.meta.until > 0 || chat.loose(c.path) { continue }
         let known = false
         for r in mut all { if r.path == c.path { r.chats.push(i); known = true } }
         if !known { all.push(Row { path: c.path.clone(), chats: [i] }) }
     }
-    if !d.archived {
+    if !archived {
         for k in 0..d.recent.len() { let p = d.recent[k].clone(); if !chat.loose(p) && !all.any({ r => r.path == p }) { all.push(Row { path: p, recent: .Some(k) }) } }
         for p in d.projects { if p.pinned && !all.any({ r => r.path == p.path }) { all.push(Row { path: p.path.clone() }) } }
     }
     let out: Vec<Row> = []
     for p in d.projects { if p.pinned { for r in all { if r.path == p.path { out.push(r.clone()) } } } }
+    if d.device.order == 1 {
+        all.sort_by { a, b => latest(d, b).cmp(latest(d, a)) }
+    } else if d.device.order == 2 {
+        all.sort_by { a, b => cherche.fold(name(d, a.path)).cmp(cherche.fold(name(d, b.path))) }
+    }
     for r in all { if !pinned(d, r.path) { out.push(r.clone()) } }
     out
+}
+
+priv fn latest(d: desk.Desk, r: Row) -> u64 {
+    let last: u64 = 0
+    for i in r.chats { last = std.num.max<u64>(last, d.chats[i].meta.touched) }
+    last
 }
 
 test "un projet épinglé reste en tête, même sans fil, et garde le nom qu'on lui donne" {
@@ -46,4 +59,20 @@ test "un projet épinglé reste en tête, même sans fil, et garde le nom qu'on 
     assert name(d, "/b") == "Boutique" && name(d, "/d") == "d" && pinned(d, "/e") && !pinned(d, "/a")
     d.archived = true
     assert rows(d).len() == 1 && rows(d)[0].path == "/c"
+}
+
+test "le tri garde les épingles puis utilise le nom affiché ou le fil le plus récent" {
+    let d = desk.Desk.new()
+    for (path, touched) in [("/z", 42u64), ("/b", 12), ("/a", 30), ("/z", 6)] {
+        d.chats.push(chat.open(vault.Entry { path: path.clone(), meta: vault.Meta { touched } }))
+    }
+    d.projects = [vault.Project { path: "/p", pinned: true }, vault.Project { path: "/z", name: "Atelier" }]
+    d.device.order = 1
+    let time = rows(d)
+    assert time[0].path == "/p" && time[1].path == "/z" && time[2].path == "/a" && time[3].path == "/b"
+    d.device.order = 2
+    let alpha = rows(d)
+    assert alpha[0].path == "/p" && alpha[1].path == "/a" && alpha[2].path == "/z" && alpha[3].path == "/b"
+    d.archived = true
+    assert rows(d).len() == 0 && active(d).len() == 4
 }

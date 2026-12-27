@@ -124,7 +124,7 @@ pub fn lost(mut d: desk.Desk, i: u64, why: str) needs { desk.World } {
     d.chats[i].thread.loading = false
     if d.chats[i].busy() { d.chats[i].meta.interrupted = true }
     d.chats[i].queue.pause()
-    d.chats[i].thread.stop(.Failed, d.now, "")
+    d.chats[i].thread.stop(.Failed, d.now, .None)
     let _ = d.chats[i].thread.take(.Fault(why.clone()), d.now)
     if d.chats[i].shared() { relais.dropped(mut d, i) }
     if d.index != i { d.chats[i].unread = true }
@@ -164,8 +164,16 @@ priv fn heed(mut d: desk.Desk, i: u64, e: acp.Event) needs { desk.World } {
         .Commands(list) => d.chats[i].commands = list.clone()
         .Kernel(raw) => d.chats[i].panel.heard(raw)
         .Tail { handle, text } => if d.chats[i].panel.selected == handle { d.chats[i].panel.tail = text.clone() }
-        .Prefs { tag, ok, body } => d.answered_prefs(tag, ok, body)
-        .LoginUpdate(raw) => d.login_update(raw)
+        .Prefs { tag, ok, body } => if d.prefs_for(i) is .Some(win) {
+            let back = d.here; d.enter(win)
+            d.answered_prefs(tag, ok, body)
+            d.enter(back)
+        }
+        .LoginUpdate(raw) => if d.prefs_for(i) is .Some(win) {
+            let back = d.here; d.enter(win)
+            d.login_update(raw)
+            d.enter(back)
+        }
         .History(rows) => d.chats[i].history = .Some(.Ok(rows.clone()))
         .NoHistory(why) => d.chats[i].history = .Some(.Err(why.clone()))
         .Usage { tokens, window, compacting, cost } => {
@@ -239,7 +247,7 @@ priv fn finish(mut d: desk.Desk, i: u64, end: acp.End) needs { desk.World } {
     d.chats[i].turns += 1
     let real = if d.chats[i].stopping { acp.End.Cancelled } else { end }
     let (_, _, _, h, m) = chat.civil(d.clock, d.zone)
-    d.chats[i].thread.stop(real, d.now, "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m")
+    d.chats[i].thread.stop(real, d.now, .Some((h, m)))
     d.chats[i].stopping = false
     d.chats[i].gate = .None
     d.chats[i].thread.compacting = false
@@ -258,8 +266,9 @@ priv fn finish(mut d: desk.Desk, i: u64, end: acp.End) needs { desk.World } {
     d.read_repo(i)
     d.follow_files(i)
     if real != .Cancelled && d.chats[i].queue.next is .None {
-        d.call(i, real.caption())
-        if real == .Success { d.signal() }
+        let question = real == .Success && d.chats[i].thread.question() is .Some(_)
+        d.call(i, if question { "Une question attend ta réponse" } else { real.caption() }, question || real != .Success)
+        if real == .Success && (question || !d.device.needs_input) { d.signal() }
     }
     step(mut d, i)
 }

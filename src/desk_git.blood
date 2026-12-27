@@ -124,6 +124,7 @@ priv fn open_review(mut d: Desk, page: Option<revue.Page>) needs { World } {
     d.chats[i].panel.wide = true
     d.chats[i].panel.zoom = false
     d.chats[i].panel.tab = .Git
+    d.chats[i].review.split = d.device.split
     let changed = d.chats[i].review.report is .Some(r) && r.rows.len() > 0
     turn_page(mut d, i, page ?? (if changed { revue.Page.Turn } else { revue.Page.Repo }))
     stir(mut d)

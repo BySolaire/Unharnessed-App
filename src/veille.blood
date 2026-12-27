@@ -47,10 +47,9 @@ pub fn watch(d: desk.Desk, mut sh: ui.app.Shell<u64, desk.Post>) {
         if s.due(d.now) is .Some(at) { soon = .Some(std.num.min<u64>(soon ?? at, at)) }
     }
     if soon is .Some(at) { sh.at("serveur", at + 1_000_000, desk.Post { m: .Frame }) }
-    if d.prefs is .Some(p) {
-        if p.client.is_open() { sh.fd(p.client.link.read, desk.Post { m: .PrefsHeard }); if p.client.link.behind() { sh.every("reglages", std.time.millis(4), desk.Post { m: .PrefsHeard }) } }
-        if p.asked != "" { sh.every("delai", std.time.seconds(1), desk.Post { m: .Frame }) }
-    }
+    if d.banner is .Some(b) { sh.at("alerte-fil", b.2 + 1_000_000, desk.Post { m: .Frame }) }
+    if d.prefs is .Some(p) { settings(d.here, p, mut sh) }
+    for w in d.others { if w.prefs is .Some(p) { settings(w.win, p, mut sh) } }
     if d.voice is .Some(_) { sh.every("voix", std.time.millis(50), desk.Post { m: .Listen }) }
     if d.board.due > 0 { sh.at("quota", d.board.due + 1_000_000, desk.Post { m: .Frame }) }
     if d.menu is .Some(_) { sh.every("menu", std.time.millis(32), desk.Post { m: .MenuTick }) }
@@ -71,4 +70,13 @@ test "un bouton maintenu sur une bulle d'aide n'arrête pas l'application" {
         watch(d, mut sh)
         assert sh.len() == 1
     }
+}
+
+/// Les descripteurs des fenêtres non actives restent surveillés, avec leur propriétaire.
+priv fn settings(win: u64, p: reglages.Panel, mut sh: ui.app.Shell<u64, desk.Post>) {
+    if p.client.is_open() {
+        sh.fd(p.client.link.read, desk.Post { win, m: .PrefsHeard })
+        if p.client.link.behind() { sh.every("reglages-$win", std.time.millis(4), desk.Post { win, m: .PrefsHeard }) }
+    }
+    if p.asked != "" { sh.every("delai-$win", std.time.seconds(1), desk.Post { m: .Frame }) }
 }

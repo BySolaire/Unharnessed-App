@@ -28,7 +28,7 @@ pub extern service Mac {
     fn logo(path: std.ffi.CStr, side: i32, mut out: [u8]) -> i32 = "uh_logo"
     fn paste(dir: std.ffi.CStr, mut out: [u8]) -> std.ffi.CSize = "uh_paste"
     fn voice_ready() -> i32 = "uh_voice_ready"
-    fn voice_start() = "uh_voice_start"
+    fn voice_start(language: i32, punctuation: i32, local: i32) = "uh_voice_start"
     fn voice_finish() = "uh_voice_finish"
     fn voice_cancel() = "uh_voice_cancel"
     fn voice_poll(mut out: [u8], mut volume: Pid) -> i32 = "uh_voice_poll"

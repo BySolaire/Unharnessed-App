@@ -191,7 +191,7 @@ pub fn tick(mut d: desk.Desk, i: u64) needs { desk.World } {
     }
     let shown = d.index == i && d.info.focused && d.prefs is .None && d.tour is .None && d.viewer is .None && !d.chats[i].browsing && !d.chats[i].asleep()
     if !shown || s.looking || d.chats[i].busy() || s.next > d.now || d.gh == "" || !git.has(d) { return }
-    d.chats[i].thread.pull.next = d.now + (if waiting(s) { 10 } else { 40 }) * SECOND
+    d.chats[i].thread.pull.next = d.now + (if waiting(s) { 10 } else if d.device.slow_pr { 120 } else { 40 }) * SECOND
     watch(mut d, i)
 }
 

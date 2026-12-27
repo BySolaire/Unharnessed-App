@@ -1,0 +1,118 @@
+/// Listes de choix et interrupteurs communs aux rubriques.
+namespace reglages
+
+@derive(Copy, Eq) pub enum Flag { Needs, Banner, Badge, Unpin, Archive, Quit, Find, Favorites, Missions, Consumed, Transitions, Logos, Punctuation, Local, Skills, Steps }
+@derive(Copy, Eq) pub enum Choice { Sound, Order, Group, Accent, Base, Size, Width, Flow, Follow, Links, Layout, Interval, Branch, Language, Send, Palette, Time, Snooze, Morning }
+
+pub fn Choice.labels(c: Choice) -> Vec<str> {
+    let rows: Vec<str> = []
+    match c {
+        .Time => ["24 h · 16:30", "12 h · 4:30 PM"]
+        .Snooze => ["15 minutes", "30 minutes", "1 heure", "2 heures"]
+        .Morning => ["7 h", "8 h", "9 h", "10 h"]
+        .Sound => ["Jamais", "En arrière-plan", "Toujours"]
+        .Order => ["Ordre d’ouverture", "Dernière activité", "Nom du projet"]
+        .Group => ["Par projet", "Par état"]
+        .Accent => { for a in look.ACCENTS { rows.push(a.1.clone()) }; rows }
+        .Base => { for a in look.BASES { rows.push(a.1.clone()) }; rows }
+        .Size => { for a in look.SIZES { rows.push(a.1.clone()) }; rows }
+        .Width => { for a in look.WIDTHS { rows.push(a.1.clone()) }; rows }
+        .Send => ["Entrée", "⌘ Entrée"]
+        .Palette => ["Rouge et vert", "Orange et bleu"]
+        .Flow => ["Progressif", "Sans animation"]
+        .Follow => ["Envoyer maintenant", "Mettre en file"]
+        .Links => ["Dans Blood", "Dans le Finder"]
+        .Layout => ["Unifié", "Côte à côte"]
+        .Interval => ["40 secondes", "2 minutes"]
+        .Branch => ["Automatique", "feature/", "fix/", "Sans préfixe"]
+        .Language => ["Langue du Mac", "Français (France)", "Anglais (États-Unis)", "Espagnol (Espagne)", "Allemand", "Italien", "Français (Canada)"]
+    }
+}
+
+priv fn bit(on: bool) -> u64 { if on { 1 } else { 0 } }
+pub fn Choice.current(c: Choice, d: desk.Desk) -> u64 {
+    let v: view vault.Device = d.device
+    match c {
+        .Time => bit(v.twelve)
+        .Snooze => match v.snooze { 15 => 0, 30 => 1, 120 => 3, _ => 2 }
+        .Morning => if v.morning >= 7 && v.morning <= 10 { v.morning - 7 } else { 2 }
+        .Sound => d.chime, .Order => if v.order < 3 { v.order } else { 0 }, .Group => bit(d.by_status)
+        .Accent => d.accent, .Base => d.base
+        .Size => { for k in 0..look.SIZES.len() { if look.SIZES[k].0 == d.style.text { return k } }; 1 }
+        .Width => { for k in 0..look.WIDTHS.len() { if look.WIDTHS[k].0 == d.style.width { return k } }; 0 }
+        .Send => bit(v.command_send), .Palette => bit(v.blue_orange)
+        .Flow => bit(v.immediate), .Follow => bit(v.enqueue), .Links => bit(v.finder), .Layout => bit(v.split)
+        .Interval => bit(v.slow_pr), .Branch => if v.branch < 4 { v.branch } else { 0 }, .Language => if v.language < 7 { v.language } else { 0 }
+    }
+}
+priv fn Choice.anchor(c: Choice) -> u64 {
+    let key: u64 = match c { .Sound => 1, .Order => 2, .Group => 3, .Accent => 4, .Base => 5, .Size => 6, .Width => 7, .Flow => 8, .Follow => 9, .Links => 10, .Layout => 11, .Interval => 12, .Branch => 13, .Language => 14, .Send => 15, .Palette => 16, .Time => 17, .Snooze => 18, .Morning => 19 }
+    toile.name("option", key)
+}
+
+priv fn section(mut t: toile.Tree, name: str, body: |mut toile.Tree| -> ()) {
+    t.text(name, toile.Type { size: 16.0, line: 24.0 }, toile.Box { ml: 16.0, mb: 12.0 })
+    t.col(toile.Box { bg: CARD, rim: BORDER, radius: 12.0, clip: true, mb: 32.0 }) { mut t => body(mut t) }
+}
+priv fn row(mut t: toile.Tree, name: str, detail: str, body: |mut toile.Tree| -> ()) {
+    t.row(toile.Box { min_h: 66.0, px: 16.0, py: 12.0, gap: 20.0, rim_b: 0xffffff09 }) { mut t =>
+        desc(mut t, name, detail)
+        body(mut t)
+    }
+}
+priv fn button(mut t: toile.Tree, name: str, m: desk.Msg) {
+    t.row(toile.Box { h: 29.0, px: 10.0, radius: 8.0, bg: 0xffffff09, rim: 0xffffff17, glide: 0xffffff09 }) { mut t =>
+        t.on(m.clone()); t.text(name, toile.Type { size: 13.5 })
+    }
+}
+priv fn toggle(mut t: toile.Tree, on: bool, m: desk.Msg) {
+    t.row(toile.Box { w: 30.0, h: 18.0, radius: 9.0 }) { mut t =>
+        t.on(m.clone())
+        let at = t.slide(1, if on { 1.0 } else { 0.0 }, 155.0)
+        t.rect(toile.Box { abs: true, top: 0.0, left: 0.0, w: 30.0, h: 18.0, radius: 9.0, bg: toile.blend(0x2e2e31ff, 0xe9e9ebff, at) })
+        t.rect(toile.Box { abs: true, top: 2.0, left: 2.0 + at * 12.0, w: 14.0, h: 14.0, radius: 7.0, bg: toile.blend(0x9999a3ff, 0x141416ff, at) })
+    }
+}
+priv fn switch(mut t: toile.Tree, name: str, detail: str, on: bool, m: desk.Msg) {
+    row(mut t, name, detail) { mut t => toggle(mut t, on, m) }
+}
+priv fn swatch(mut t: toile.Tree, c: Choice, k: u64) {
+    if c == .Palette {
+        let colors = revue.colors(k == 1)
+        t.row(toile.Box { gap: 2.0 }) { mut t => t.dot(colors.0, 7.0, 3.5); t.dot(colors.1, 7.0, 3.5) }
+    }
+    if c == .Accent { t.dot(look.tone(look.ICE, k, 0), 12.0, 6.0) }
+    if c == .Base { t.dot(look.tone(look.RAISED_2, 0, k), 14.0, 4.0, 0xffffff38) }
+}
+priv fn select(d: desk.Desk, mut t: toile.Tree, name: str, detail: str, c: Choice) {
+    let k = c.current(d)
+    let labels = c.labels()
+    row(mut t, name, detail) { mut t =>
+        t.row(toile.Box { id: c.anchor(), w: if c == .Language || c == .Follow { 198.0 } else { 176.0 }, h: 29.0, px: 10.0, gap: 7.0, radius: 8.0, bg: 0xffffff09, rim: 0xffffff17, glide: 0xffffff09 }) { mut t =>
+            t.on(go(.Toggle(c)))
+            swatch(mut t, c, k)
+            t.text(labels[k], toile.Type { size: 13.5, cut: true }, toile.Box { flex: 1.0 })
+            t.icon(icones.DOWN, 11.0, MUTED)
+        }
+    }
+}
+
+/// Le menu passe devant le panneau défilant, y compris au bas de la fenêtre.
+priv fn popup(d: desk.Desk, p: Panel, c: Choice, f: Frame, mut t: toile.Tree) {
+    let .Some(z) = t.keep.rect(c.anchor()) else { return }
+    let labels = c.labels()
+    let h = labels.len().to_f32() * 30.0 + 10.0
+    let y = if z.y + z.h + h + 8.0 < f.y + f.h { z.y + z.h + 4.0 } else { std.num.max<f32>(f.y + 4.0, z.y - h - 4.0) }
+    t.col(toile.Box { abs: true, left: 0.0, top: 0.0, w: d.info.w, h: d.info.h, block: true }) { mut t => t.on(go(.Toggle(c))) }
+    let at = c.current(d)
+    t.col(toile.Box { abs: true, left: z.x, top: y, w: z.w, h, bg: 0x222225ff, rim: 0xffffff21, px: 4.0, py: 4.0, block: true, shadow: 2, radius: 9.0 }) { mut t =>
+        for k in 0..labels.len() {
+            t.row(toile.Box { h: 30.0, px: 7.0, gap: 7.0, radius: 5.0, bg: if k == p.choice_at { 0xffffff0c } else { 0 }, hover: 0xffffff19 }) { mut t =>
+                t.on(go(.Choose(c, k)))
+                swatch(mut t, c, k)
+                t.text(labels[k], toile.Type { size: 13.0, cut: true }, toile.Box { flex: 1.0 })
+                if at == k { t.icon(icones.CHECK, 14.0, look.TEXT) }
+            }
+        }
+    }
+}
