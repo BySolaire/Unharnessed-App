@@ -155,7 +155,8 @@ pub fn Desk.deliver(mut d: Desk, move p: Post, mut cmds: ui.Cmds<Post>) needs { 
         if w == back { continue }
         d.enter(w)
         provide { prose.Ruler.Host(d.host) } { d.arrange() }
-        if liens.fetch(mut d) { provide { prose.Ruler.Host(d.host) } { d.arrange() } }
+        let places = chemins.seek(mut d)
+        if liens.fetch(mut d) || places { provide { prose.Ruler.Host(d.host) } { d.arrange() } }
     }
     d.enter(back)
     d.guest = false

@@ -35,7 +35,7 @@ pub fn view(d: desk.Desk, i: u64, m: cadre.Page, mut t: toile.Tree) needs { pros
 /// quelque chose à envoyer.
 priv fn controls(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
     let busy = c.busy()
-    let text = c.draft.text.trim() != ""
+    let text = c.has_draft()
     let steer = busy && !c.stopping && c.queue.edit is .None
     let queue = !steer && (busy || c.queue.waiting() || c.queue.edit is .Some(_))
     let speaking = d.voice is .Some(_)

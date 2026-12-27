@@ -466,3 +466,40 @@ void uh_journal(const char *path, const char *version) {
     f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
     dprintf(2, "--- %s · version %s\n", [f stringFromDate:NSDate.date].UTF8String, version);
 }
+
+// Ne jamais suivre un lien ni bloquer sur un tube. Si on a coupé une ligne, la sauter en entier.
+size_t uh_tail(const char *path, uint64_t start, uint8_t *out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    ssize_t n = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && start < (uint64_t)st.st_size) {
+        off_t at = MAX((off_t)start, st.st_size - (off_t)cap);
+        n = pread(fd, out, st.st_size - at, at);
+        if (n > 0 && at > (off_t)start) {
+            uint8_t *first = memchr(out, '\n', n);
+            n = first ? n - (first + 1 - out) : 0;
+            if (n > 0) memmove(out, first + 1, n);
+        }
+    }
+    close(fd);
+    return n > 0 ? (size_t)n : 0;
+}
+
+// Un chemin cité par le modèle ne doit jamais lancer une app, un alias ou un script.
+void uh_locate(const char *path, int folder) {
+    NSURL *url = [NSURL fileURLWithPath:@(path)].URLByResolvingSymlinksInPath;
+    NSWorkspace *ws = NSWorkspace.sharedWorkspace;
+    BOOL directory = NO;
+    if (folder && [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&directory] && directory &&
+        ![ws isFilePackageAtPath:url.path]) {
+        [ws selectFile:nil inFileViewerRootedAtPath:url.path];
+    } else {
+        [ws activateFileViewerSelectingURLs:@[url]];
+    }
+}
+
+void uh_chime(void) {
+    NSSound *sound = [NSSound soundNamed:@"Glass"];
+    if (sound && !sound.isPlaying) [sound play];
+}

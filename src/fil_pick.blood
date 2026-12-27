@@ -1,0 +1,147 @@
+/// Une sélection suit les messages, même quand les lignes défilent hors de la fenêtre.
+namespace fil
+
+@derive(Copy)
+pub struct Pick {
+    pub base: toile.Spot
+    pub end: toile.Spot
+    pub a: toile.Spot
+    pub b: toile.Spot
+    pub clicks: u32 = 1
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dragging: bool = false
+}
+
+pub fn Pick.extend(mut p: Pick, a: toile.Spot, b: toile.Spot) {
+    p.a = if a.before(p.base) { a } else { p.base }
+    p.b = if p.end.before(b) { b } else { p.end }
+}
+
+pub fn Thread.range(t: Thread) -> Option<(toile.Spot, toile.Spot)> {
+    let p = t.pick?
+    if p.a.before(p.b) { .Some((p.a, p.b)) } else { .None }
+}
+
+priv fn excerpt(e: Entry) -> str {
+    let text: view str = if e.output_tab || e.code == "" { e.output } else { e.code }
+    if text == "" { if e.running() { "En attente de la sortie…" } else { "Aucune sortie texte" } } else { text[..text.floor_char_boundary(std.num.min<u64>(text.len(), 16000))].clone() }
+}
+
+/// Le logo d'un site occupe quelques octets dans le dessin. Ne jamais les copier. On remet le
+/// protocole devant une adresse, mais pas devant un intitulé Markdown comme « la doc ».
+priv fn slice(text: str, marks: [prose.Mark], links: [str], a: u64, b: u64) -> str {
+    let out = ""
+    let from = a
+    let prev: u64 = 0
+    for m in marks {
+        if m.logo && prev < b && m.to > a {
+            if from < prev { out.push(text[from..prev]) }
+            from = m.to
+            if m.link > 0 && m.link.to_u64() <= links.len() {
+                let href = links[m.link.to_u64() - 1]
+                let n = liens.scheme(href)
+                if n > 0 && text[from..].starts_with(href[n..]) { out.push(href[..n]) }
+            }
+        }
+        prev = m.to
+        if prev >= b { break }
+    }
+    if from < b { out.push(text[from..b]) }
+    out
+}
+
+priv fn piece(mut out: str, p: Pick, id: u64, text: str, marks: [prose.Mark] = [], links: [str] = [], sep: str = "\n\n", lead: str = "") {
+    if id < p.a.key || id > p.b.key { return }
+    let a = if id == p.a.key { text.floor_char_boundary(std.num.min<u64>(p.a.at, text.len())) } else { 0 }
+    let b = if id == p.b.key { text.floor_char_boundary(std.num.min<u64>(p.b.at, text.len())) } else { text.len() }
+    if b <= a { return }
+    let part = slice(text, marks, links, a, b)
+    if part == "" { return }
+    if out != "" { out.push(sep) }
+    if a == 0 && p.a.key != p.b.key { out.push(lead) }
+    out.push(part)
+}
+
+priv fn pieces(mut out: str, p: Pick, e: Entry, i: u64, waiting: bool) {
+    let id = folio.key(i)
+    match e.role {
+        .You => piece(mut out, p, id, e.shown, e.marks, e.links)
+        .Note | .Error => piece(mut out, p, id, e.text)
+        .Thought => if e.open { piece(mut out, p, id, e.text) }
+        .Cell => if e.open { piece(mut out, p, id, excerpt(e)) }
+        .Agent => for j in 0..e.blocs.len() {
+            let b: view folio.Bloc = e.blocs[j]
+            let base = folio.key(i, j)
+            if b.kind is .Table(cols) && cols > 0 {
+                for k in 0..b.cells.len() {
+                    let c: view folio.Cell = b.cells[k]
+                    piece(mut out, p, base + k, c.text, c.marks, b.links, if k == 0 { "\n\n" } else if k % cols == 0 { "\n" } else { "\t" })
+                }
+            } else if folio.question(b) is .Some(q) {
+                if waiting && j + 1 == e.blocs.len() { continue }
+                piece(mut out, p, base, q.0)
+                for k in 0..q.1.len() { piece(mut out, p, base + k + 1, folio.option(q.1[k], q.2 == .Some(k)), [], [], "\n", "${k + 1}. ") }
+            } else {
+                let lead = match b.bullet { .Dot => "• ", .Number(n) => "$n. ", .Task(done) => if done { "☑ " } else { "☐ " }, .None => "" }
+                piece(mut out, p, base, b.text, b.marks, b.links, if b.depth > 0 { "\n" } else { "\n\n" }, lead)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// La sélection peut traverser des lignes qu'un défilement rapide n'a pas encore dessinées.
+pub fn Thread.selected(mut t: Thread) -> str {
+    let .Some(p) = t.pick else { return "" }
+    let out = ""
+    let first = p.a.key / folio.ENTRY
+    let last = p.b.key / folio.ENTRY
+    for r in 0..t.rows.len() {
+        let i = t.rows[r].first
+        if i > last { break }
+        let end = end_of(t, r)
+        if end <= first { continue }
+        refresh(mut t, r)
+        if is_step(t.entries[i].role) && !expanded(t, i, end) { continue }
+        for k in i..end {
+            let waiting = k + 1 == t.entries.len() && t.run is .None && t.question() is .Some(_)
+            pieces(mut out, p, t.entries[k], k, waiting)
+        }
+    }
+    out
+}
+
+test "la sélection remonte le fil et rend l'adresse à la place du logo" {
+    let t = Thread.new(false)
+    t.post("Un été", [])
+    t.add(Entry { role: .Agent, text: "Voir **aussi** https://exemple.fr/ici et [la doc](https://a.fr).\n\nEncore." })
+    let start = toile.Spot { key: folio.key(0), at: 3 }
+    let end = toile.Spot { key: folio.key(1, 1), at: 3 }
+    let p = Pick { base: end, end, a: end, b: end }
+    p.extend(start, start)
+    t.pick = .Some(p)
+    assert t.selected() == "été\n\nVoir aussi https://exemple.fr/ici et la doc.\n\nEnc"
+    assert t.range() == .Some((start, end))
+}
+
+test "la sélection traverse un tableau, un bloc de code et une activité repliée sans la copier" {
+    let t = Thread.new(false)
+    t.add(Entry { role: .Agent, text: "| Nom | Valeur |\n|---|---|\n| Bleu | 42 |\n\n```python\nprint('été')\n```" })
+    t.add(Entry { role: .Cell, code: "masqué", open: true, group: .Some(false) })
+    t.add(Entry { role: .Agent, text: "Terminé !" })
+    let a = toile.Spot { key: folio.key(0, 0, 0) }
+    let b = toile.Spot { key: folio.key(2), at: 8 }
+    t.pick = .Some(Pick { base: a, end: a, a, b })
+    assert t.selected() == "Nom\tValeur\nBleu\t42\n\nprint('été')\n\nTerminé"
+}
+
+test "le texte exact d'un choix recommandé peut se copier" {
+    let t = Thread.new(false)
+    t.add(Entry { role: .Agent, text: "```question\nLequel ?\n- Café (recommandé)\n- Thé\n```" })
+    t.post("Café", [])
+    let a = toile.Spot { key: folio.key(0, 0, 1) }
+    let b = toile.Spot { key: a.key, at: 90 }
+    t.pick = .Some(Pick { base: a, end: a, a, b })
+    assert t.selected() == "Café · recommandé"
+}

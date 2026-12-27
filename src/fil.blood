@@ -31,6 +31,10 @@ pub struct Entry {
     pub finish: Option<Finish> = .None
     /// Heure de la fin du tour, quand il s'est terminé dans cette fenêtre.
     pub at: str = ""
+    pub motion: folio.Motion = folio.Motion {}
+    pub cited: Vec<str> = []
+    pub places: Vec<(str, str)> = []
+    pub sought: Option<(u64, bool, u64)> = .None
     blocs: Vec<folio.Bloc> = []
     marks: Vec<prose.Mark> = []
     links: Vec<str> = []
@@ -52,14 +56,17 @@ pub struct Copied { pub entry: u64, pub block: Option<u64>, pub at: u64 }
 pub struct Thread {
     pub entries: Vec<Entry> = []
     pub rows: Vec<Row> = []
+    pub visible: Option<(u64, u64)> = .None
     /// La ligne en haut de la fenêtre et ce qui en dépasse, ou rien pour rester en bas.
     pub anchor: Option<(u64, f32)> = .None
     pub run: Option<Run> = .None
     /// Une conversation enregistrée est en train d'être relue.
     pub loading: bool = false
     pub copied: Option<Copied> = .None
+    pub pick: Option<Pick> = .None
     pub compacting: bool = false
     pub orb: orbe.Morph = orbe.Morph {}
+    pub work: Work = Work {}
     prompt: u64 = 0
     pub thinking: Option<u64> = .None
     /// L'entrée qu'une recherche vient d'amener à l'écran, et depuis quand.
@@ -113,6 +120,7 @@ pub fn Thread.say(mut t: Thread, text: str, now: u64, files: Vec<vault.File> = [
     t.prompt = push(mut t, Entry { role: .You, text: text.clone(), files: files.clone() })
     t.run = .Some(Run { from_ns: now, prompt: t.prompt })
     t.orb = orbe.Morph {}
+    t.work = Work {}
     t.anchor = .None
 }
 
@@ -128,7 +136,7 @@ pub fn Thread.post(mut t: Thread, text: str, files: Vec<vault.File>) { let _ = p
 /// Qui prend la parole.
 pub fn Thread.relay(mut t: Thread, row: str) { let _ = push(mut t, Entry { role: .Relay, text: row.clone() }) }
 /// Ouvre un tour à partir de la dernière entrée.
-pub fn Thread.begin(mut t: Thread, now: u64) { t.prompt = t.entries.len().saturating_sub(1); t.run = .Some(Run { from_ns: now, prompt: t.prompt }); t.orb = orbe.Morph {} }
+pub fn Thread.begin(mut t: Thread, now: u64) { t.prompt = t.entries.len().saturating_sub(1); t.run = .Some(Run { from_ns: now, prompt: t.prompt }); t.orb = orbe.Morph {}; t.work = Work {} }
 /// Ajoute une entrée relue dans un journal.
 pub fn Thread.add(mut t: Thread, move e: Entry) { let _ = push(mut t, move e) }
 
@@ -156,6 +164,7 @@ pub fn Thread.take(mut t: Thread, e: acp.Event, now: u64) -> bool {
             if n > 0 && t.entries[n - 1].role == .Agent && t.entries[n - 1].id == id { t.entries[n - 1].text.push(text) } else {
                 let _ = push(mut t, Entry { role: .Agent, id: id.clone(), text: text.clone() })
             }
+            if live && !t.loading && text != "" { let last = t.entries.len() - 1; t.entries[last].motion.packet = now }
         }
         .Thinking(on) => {
             if !on { end_thought(mut t, now); return true }
@@ -200,14 +209,11 @@ pub fn Thread.take(mut t: Thread, e: acp.Event, now: u64) -> bool {
     true
 }
 
-/// Une cellule vient de finir : un échec s'ouvre sur sa sortie.
+/// En cas d’échec, préparer la sortie pour la prochaine ouverture, sans rien déplier.
 priv fn land(mut t: Thread, i: u64, now: u64) {
     let from = t.entries[i].from_ns
     if from > 0 && now > from { t.entries[i].spent_ns = now - from }
-    if t.entries[i].status == "failed" {
-        t.entries[i].open = true
-        t.entries[i].output_tab = t.entries[i].output != ""
-    }
+    if !t.entries[i].open && t.entries[i].status == "failed" && t.entries[i].output != "" { t.entries[i].output_tab = true }
 }
 
 /// Une cellule sans résultat appartenait à un processus qui n'est plus là.
@@ -284,6 +290,7 @@ pub fn Thread.command(t: Thread) -> Option<str> {
 pub fn Thread.title(t: Thread) -> str {
     for e in t.entries {
         if e.role != .You { continue }
+        if e.text.trim() == "" { return images.caption(e.text, e.files) }
         let words: Vec<str> = []
         for w in e.text.replace("\n", " ").split(" ") { if w != "" && words.len() < 24 { words.push(w.clone()) } }
         return prose.take(std.text.join(words, " "), 96)
@@ -379,7 +386,7 @@ const WARN: u32 = 0xf5ae93ff
 /// La place de la pastille, qui flotte sur la fin du fil.
 pub const FOOT: f32 = 54.0
 
-pub struct Look { pub id: u64, pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub gutter: f32 = 0.0, pub room: f32 = 600.0, pub foot: f32 = FOOT, pub pinned: bool = false, pub ready: bool = true, pub mark: marques.Mark = marques.Mark { icon: icones.GLYPH, ink: look.FROST } }
+pub struct Look { pub id: u64, pub tint: u32 = look.ICE, pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub gutter: f32 = 0.0, pub room: f32 = 600.0, pub foot: f32 = FOOT, pub pinned: bool = false, pub ready: bool = true, pub mark: marques.Mark = marques.Mark { icon: icones.GLYPH, ink: look.FROST } }
 
 /// Relit les messages qui ont changé, seulement dans les lignes montrées.
 priv fn refresh(mut t: Thread, row: u64) {
@@ -387,7 +394,19 @@ priv fn refresh(mut t: Thread, row: u64) {
         let e: view Entry = t.entries[i]
         if e.parsed == .Some(e.text.len()) || is_step(e.role) { continue }
         let n = e.text.len()
-        if e.role == .Agent { let b = folio.parse(e.text); t.entries[i].blocs = move b } else if e.role == .You {
+        if e.role == .Agent {
+            let b = folio.parse(e.text)
+            t.entries[i].motion.retarget(b)
+            let names: Vec<str> = []
+            for block in b { for l in block.links {
+                if l.starts_with(chemins.ASK) && names.len() < chemins.MOST {
+                    let name = l[chemins.ASK.len()..].clone()
+                    if !names.contains(name) { names.push(name) }
+                }
+            } }
+            if names != t.entries[i].cited { t.entries[i].cited = move names; t.entries[i].sought = .None }
+            t.entries[i].blocs = move b
+        } else if e.role == .You {
             let shown = ""
             let marks: Vec<prose.Mark> = []
             let links: Vec<str> = []
@@ -416,6 +435,7 @@ pub fn prepare(mut t: Thread, o: Look) -> Span {
     // En bas, tout ce qui suit la première ligne ; ailleurs, de quoi remplir la fenêtre.
     while end < n && (t.anchor is .None || seen < o.room + 120.0) { seen += tall(t, end); end += 1 }
     for r in first..end { refresh(mut t, r) }
+    t.visible = if first < end { .Some((t.rows[first].first, end_of(t, end - 1))) } else { .None }
     Span { first, end, off, low: t.anchor is .None && (first > 0 || seen > o.room) }
 }
 
@@ -438,10 +458,10 @@ priv fn row(t: Thread, r: u64, o: Look, now: u64, mut tr: toile.Tree) needs { pr
     tr.col(toile.Box { id: toile.name("ligne", o.id * 1000000 + r), ml: o.gutter, w: o.width, own: .Start, gap, pb: foot, pt: if i == 0 { if o.short { 18.0 } else { 32.0 } } else { 0.0 } }) { mut tr =>
         if t.located is .Some(l) && l.0 == i { tr.rect(toile.Box { abs: true, left: -8.0, right: -8.0, top: if i == 0 { if o.short { 5.0 } else { 11.0 } } else { -4.0 }, bottom: foot - 4.0, radius: 8.0, bg: 0x86defc14 }) }
         if is_step(e.role) { activity(t, i, end, o, now, mut tr) } else {
-            let fresh = live && i + 1 == n
+            let fresh = live && i + 1 == n && e.role != .Agent
             tr.col(toile.Box { rise: if fresh { 5.0 } else { 0.0 }, rise_ms: if fresh { 190.0 } else { 0.0 }, id: toile.name("message", o.id * 1000000 + i) }) { mut tr => message(t, i, o, now, mut tr) }
             let follows = i + 1 < n && is_step(t.entries[i + 1].role)
-            if (e.plan.len() > 0 || (i + 1 == n && live)) && !follows { activity(t, i + 1, i + 1, o, now, mut tr) }
+            if (e.plan.len() > 0 || (i + 1 == n && live && e.role != .Agent)) && !follows { activity(t, i + 1, i + 1, o, now, mut tr) }
         }
         if t.entries[end - 1].finish is .Some(f) && !(f.end == .Success && e.role == .Agent && f.failed == 0) {
             let info = "${f.end.caption()}  ·  ${seconds(f.spent_ns)}"
@@ -487,7 +507,7 @@ priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs 
                 tr.row(toile.Box { w: toile.FULL, justify: .End, gap: 8.0 }) { mut tr =>
                     small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.0 }, .Copy { entry: i, block: .None })
                     tr.col(toile.Box { max_w: o.width * 0.82, bg: look.RAISED_2, rim: 0xffffff1a, radius: 22.0, px: 16.0, py: 10.0 }) { mut tr =>
-                        tr.prose(e.shown, e.marks, e.links, toile.Type { size: 14.0 * o.scale, line: std.f32.floor(21.0 * o.scale + 0.5) }, toile.Box { own: .Start })
+                        tr.prose(e.shown, e.marks, e.links, toile.Type { pick: folio.key(i), size: 14.0 * o.scale, line: std.f32.floor(21.0 * o.scale + 0.5) }, toile.Box { own: .Start })
                     }
                 }
             }
@@ -500,8 +520,13 @@ priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs 
         tr.col(toile.Box { id: group, gap: 8.0 }) { mut tr =>
             let block: Option<u64> = if t.copied is .Some(c) && c.entry == i { c.block } else { .None }
             let waiting = !writing && i + 1 == t.entries.len() && t.question() is .Some(_)
-            tr.col(toile.Box {}) { mut tr => folio.view(e.blocs, i, folio.Look { short: o.short, scale: o.scale, width: o.width, live: writing, waiting, copied: block }, mut tr) }
-            if !writing {
+            let wave: Option<toile.Wave> = if i + 1 == t.entries.len() && t.anchor is .None && t.range() is .None { e.motion.wave(now, tr.keep.still) } else { .None }
+            if wave is .Some(_) { tr.keep.drift = true }
+            tr.col(toile.Box {}) { mut tr => folio.view(e.blocs, i, folio.Look { wave, places: e.places.clone(), short: o.short, scale: o.scale, width: o.width, live: writing, waiting, copied: block }, mut tr) }
+            if writing || wave is .Some(_) {
+                // Les boutons prendront exactement cette place : pas de saut à la fin de la réponse.
+                typing(o.tint, mut tr)
+            } else {
                 tr.row(toile.Box { gap: 4.0 }) { mut tr =>
                     small(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le message", copied, if copied || over { 1.0 } else { 0.72 }, .Copy { entry: i, block: .None })
                     small(mut tr, icones.BRANCH6, "Branches Git du projet", false, if over { 1.0 } else { 0.0 }, .Branches)
@@ -522,11 +547,11 @@ priv fn message(t: Thread, i: u64, o: Look, now: u64, mut tr: toile.Tree) needs 
             if i + 1 == t.entries.len() && o.ready && t.run is .None {
                 tr.row(toile.Box { px: 12.0, py: 4.0, radius: 6.0, glide: 0x303034ff }) { mut tr =>
                     tr.on(.Retry)
-                    tr.text("Réessayer", toile.Type { size: 12.5 })
+                    tr.text(if full(e.text) { "Compacter" } else { "Réessayer" }, toile.Type { size: 12.5 })
                 }
             }
         }
-        tr.text(e.text, toile.Type { size: 13.5, line: 20.0, ink: look.SOFT, wrap: true }, toile.Box { pl: 23.0 })
+        tr.text(e.text, toile.Type { pick: folio.key(i), size: 13.5, line: 20.0, ink: look.SOFT, wrap: true }, toile.Box { pl: 23.0 })
     }
     let _ = now
 }
@@ -568,14 +593,12 @@ priv fn activity(t: Thread, i: u64, end: u64, o: Look, now: u64, mut tr: toile.T
     let failures: u64 = 0
     let calls: u64 = 0
     let live = false
-    let inspected = false
     let thought = false
     let notice = false
     let time: u64 = 0
     for j in i..end {
         let e: view Entry = t.entries[j]
-        if e.role == .Cell { inspected = inspected || e.open; calls += 1; if e.status == "failed" { failures += 1 }; live = live || e.running() } else if e.role == .Thought {
-            inspected = inspected || e.open
+        if e.role == .Cell { calls += 1; if e.status == "failed" { failures += 1 }; live = live || e.running() } else if e.role == .Thought {
             thought = true
             time += e.spent_ns
             live = live || t.thinking == .Some(j)
@@ -583,17 +606,20 @@ priv fn activity(t: Thread, i: u64, end: u64, o: Look, now: u64, mut tr: toile.T
     }
     let plan: Vec<acp.Step> = if i > 0 { t.entries[i - 1].plan.clone() } else { [] }
     let planning = end == n && t.run is .Some(r) && r.prompt < i
-    let open = (if i < n && i < end { t.entries[i].group } else { Option<bool>.None }) ?? (inspected || failures > 0 || notice)
+    let open = expanded(t, i, end)
     let steps = i > 0 && t.entries[i - 1].plan_open
     let ended: Option<Finish> = if end < n && t.entries[end].role == .Agent { t.entries[end].finish } else { .None }
+    let alone = planning && calls == 0 && thought && !notice && plan.len() == 0
     tr.col(toile.Box { gap: 7.0, pb: 4.0 }) { mut tr =>
-        if ended is .Some(f) && f.end == .Success {
+        if planning && (i < end || t.entries[i - 1].role != .Agent) {
+            working(t, o, now, if alone { .Some(i) } else { .None }, open, mut tr)
+        } else if ended is .Some(f) && f.end == .Success {
             tr.row(toile.Box { gap: 12.0, h: 30.0 }) { mut tr =>
                 tr.icon(icones.CHECK, 16.0, OK)
                 bouts.label(mut tr, "Terminé en ${seconds(f.spent_ns)}", 13.0, look.SOFT)
             }
         }
-        if end > i || plan.len() > 0 {
+        if !alone && (end > i || plan.len() > 0) {
             tr.row(toile.Box { gap: 8.0 }) { mut tr =>
                 if plan.len() > 0 {
                     tr.row(toile.Box { gap: 8.0, h: 28.0, radius: 6.0, hover: 0xffffff0b }) { mut tr =>
@@ -644,10 +670,10 @@ priv fn line(t: Thread, j: u64, first: bool, last: bool, many: bool, o: Look, no
                         if e.text != "" { tr.chevron(e.open, false, 13.0) }
                         tr.text(if on { "Réflexion…" } else if e.spent_ns > 0 { "Réflexion · ${seconds(e.spent_ns)}" } else { "Réflexion" }, toile.Type { size: 13.0, ink, hot: look.TEXT })
                     }
-                    if e.open && e.text != "" { tr.text(e.text, toile.Type { size: 15.0, line: 22.0, ink: look.DIM, wrap: true }, toile.Box { pl: 16.0 }) }
+                    if e.open && e.text != "" { tr.text(e.text, toile.Type { pick: folio.key(j), size: 15.0, line: 22.0, ink: look.DIM, wrap: true }, toile.Box { pl: 16.0 }) }
                 }
             } else {
-                tr.row(toile.Box { min_h: 27.0 }) { mut tr => tr.text(e.text, toile.Type { size: 12.0, ink: 0xc3c3c9ff, wrap: true }, toile.Box { flex: 1.0 }) }
+                tr.row(toile.Box { min_h: 27.0 }) { mut tr => tr.text(e.text, toile.Type { pick: folio.key(j), size: 12.0, ink: 0xc3c3c9ff, wrap: true }, toile.Box { flex: 1.0 }) }
             }
         }
     }
@@ -694,14 +720,14 @@ priv fn inside(t: Thread, j: u64, o: Look, mut tr: toile.Tree) needs { prose.Rul
         if text != "" { bouts.tool(mut tr, if copied { icones.CHECK } else { icones.COPY }, "Copier le contenu intégral", if copied { look.ICE } else { look.DIM }, .Copy { entry: j, block: .Some(if out { 1 } else { 0 }) }, 26.0) }
         bouts.action(mut tr, if e.wide { icones.SHRINK } else { icones.EXPAND }, "Agrandir ou réduire", .Whole(j), 26.0)
     }
-    let shown = if text == "" { if e.running() { "En attente de la sortie…" } else { "Aucune sortie texte" } } else { text[..text.floor_char_boundary(std.num.min<u64>(text.len(), 16000))].clone() }
+    let shown = excerpt(e)
     let marks: Vec<prose.Mark> = if out || text == "" { [prose.Mark { to: shown.len(), face: look.FACE_MENLO, ink: if out && e.status == "failed" { 0xf1a594ff } else { look.TEXT } }] } else { folio.paint(shown, if python(e) { "python" } else { "json" }) }
     let longest: u64 = 0
     for l in shown.lines() { longest = std.num.max<u64>(longest, prose.count(l)) }
     let id = toile.name("cellule", o.id * 1000000 + j * 2 + (if out { 1 } else { 0 }))
     tr.col(toile.Box { id, max_h: if e.wide { 360.0 } else { 152.0 }, scroll: true, bg: 0x0b0e12ff }) { mut tr =>
         tr.row(toile.Box { id: id + 1, scroll_x: true, align: .Start }) { mut tr =>
-            tr.col(toile.Box { w: std.num.max<f32>(longest.to_f32() * 7.3 + 30.0, o.width - 30.0), px: 12.0, py: 12.0 }) { mut tr => tr.prose(shown, marks, [], toile.Type { size: 12.0, line: 19.0 }) }
+            tr.col(toile.Box { w: std.num.max<f32>(longest.to_f32() * 7.3 + 30.0, o.width - 30.0), px: 12.0, py: 12.0 }) { mut tr => tr.prose(shown, marks, [], toile.Type { pick: folio.key(j), size: 12.0, line: 19.0 }) }
         }
     }
 }
@@ -739,4 +765,10 @@ test "une question finale attend sa réponse" {
     assert t.question() is .Some(q) && q.0 == "Lequel ?" && q.1.len() == 2
     let _ = t.take(.Text { id: "m", text: "\n\nJe continue." }, 1)
     assert t.question() is .None
+}
+
+/// Renvoyer « Reprends » quand le contexte est déjà plein aggraverait le dépassement.
+pub fn full(error: str) -> bool {
+    let why = error.lower()
+    why.contains("prompt is too long") || why.contains("context_length_exceeded") || why.contains("maximum context length")
 }

@@ -1,0 +1,37 @@
+namespace chemins
+
+test "les liens locaux gardent les accents et le numéro de ligne, jamais un schéma externe" {
+    assert split("file:///tmp/mon%20%C3%A9t%C3%A9.png#L42") == ("/tmp/mon été.png", 42)
+    assert split("src/note.txt:3:7") == ("src/note.txt", 3)
+    assert split("logo\\carte-slogan\\") == ("logo/carte-slogan/", 0)
+    assert !possible("https://exemple.fr/x") && !possible("file://serveur/dossier")
+    let text = "Ouvre planche.png, puis « ~/Images/été.jpg » et (src/a.txt:4)."
+    let got = find(text)
+    assert got.len() == 3
+    assert text[got[0].0..got[0].1] == "planche.png" && text[got[1].0..got[1].1] == "~/Images/été.jpg" && text[got[2].0..got[2].1] == "src/a.txt:4"
+}
+
+test "un dossier cité situe le fichier, même quand son nom le précède" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/logo/carte-slogan")?
+        std.sys.Fs.make_dir_all("/p/autre")?
+        std.sys.write_text("/p/logo/carte-slogan/planche.png", "A")?
+        std.sys.write_text("/p/autre/planche.png", "B")?
+        let files: Vec<str> = ["logo/carte-slogan/planche.png", "autre/planche.png"]
+        let got = resolve(["planche.png", "logo/carte-slogan/", "inconnu.txt"], "/p", "/h", files)
+        assert got.len() == 2 && got[1].0 == "planche.png" && known(got[1].1)
+        assert target(got[1].1) == ("/p/logo/carte-slogan/planche.png", 0)
+        assert resolve(["planche.png"], "/p", "/h", files).len() == 0
+        assert resolve(["autre/", "logo/carte-slogan/", "planche.png"], "/p", "/h", files).len() == 2
+        let unique = resolve(["planche.png:4"], "/p", "/h", [files[0].clone()])
+        assert unique.len() == 1 && target(unique[0].1) == ("/p/logo/carte-slogan/planche.png", 4)
+        assert kind("/p/autre") == .Some(true) && kind("/p/inconnu") is .None
+    }
+}
+
+test "nom en clair, en code et destination Markdown, sans transformer le code source" {
+    let b = folio.parse("Va dans `logo/carte-slogan/`. Ouvre planche.png et [la note](src/note.txt:3).\n\n```py\nprint('src/note.txt')\n```")
+    assert b.len() == 2 && b[1].links.len() == 0
+    assert b[0].links == ["${ASK}logo/carte-slogan/", "${ASK}planche.png", "${ASK}src/note.txt:3"]
+    assert b[0].text == "Va dans logo/carte-slogan/. Ouvre planche.png et la note."
+}

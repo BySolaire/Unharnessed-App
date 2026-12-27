@@ -17,6 +17,10 @@ pub enum Act {
     Fork(bool)
     CopyFolder
     CopyAnswer
+    CopyPick
+    CopyLink(str)
+    Follow(str)
+    Locate(str)
     CopyTalk
     CopySession
     CopyFile
@@ -248,4 +252,18 @@ test "les moments proposés sont tous à venir, et lundi n'est jamais demain" {
     let s = moments(1798110540 + 3 * 86400 + 8 * 3600, 0)
     assert s.len() == 2 && s[1].0 == "Demain matin"
     assert markdown("T", [(true, "a"), (false, "b"), (false, "c")]) == "# T\n\n## Vous\n\na\n\n## Unharnessed\n\nb\n\nc\n"
+}
+
+pub fn selection(link: str, selected: bool) -> (Vec<natif.Line>, Vec<Act>) {
+    let m = Made {}
+    if selected { put(mut m, natif.Line { label: "Copier", icon: icones.COPY, key: "c", cmd: true }, .CopyPick) }
+    if chemins.known(link) {
+        put(mut m, line(icones.EXTERNAL, "Ouvrir"), .Follow(link.clone()))
+        put(mut m, line(icones.REVEAL, "Afficher dans le Finder"), .Locate(link.clone()))
+        put(mut m, line(icones.COPY, "Copier le chemin"), .CopyLink(chemins.target(link).0))
+    } else if link != "" {
+        put(mut m, line(icones.EXTERNAL, "Ouvrir le lien"), .Follow(link.clone()))
+        put(mut m, line(icones.COPY, "Copier le lien"), .CopyLink(link.clone()))
+    }
+    (move m.lines, move m.acts)
 }

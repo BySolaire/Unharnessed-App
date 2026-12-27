@@ -143,3 +143,11 @@ test "une ligne illisible ou inconnue ne casse rien" {
     assert fed(mut s, r#"{"id":"x","method":"fs/read_text_file","params":{}}"#).len() == 0
     assert sent(mut s).contains("-32601")
 }
+
+test "un résumé sans résultat ne dit pas si le moteur a échoué" {
+    let s = opened()
+    let blank = fed(mut s, update(r#"{"sessionUpdate":"session_info_update","_meta":{"unharnessed":{"compaction":{}}}}"#))
+    assert blank.len() == 1 && blank[0] is .NoSummary
+    let ok = fed(mut s, update(r#"{"sessionUpdate":"session_info_update","_meta":{"unharnessed":{"compaction":{"tokensBefore":99999}}}}"#))
+    assert ok.len() == 1 && ok[0] is .Note(t) && t.contains("99999")
+}

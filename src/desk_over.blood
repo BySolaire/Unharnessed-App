@@ -212,6 +212,10 @@ pub fn perform(mut d: Desk, i: u64, act: menus.Act, mut cmds: ui.Cmds<Post>) nee
     if d.chats[i].meta.deleted { return }
     match act {
         .None => {}
+        .CopyPick => copy_pick(mut d, i)
+        .CopyLink(url) => copy(d, url)
+        .Follow(url) => if chemins.known(url) { open_place(mut d, url, false) } else if d.free { let _ = try ui.desktop.open_url(url) }
+        .Locate(url) => open_place(mut d, url, true)
         .Show => show(mut d, .Some(i))
         .Close => hide(mut d, i)
         .Reopen => handle(mut d, .Reopen, mut cmds)
@@ -410,7 +414,7 @@ pub fn Desk.finished(mut d: Desk, task: taches.Task, out: [u8], code: i32) needs
     match task {
         .Tools => { let l = text.split("\n"); d.git = if l[0].trim() == "" { git.NONE } else { l[0].trim() }; if l.len() > 1 { d.gh = l[1].trim() } }
         .Facts(i) => if i < d.chats.len() { d.chats[i].facts = git.read_facts(if code == 0 { text } else { "" }) }
-        .Files(i) => if i < d.chats.len() { d.chats[i].paths = git.read_files(out); if d.over is .Some(o) && (o.kind == .Files || o.kind == .Words) { let at = o.index; refine(mut d); aim(mut d, at) } }
+        .Files(i) => if i < d.chats.len() { d.chats[i].paths = git.read_files(out); d.chats[i].listing += 1; if d.over is .Some(o) && (o.kind == .Files || o.kind == .Words) { let at = o.index; refine(mut d); aim(mut d, at) } }
         .Tree { chat: i, copy: twin } => {
             if code != 0 || !text.starts_with("/") { if d.free { let _ = natif.ask(if twin { "Fil non dupliqué" } else { "Worktree non créé" }, if text.trim() == "" { "Git n’a pas répondu." } else { text.trim() }, "OK") }; return }
             if twin && d.chats[i].meta.file is .Some(_) { fork(mut d, i, text) } else { launch(mut d, text) }

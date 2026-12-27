@@ -1,0 +1,59 @@
+/// Le moteur peut livrer un paragraphe en une fois. On garde le texte et le Markdown complets,
+/// seul le dessin rattrape le dernier paquet. L'horloge ne dépend pas du nombre d'images par seconde.
+namespace folio
+
+@derive(Copy)
+pub struct Motion {
+    pub packet: u64 = 0
+    start: u64 = 0
+    base: f32 = 0.0
+    goal: f32 = 0.0
+    ms: f32 = 0.0
+}
+
+/// Le décompte suit les octets affichés, pas les délimiteurs Markdown invisibles.
+fn extent(b: Bloc) -> f32 {
+    if b.kind is .Table(_) { return 36.0 }
+    if b.kind is .Rule { return 4.0 }
+    std.num.max<f32>(b.text.len().to_f32(), 1.0)
+}
+
+fn Motion.front(m: Motion, now: u64) -> f32 {
+    if m.ms <= 0.0 { return m.goal }
+    let t = std.num.min<f32>(now.saturating_sub(m.start).to_f32() / (m.ms * 1000000.0), 1.0)
+    m.base + (m.goal - m.base) * t * (1.45 - 0.45 * t)
+}
+
+pub fn Motion.retarget(mut m: Motion, blocks: Vec<Bloc>) {
+    if m.packet == 0 { return }
+    let end: f32 = 0.0
+    for b in blocks { end += extent(b) }
+    let front = m.front(m.packet)
+    m.base = std.num.min<f32>(front, end)
+    m.goal = end
+    m.start = m.packet
+    // Les petits fragments se fondent les uns dans les autres. Même un gros collage prend moins
+    // d'une demi-seconde, et le débit augmente avec le retard.
+    m.ms = 94.0 + std.num.min<f32>(366.0, (end - m.base) * 1.3)
+}
+
+pub fn Motion.wave(m: Motion, now: u64, still: bool) -> Option<toile.Wave> {
+    if still || m.start == 0 || m.goal <= 0.0 { return .None }
+    let age = now.saturating_sub(m.start).to_f32() * 0.000001
+    if age >= m.ms + 62.0 { return .None }
+    let at = m.front(now)
+    let band = std.num.clamp<f32>((m.goal - m.base) * 0.21, 6.0, 62.0)
+    let tail = std.num.clamp<f32>((age - m.ms) / 62.0, 0.0, 1.0)
+    .Some(toile.Wave { front: at + band * tail, band })
+}
+
+test "la vague avance sans repartir de zéro et finit même pour un gros paquet" {
+    let m = Motion { packet: 1000000000 }
+    m.retarget(parse("Un paragraphe qui arrive d'un coup, même avec **du gras**."))
+    let before = m.front(1050000000)
+    assert before > 0.0 && before < m.goal && m.wave(1050000000, true) is .None
+    m.packet = 1050000000
+    m.retarget(parse("Un paragraphe qui arrive d'un coup, même avec **du gras**. Et une suite."))
+    assert m.front(1050000000) == before && m.wave(1100000000, false) is .Some(_)
+    assert m.wave(1600000000, false) is .None
+}

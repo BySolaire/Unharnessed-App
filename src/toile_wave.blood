@@ -1,0 +1,58 @@
+/// Le front d'écriture dans un texte déjà mis en page, en octets UTF-8. Les lignes ne changent
+/// plus de coupure pendant l'apparition d'un paquet.
+namespace toile
+
+@derive(Copy)
+pub struct Wave { pub front: f32, pub band: f32 }
+
+fn Wave.alpha(w: Wave, at: u64) -> f32 {
+    let t = bounded((w.front - at.to_f32()) / w.band, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Quand le fil suit le bas, les lignes suivantes prennent progressivement leur place.
+fn visible_lines(f: Flow, wave: Option<Wave>) -> f32 {
+    let .Some(w) = wave else { return f.lines.to_f32() }
+    let rows: f32 = 1.0
+    let prev: u32 = 0
+    for g in f.frags {
+        if g.from.to_f32() >= w.front { return rows }
+        if g.line == prev { continue }
+        rows = prev.to_f32() + 1.0 + (g.line - prev).to_f32() * w.alpha(g.from)
+        prev = g.line
+    }
+    if f.frags.len() > 0 && w.front - w.band >= f.frags[f.frags.len() - 1].to.to_f32() { return f.lines.to_f32() }
+    rows
+}
+
+/// Seule la fin de la ligne est détaillée. Les accents et emoji restent des graphèmes entiers.
+fn arriving(mut b: Brush, text: str, from: u64, wave: Wave, x: f32, y: f32, line: f32, width: f32, size: f32, face: u8, ink: u32) needs { prose.Ruler } {
+    let at = wave.front - from.to_f32()
+    let stops: Vec<u64> = [0]
+    for i in 0..9u64 {
+        let point = bounded(at - wave.band * (8 - i).to_f32() / 8.0, 0.0, text.len().to_f32()).to_u64()
+        let end = ui.edit_snap(text, 0, text.len(), text.floor_char_boundary(point))
+        if end > stops[stops.len() - 1] { stops.push(end) }
+    }
+    if stops.len() < 2 { return }
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(text, size, face, stops, mut pens)
+    for i in 1..stops.len() {
+        let a = stops[i - 1]
+        let stop = stops[i]
+        let alpha = wave.alpha(from + (a + stop) / 2)
+        let end = if stop == text.len() { width } else { pens[i] }
+        b.word(text[a..stop], x + pens[i - 1], y + (1.0 - alpha) * 2.0, line, end - pens[i - 1], size, face, thin(ink, alpha))
+    }
+}
+
+test "une phrase n'attend pas l'animation pour connaître ses retours à la ligne" {
+    provide { prose.Ruler.Even } {
+        let text = "Une phrase en plusieurs lignes."
+        let frags: Vec<prose.Frag> = []
+        let lines = prose.flow(text, [prose.Mark { to: text.len() }], 14.0, 78.0, mut frags)
+        let f = Flow { lines, w: 78.0, frags: move frags }
+        assert lines > 1 && visible_lines(f, .Some(Wave { front: 1.0, band: 7.0 })) == 1.0
+        assert visible_lines(f, .Some(Wave { front: 60.0, band: 7.0 })) == lines.to_f32()
+    }
+}

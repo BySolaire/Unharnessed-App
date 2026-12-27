@@ -203,7 +203,24 @@ priv fn heed(mut d: desk.Desk, i: u64, e: acp.Event) needs { desk.World } {
             }
         }
         .Lost(why) => lost(mut d, i, why)
+        .NoSummary => {
+            if !d.chats[i].busy() || d.chats[i].thread.loading { return }
+            let .Some(from) = d.chats[i].journal_at else { return }
+            let file = (d.chats[i].meta.file ?? "").clone()
+            let added = natif.tail(file, from)
+            d.chats[i].journal_at = journal_end(file)
+            if outcome(added) is .Some(why) { warn_summary(mut d, i, why) }
+        }
+        .Note(text) => {
+            if text.starts_with("Contexte condensé · ") {
+                if d.chats[i].error == d.chats[i].summary_warning { d.chats[i].error = "" }
+                d.chats[i].summary_warning = ""
+            }
+            if text.contains("Summarization failed:") && !d.chats[i].thread.loading { warn_summary(mut d, i, text) }
+            let _ = d.chats[i].thread.take(e, d.now)
+        }
         .Fault(why) => {
+            if why.contains("Summarization failed:") { warn_summary(mut d, i, why) }
             d.chats[i].limit = pastille.limit(why, d.clock)
             let _ = d.chats[i].thread.take(e, d.now)
         }
@@ -219,6 +236,7 @@ priv fn settle_steers(mut d: desk.Desk, i: u64) {
 }
 
 priv fn finish(mut d: desk.Desk, i: u64, end: acp.End) needs { desk.World } {
+    d.chats[i].turns += 1
     let real = if d.chats[i].stopping { acp.End.Cancelled } else { end }
     let (_, _, _, h, m) = chat.civil(d.clock, d.zone)
     d.chats[i].thread.stop(real, d.now, "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m")
@@ -233,13 +251,16 @@ priv fn finish(mut d: desk.Desk, i: u64, end: acp.End) needs { desk.World } {
     demande.turned(mut d, i)
     if relais.handed_over(mut d, i, real) { d.read_repo(i); return }
     if real != .Success { d.chats[i].queue.pause() } else if d.chats[i].queue.waiting() && !d.chats[i].queue.paused { d.chats[i].queue.next = .Some(d.now + 650_000_000) }
-    if d.index != i || !d.info.focused { d.chats[i].unread = true }
+    if real != .Cancelled && d.chats[i].queue.next is .None && !d.reading(i) { d.chats[i].unread = true }
     d.dirty = .Some(d.now)
     let dir = d.chats[i].path.clone()
     if d.chats[i].before is .Some(_) { taches.script(mut d, .Shot { chat: i, after: true }, dir, tour.LIST) }
     d.read_repo(i)
     d.follow_files(i)
-    if real != .Cancelled && d.chats[i].queue.next is .None { d.call(i, real.caption()) }
+    if real != .Cancelled && d.chats[i].queue.next is .None {
+        d.call(i, real.caption())
+        if real == .Success { d.signal() }
+    }
     step(mut d, i)
 }
 
@@ -262,6 +283,13 @@ pub fn step(mut d: desk.Desk, i: u64) needs { desk.World } {
         .Ok(prompt) => { let _ = d.chats[i].queue.take(item.id); if relais.routed(d, i, item.text) { relais.direct(mut d, i, item.text, item.files) } else { ask(mut d, i, prompt, item.text, item.files) } }
         .Err(why) => { d.chats[i].queue.pause(); d.chats[i].error = "File en pause · $why" }
     }
+}
+
+/// À la demande de l’utilisateur, sans toucher au brouillon ni relancer la file en pause.
+pub fn compact(mut d: desk.Desk, i: u64) needs { desk.World } {
+    if !d.chats[i].ready() || d.chats[i].setting { return }
+    d.chats[i].queue.pause()
+    ask(mut d, i, acp.blocks("/compact"), "/compact", [])
 }
 
 /// Ouvre un tour.
@@ -292,6 +320,8 @@ pub fn send(mut d: desk.Desk, i: u64, prompt: str) needs { desk.World } {
 
 /// Le message part dès que le projet a été relevé : la comparaison du tour en dépend.
 priv fn launch(mut d: desk.Desk, i: u64, prompt: str) needs { desk.World } {
+    d.chats[i].journal_at = journal_end(d.chats[i].meta.file ?? "")
+    d.chats[i].summary_warning = ""
     d.chats[i].pending = prompt.clone()
     let dir = d.chats[i].path.clone()
     if git.has(d) { taches.script(mut d, .Shot { chat: i, after: false }, dir, tour.LIST) } else { d.chats[i].before = .None; captured(mut d, i) }
@@ -308,8 +338,8 @@ pub fn captured(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } 
 
 /// Le message de l'utilisateur : tout de suite, pendant le tour, ou après lui.
 pub fn submit(mut d: desk.Desk, i: u64, later: bool) needs { desk.World } {
+    if !d.chats[i].has_draft() || d.chats[i].stopping { return }
     let text = d.chats[i].draft.text.trim()
-    if text == "" || d.chats[i].stopping { return }
     d.chats[i].limit = .None
     let files = images.keep(d.dir, d.chats[i].files)
     let prompt = match images.blocks(text, files) { .Ok(p) => p.clone(), .Err(why) => { d.chats[i].error = why.clone(); return } }
@@ -401,3 +431,46 @@ pub fn wish(mut d: desk.Desk, i: u64, key: str, value: str) needs { desk.World }
 pub fn tail(mut d: desk.Desk, i: u64, id: str) needs { std.os.FdAtSys, std.os.Libc } { d.chats[i].session.tail(id); post(mut d, i) }
 
 pub fn ask_history(mut d: desk.Desk, i: u64) needs { std.os.FdAtSys, std.os.Libc } { d.chats[i].history = .None; d.chats[i].session.history(); post(mut d, i) }
+
+priv fn journal_end(file: str) -> Option<u64> needs { std.sys.Fs } {
+    if !file.ends_with(".jsonl") { return .None }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+    if st is .Some(s) && s.kind is .File { .Some(s.len) } else { .None }
+}
+
+/// Une trame vide n'est pas une erreur. Seule la dernière décision consignée par le moteur fait foi.
+fn outcome(added: str) -> Option<str> {
+    let last: Option<str> = .None
+    for line in added.lines() {
+        if !line.contains("compaction_outcome") { continue }
+        let row = std.json.Value.parse_bytes(std.bytes.of_str(line)) catch { std.json.Bad { .. } => continue }
+        if acp.text_at(row, ["type"]) != "custom_message" || acp.text_at(row, ["customType"]) != "compaction_outcome" { continue }
+        last = if acp.text_at(row, ["details", "outcome"]) == "failed" { .Some(acp.text_at(row, ["content"])) } else { .None }
+    }
+    last
+}
+
+pub const RECONNECT: str = "Résumé impossible. Reconnecte le compte dans Réglages → Fournisseurs, puis lance /compact."
+
+fn advice(why: str) -> str {
+    if why.contains("authentication_error") || why.contains("Provider authentication failed") {
+        RECONNECT
+    } else { "Le résumé a échoué. Lance /compact avant de poursuivre." }
+}
+
+priv fn warn_summary(mut d: desk.Desk, i: u64, why: str) {
+    let note = advice(why)
+    if d.chats[i].summary_warning == note { return }
+    d.chats[i].summary_warning = note.clone()
+    if d.chats[i].error == "" { d.chats[i].error = note.clone() }
+    let _ = d.chats[i].thread.take(.Note(note), d.now)
+}
+
+test "un échec OAuth de compaction se distingue d'un résumé ignoré ou d'une citation" {
+    let bad = r#"{"type":"custom_message","customType":"compaction_outcome","details":{"outcome":"failed"},"content":"authentication_error, 401"}"#
+    let skip = r#"{"type":"custom_message","customType":"compaction_outcome","details":{"outcome":"skipped"}}"#
+    assert outcome(bad) is .Some(why) && advice(why).contains("Fournisseurs")
+    assert outcome("$bad\n$skip\n") is .None
+    assert outcome(r#"{"type":"message","content":"compaction_outcome"}"#) is .None
+    assert !advice("timeout").contains("Fournisseurs")
+}

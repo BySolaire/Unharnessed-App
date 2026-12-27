@@ -26,12 +26,12 @@ pub struct Bloc {
 const QUOTE: u32 = 0xbabac1ff
 
 @derive(Copy)
-priv struct Tone { strong: u64 = 0, soft: u64 = 0, struck: u64 = 0, link: u32 = 0, ink: u32 = look.TEXT, base: u8 = 0, logos: bool = true }
+priv struct Tone { strong: u64 = 0, soft: u64 = 0, struck: u64 = 0, link: u32 = 0, ink: u32 = look.TEXT, base: u8 = 0, logos: bool = true, place: bool = false }
 
 priv fn mark(t: Tone, chip: bool) -> prose.Mark {
     let face = if t.strong > 0 { ui.FACE_SEMIBOLD } else if t.soft > 0 { look.FACE_ITALIC } else { t.base }
-    let ink = if t.link > 0 || chip { look.ICE } else { t.ink }
-    prose.Mark { to: 0, ink, face, chip, struck: t.struck > 0, link: t.link }
+    let ink = if (t.link > 0 && !t.place) || chip { look.ICE } else { t.ink }
+    prose.Mark { to: 0, ink, face, chip, struck: t.struck > 0, link: t.link, place: t.place }
 }
 
 /// Ajoute un passage, en le joignant au précédent quand le style est le même.
@@ -66,12 +66,28 @@ pub fn plain(raw: str, ink: u32, mut text: str, mut marks: Vec<prose.Mark>, mut 
     add(mut text, mut marks, raw[from..], mark(t, false))
 }
 
+priv fn path(part: str, t: Tone, chip: bool, mut text: str, mut marks: Vec<prose.Mark>, mut links: Vec<str>) {
+    links.push("${chemins.ASK}$part")
+    add(mut text, mut marks, part, mark(Tone { place: true, link: links.len().to_u32(), ..t }, chip))
+}
+
 priv fn inline(ev: md.Inline, mut t: Tone, mut text: str, mut marks: Vec<prose.Mark>, mut links: Vec<str>) {
     match ev {
         .Text { text: raw } => {
             let part = std.text.from_utf8_lossy(raw)
             // Le nom d'un lien écrit en toutes lettres perd aussi son `https://`.
-            if t.link > 0 && t.logos { add(mut text, mut marks, part[liens.scheme(part)..], mark(t, false)) } else { add(mut text, mut marks, part, mark(t, false)) }
+            if t.link > 0 {
+                let a = if !t.place && t.logos { liens.scheme(part) } else { 0 }
+                add(mut text, mut marks, part[a..], mark(t, false))
+            } else {
+                let from: u64 = 0
+                if part.contains("/") || part.contains(".") || part.contains("\\") { for (a, b) in chemins.find(part) {
+                    add(mut text, mut marks, part[from..a], mark(t, false))
+                    path(part[a..b], t, false, mut text, mut marks, mut links)
+                    from = b
+                } }
+                add(mut text, mut marks, part[from..], mark(t, false))
+            }
         }
         .Html { text: raw } => add(mut text, mut marks, std.text.from_utf8_lossy(raw), mark(t, false))
         .Code { text: raw } => {
@@ -80,16 +96,20 @@ priv fn inline(ev: md.Inline, mut t: Tone, mut text: str, mut marks: Vec<prose.M
                 enter(mut t, part, mut text, mut marks, mut links)
                 add(mut text, mut marks, part[(if t.logos { liens.scheme(part) } else { 0 })..], mark(t, false))
                 t.link = 0
-            } else { add(mut text, mut marks, part, mark(t, t.link == 0)) }
+            } else if t.link == 0 && chemins.possible(part) { path(part, t, true, mut text, mut marks, mut links) } else { add(mut text, mut marks, part, mark(t, t.link == 0)) }
         }
         .Break { .. } => add(mut text, mut marks, "\n", mark(t, false))
         .Open { tag } => match tag { .Em => t.soft += 1, .Strong => t.strong += 1, .Del => t.struck += 1 }
         .Close { tag } => match tag { .Em => t.soft -= 1, .Strong => t.strong -= 1, .Del => t.struck -= 1 }
         .Link { dest, .. } => {
             let url = std.text.from_utf8_lossy(dest)
-            if liens.scheme(url) > 0 { enter(mut t, url, mut text, mut marks, mut links) }
+            if liens.scheme(url) > 0 { enter(mut t, url, mut text, mut marks, mut links) } else if chemins.possible(url) {
+                links.push("${chemins.ASK}$url")
+                t.link = links.len().to_u32()
+                t.place = true
+            }
         }
-        .EndLink => t.link = 0
+        .EndLink => { t.link = 0; t.place = false }
         .Autolink { text: raw, .. } => {
             let url = std.text.from_utf8_lossy(raw)
             if liens.scheme(url) > 0 {
@@ -297,15 +317,32 @@ priv fn shares(b: Bloc, cols: u64) -> Vec<f32> {
     out
 }
 
-pub struct Look { pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub live: bool = false, pub waiting: bool = false, pub copied: Option<u64> = .None }
+pub struct Look { pub wave: Option<toile.Wave> = .None, pub places: Vec<(str, str)> = [], pub short: bool = false, pub scale: f32 = 1.0, pub width: f32 = 686.0, pub live: bool = false, pub waiting: bool = false, pub copied: Option<u64> = .None }
+
+/// L'ordre de lecture ne dépend pas des lignes que la fenêtre a construites.
+pub const ENTRY: u64 = 1099511627776
+pub fn key(entry: u64, block: u64 = 0, part: u64 = 0) -> u64 { entry * ENTRY + block * 1048576 + part + 1 }
 
 priv fn round(v: f32) -> f32 { std.f32.floor(v + 0.5) }
 
 /// Montre un message. `entry` est son rang dans le fil.
 pub fn view(blocs: Vec<Bloc>, entry: u64, o: Look, mut t: toile.Tree) needs { prose.Ruler } {
     let leading = round((if o.short { 22.0 } else { 23.0 }) * o.scale)
+    let done: f32 = 0.0
     for i in 0..blocs.len() {
-        let b = blocs[i]
+        let b: view Bloc = blocs[i]
+        let wave: Option<toile.Wave> = .None
+        let fade: f32 = 1.0
+        if o.wave is .Some(w) {
+            let front = w.front - done
+            if front <= 0.0 { break }
+            let span = extent(b)
+            if front < span + w.band {
+                wave = .Some(toile.Wave { front, band: w.band })
+                fade = toile.ease(front / std.num.min<f32>(w.band, 24.0))
+            }
+            done += span
+        }
         let space: f32 = if i == 0 { 0.0 } else {
             let p = blocs[i - 1]
             let (normal, compact): (f32, f32) = if b.kind is .Heading(_) { (17.0, 12.0) } else if p.kind is .Heading(_) { (7.0, 5.0) } else if p.depth > 0 && b.depth > 0 { (3.0, 2.0) } else { (10.0, 8.0) }
@@ -313,19 +350,19 @@ pub fn view(blocs: Vec<Bloc>, entry: u64, o: Look, mut t: toile.Tree) needs { pr
         }
         if b.kind is .Rule { t.rect(toile.Box { mt: space, h: 1.0, bg: 0xffffff16 }); continue }
         let left: f32 = if b.depth > 0 { 3.0 + 18.0 * std.num.min<u64>(b.depth - 1, 5).to_f32() } else { 0.0 }
-        t.row(toile.Box { mt: space, ml: left, align: .Start, rim_l: if b.quoted { 0x48515aff } else { 0 }, rim_w: if b.quoted { 2.0 } else { 1.0 }, pl: if b.quoted { 12.0 } else { 0.0 } }) { mut t =>
+        t.row(toile.Box { mt: space, fade, ml: left, align: .Start, rim_l: if b.quoted { 0x48515aff } else { 0 }, rim_w: if b.quoted { 2.0 } else { 1.0 }, pl: if b.quoted { 12.0 } else { 0.0 } }) { mut t =>
             if b.depth > 0 { bullet(b.bullet, leading, mut t) }
             t.col(toile.Box { flex: 1.0 }) { mut t =>
                 match b.kind {
-                    .Table(cols) => table(b, cols, o, mut t)
+                    .Table(cols) => table(b, cols, o, key(entry, i), mut t)
                     .Code => {
-                        if question(b) is .Some(q) { if !(o.waiting && i + 1 == blocs.len()) { asked(q.0, q.1, q.2, entry, leading, mut t) } } else { code(b, entry, i, o, mut t) }
+                        if question(b) is .Some(q) { if !(o.waiting && i + 1 == blocs.len()) { asked(q.0, q.1, q.2, entry, key(entry, i), leading, mut t) } } else { code(b, entry, i, o, wave, mut t) }
                     }
                     .Heading(level) => {
                         let size = (if level == 1 { 21.0 } else if level == 2 { 19.0 } else if level == 3 { 17.0 } else { 15.0 }) * o.scale
-                        t.prose(b.text, b.marks, b.links, toile.Type { size, line: round(size + 6.0) })
+                        t.prose(b.text, b.marks, b.links, toile.Type { wave, pick: key(entry, i), size, line: round(size + 6.0) }, toile.Box {}, o.places)
                     }
-                    _ => t.prose(b.text, b.marks, b.links, toile.Type { size: 14.5 * o.scale, line: leading })
+                    _ => t.prose(b.text, b.marks, b.links, toile.Type { wave, pick: key(entry, i), size: 14.5 * o.scale, line: leading }, toile.Box {}, o.places)
                 }
             }
         }
@@ -344,19 +381,21 @@ priv fn bullet(k: Bullet, leading: f32, mut t: toile.Tree) {
 }
 
 /// Une question déjà réglée : son texte et ses choix, sans boutons.
-priv fn asked(title: str, options: Vec<str>, best: Option<u64>, entry: u64, leading: f32, mut t: toile.Tree) {
+priv fn asked(title: str, options: Vec<str>, best: Option<u64>, entry: u64, base: u64, leading: f32, mut t: toile.Tree) {
     t.col(toile.Box { id: toile.name("question", entry), gap: 4.0 }) { mut t =>
-        t.text(title, toile.Type { size: 14.5, face: ui.FACE_SEMIBOLD, line: leading, wrap: true })
+        t.text(title, toile.Type { pick: base, size: 14.5, face: ui.FACE_SEMIBOLD, line: leading, wrap: true })
         for k in 0..options.len() {
             t.row(toile.Box { gap: 8.0, align: .Start }) { mut t =>
                 t.text("${k + 1}.", toile.Type { size: 12.0, ink: look.DIM, line: leading })
-                t.text(if best == .Some(k) { "${options[k]} · recommandé" } else { options[k] }, toile.Type { size: 14.5, line: leading, wrap: true }, toile.Box { flex: 1.0 })
+                t.text(option(options[k], best == .Some(k)), toile.Type { pick: base + k + 1, size: 14.5, line: leading, wrap: true }, toile.Box { flex: 1.0 })
             }
         }
     }
 }
 
-priv fn table(b: Bloc, cols: u64, o: Look, mut t: toile.Tree) {
+pub fn option(label: str, best: bool) -> str { if best { "$label · recommandé" } else { label.clone() } }
+
+priv fn table(b: Bloc, cols: u64, o: Look, base: u64, mut t: toile.Tree) {
     let part = shares(b, cols)
     let rows = b.cells.len() / cols
     let wide = std.num.max<f32>(o.width, cols.to_f32() * 104.0)
@@ -368,7 +407,7 @@ priv fn table(b: Bloc, cols: u64, o: Look, mut t: toile.Tree) {
                         let cell = b.cells[r * cols + c]
                         let at: f32 = match cell.align { .Right => 1.0, .Center => 0.5, _ => 0.0 }
                         t.col(toile.Box { w: (wide - 2.0) * part[c], px: 12.0, py: if o.short { 6.0 } else { 8.0 } }) { mut t =>
-                            t.prose(cell.text, cell.marks, b.links, toile.Type { size: 13.5 * o.scale, line: round(20.0 * o.scale), at })
+                            t.prose(cell.text, cell.marks, b.links, toile.Type { pick: base + r * cols + c, size: 13.5 * o.scale, line: round(20.0 * o.scale), at }, toile.Box {}, o.places)
                         }
                     }
                 }
@@ -377,7 +416,7 @@ priv fn table(b: Bloc, cols: u64, o: Look, mut t: toile.Tree) {
     }
 }
 
-priv fn code(b: Bloc, entry: u64, index: u64, o: Look, mut t: toile.Tree) needs { prose.Ruler } {
+priv fn code(b: Bloc, entry: u64, index: u64, o: Look, wave: Option<toile.Wave>, mut t: toile.Tree) needs { prose.Ruler } {
     let copied = o.copied == .Some(index)
     let size = 13.0 * o.scale
     let line = round(20.0 * o.scale)
@@ -396,7 +435,7 @@ priv fn code(b: Bloc, entry: u64, index: u64, o: Look, mut t: toile.Tree) needs 
             }
         }
         t.row(toile.Box { scroll_x: true, align: .Start }) { mut t =>
-            t.col(toile.Box { w: std.num.max<f32>(wide, 40.0), px: 12.0, py: if o.short { 8.0 } else { 12.0 } }) { mut t => t.prose(b.text, b.marks, [], toile.Type { size, line }) }
+            t.col(toile.Box { w: std.num.max<f32>(wide, 40.0), px: 12.0, py: if o.short { 8.0 } else { 12.0 } }) { mut t => t.prose(b.text, b.marks, [], toile.Type { wave, pick: key(entry, index), size, line }) }
         }
     }
 }

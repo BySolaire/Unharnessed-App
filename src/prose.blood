@@ -45,6 +45,8 @@ pub struct Mark {
     pub link: u32 = 0
     /// Ce passage ne montre pas ses lettres : il garde la place du logo du lien.
     pub logo: bool = false
+    /// Ce lien mène à un fichier, si le disque le connaît.
+    pub place: bool = false
     pub under: bool = false
     /// Fond derrière ce passage.
     pub paper: u32 = 0

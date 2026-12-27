@@ -1,0 +1,74 @@
+/// Sélection dans le fil. Le clic sur un lien attend le relâchement ; le glisser l'annule.
+namespace desk
+
+priv fn can_pick(d: Desk) -> bool {
+    d.at() is .Some(i) && !d.chats[i].inspecting() && d.prefs is .None && d.viewer is .None && d.over is .None && d.tour is .None && d.models is .None
+}
+
+priv fn pick_start(mut d: Desk, clicks: u32, shift: bool) -> bool needs { prose.Ruler } {
+    if !can_pick(d) || !d.tree.pickable() { return false }
+    let .Some(i) = d.at() else { return false }
+    let (x, y) = (d.tree.px, d.tree.py)
+    let .Some(hit) = d.tree.spot(x, y) else { return false }
+    if !hit.1 { return false }
+    let (a, b) = d.tree.around(hit.0, clicks)
+    let p = fil.Pick { base: a, end: b, a, b, x, y, clicks }
+    if shift && d.chats[i].thread.pick is .Some(old) { p.base = old.base; p.end = old.end; p.extend(a, b) }
+    d.chats[i].thread.pick = .Some(p)
+    d.focus = .Draft
+    d.chats[i].draft.anchor = d.chats[i].draft.caret
+    d.held = .None
+    if !shift && clicks == 1 && d.tree.link() != "" && d.tree.reach(.Click) is .Some(c) { d.held = .Some((c.0, x, y)) }
+    true
+}
+
+priv fn pick_follow(mut d: Desk) -> bool needs { prose.Ruler } {
+    if !d.tree.held || d.writing || !can_pick(d) { return false }
+    let .Some(i) = d.at() else { return false }
+    let .Some(old) = d.chats[i].thread.pick else { return false }
+    let p = old
+    let (x, y) = (d.tree.px, d.tree.py)
+    if !p.dragging && (x - p.x).abs() + (y - p.y).abs() < 4.0 { return true }
+    d.held = .None
+    p.dragging = true
+    if d.tree.spot(x, y) is .Some(hit) {
+        let (a, b) = d.tree.around(hit.0, p.clicks)
+        p.extend(a, b)
+    }
+    d.chats[i].thread.pick = .Some(p)
+    true
+}
+
+priv fn pull_pick(mut d: Desk) needs { prose.Ruler } {
+    if !d.tree.held || !can_pick(d) { return }
+    let .Some(i) = d.at() else { return }
+    if !(d.chats[i].thread.pick is .Some(p) && p.dragging) { return }
+    let y = d.tree.py - d.page.top
+    let room = d.page.view
+    let delta = if y < 0.0 { y } else if y > room { y - room } else { 0.0 }
+    if delta == 0.0 { return }
+    let before = d.chats[i].thread.anchor
+    d.chats[i].thread.wheel(std.num.clamp<f32>(delta * 0.24, -23.0, 23.0), room)
+    if d.chats[i].thread.anchor != before { d.arrange(); let _ = pick_follow(mut d); d.tree.keep.moving = true }
+}
+
+priv fn pick_menu(mut d: Desk) -> bool needs { World, prose.Ruler } {
+    if !can_pick(d) || !d.tree.pickable() { return false }
+    let .Some(i) = d.at() else { return false }
+    let link = d.tree.link()
+    let (x, y) = (d.tree.px, d.tree.py)
+    let .Some(hit) = d.tree.spot(x, y) else { return false }
+    if !hit.1 { return false }
+    let inside = d.chats[i].thread.range() is .Some(s) && !hit.0.before(s.0) && !s.1.before(hit.0)
+    if !inside && link == "" { let _ = pick_start(mut d, 2, false) }
+    let chosen = (inside || link == "") && d.chats[i].thread.range() is .Some(_)
+    if !chosen && link == "" { return false }
+    let (lines, acts) = menus.selection(link, chosen)
+    context(mut d, .Thread(i), lines, acts)
+    true
+}
+
+priv fn copy_pick(mut d: Desk, i: u64) needs { ui.WindowHost } {
+    let text = d.chats[i].thread.selected()
+    copy(d, text)
+}

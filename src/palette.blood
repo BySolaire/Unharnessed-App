@@ -460,7 +460,7 @@ priv fn server(d: desk.Desk, path: str, mut t: toile.Tree) {
 
 // ----------------------------------------------------------------------------------------- Guide
 
-pub const VERSION: str = "0.2.7"
+pub const VERSION: str = "0.2.8"
 
 priv fn guide(d: desk.Desk, mut t: toile.Tree) {
     let own = d.cli is .Some(c) && c.own != ""

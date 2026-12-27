@@ -14,7 +14,9 @@ priv fn mime(b: [u8]) -> str {
 
 /// Le message pour le CLI. Les fichiers se lisent maintenant, pas au moment où ils ont été joints.
 pub fn blocks(text: str, files: Vec<vault.File>) -> Result<str, str> needs { std.sys.Fs } {
-    let out: Vec<str> = ["{\"type\":\"text\",\"text\":${acp.quote(text)}}"]
+    let out: Vec<str> = []
+    if text.trim() != "" { out.push("{\"type\":\"text\",\"text\":${acp.quote(text)}}") }
+    if out.len() == 0 && files.len() == 0 { return .Err("Message vide") }
     let left = LIMIT
     for f in files {
         let name = std.path.file_name(f.path) ?? f.path
@@ -224,4 +226,26 @@ test "la taille d'une image se lit dans son en-tête, et une vignette ne grandit
     assert measured(std.bytes.of_str("texte")) is .None
     assert fit(2000.0, 1000.0, 380.0, 260.0).1 == 190.0 && fit(200.0, 100.0, 380.0, 260.0).0 == 100.0
     assert lines([100.0, 100.0, 100.0], 210.0).len() == 2
+}
+
+/// Pour les titres et les files seulement. Ce libellé ne part jamais chez le fournisseur.
+pub fn caption(text: str, files: Vec<vault.File>) -> str {
+    if text.trim() != "" || files.len() == 0 { return text.clone() }
+    if files.all({ f => f.size is .Some(_) }) { if files.len() == 1 { "Image" } else { "${files.len()} images" } } else if files.len() == 1 { std.path.file_name(files[0].path) ?? "Fichier" } else { "${files.len()} fichiers" }
+}
+
+test "l'image part sans texte vide ni légende de remplacement" {
+    provide { std.sys.MemFs } {
+        let png: Vec<u8> = [0x89, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 24]
+        std.sys.Fs.write_atomic("/a.png", png.view_of())?
+        let f = file("/a.png")
+        assert blocks("", []) is .Err(_)
+        assert blocks("  ", [f.clone()]) is .Ok(s) && s.starts_with("[{\"type\":\"image\"") && !s.contains("\"text\"")
+        assert blocks("salut", [f.clone()]) is .Ok(s) && s.contains("salut") && s.contains("image/png")
+        let c = chat.open(vault.Entry { path: "/p", queue: ["", ""], queue_files: [[f.clone()], []] })
+        assert c.queue.items.len() == 1 && c.queue.items[0].files.len() == 1
+        let t = fil.Thread.new(true)
+        t.picture(f)
+        assert t.title() == "Image" && t.entries.len() == 1 && t.entries[0].text == ""
+    }
 }

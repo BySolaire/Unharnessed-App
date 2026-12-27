@@ -2,7 +2,7 @@
 
 **Projet personnel et non officiel**, sans affiliation avec Unharnessed.
 
-[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.7, pour macOS 15 ou plus récent sur Apple Silicon.
+[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.8, pour macOS 15 ou plus récent sur Apple Silicon.
 
 ## Lancer
 
@@ -28,6 +28,11 @@ Au premier lancement, elle reprend les fils, les favoris, les rôles et l'appare
   - **Épingler** le garde en haut, **Renommer…** change le nom affiché, pas celui du dossier.
   - **Changer de dossier…** sert quand tu as déplacé ou renommé le dossier : les fils, le nom et l'épingle suivent. L'historique du projet, lui, ne montre que les sessions ouvertes dans le nouveau dossier.
   - **Retirer de la liste** envoie ses fils aux archives. Aucun fichier n'est touché.
+- Pendant que l’agent travaille, le fil montre l’étape en cours, l’outil et le temps écoulé. Les erreurs restent repliées avec leur compteur. Clique sur les actions pour lire la sortie.
+- Les réponses apparaissent progressivement. Le réglage « Réduire les animations » de macOS désactive cet effet.
+- Sélectionne du texte dans le fil à la souris, puis copie-le avec ⌘C ou le clic droit. Les chemins reconnus ouvrent l’éditeur, la visionneuse ou le Finder. Un clic droit permet aussi de copier le chemin.
+- Une image peut partir sans texte. La pastille du Dock compte les fils non lus. Le son de fin de réponse se règle dans Réglages → Général, rubrique « Fin de réponse ».
+- Si le résumé du contexte échoue faute d’accès, vérifie le compte dans Réglages → Fournisseurs puis lance `/compact`. Le bouton « Compacter » remplace « Réessayer » quand le contexte est plein.
 - Quand l'agent pose une question, la réponse qu'il recommande porte une étiquette.
 - Pas de mises à jour automatiques : `./bundle.sh` refabrique l'app.
 - macOS seulement, pas Windows.

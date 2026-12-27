@@ -111,6 +111,12 @@ def rich(live):
     say(RICHE, "m9", 0.0005)
 
 
+def prompt(blocks):
+    if blocks and all(b.get("type") == "image" and b.get("data") for b in blocks):
+        return "image-seule"
+    return "".join(b.get("text", "") for b in blocks)
+
+
 def turn(rid, text):
     cancelled.clear()
     steers.clear()
@@ -132,6 +138,13 @@ def turn(rid, text):
         yes = getattr(done, "yes", False)
         cell("w", "écrire('notes.txt')", "ok" if yes else "refusé", "completed" if yes else "failed")
         say("C'est écrit." if yes else "Je n'ai rien écrit.")
+    elif text == "image-seule":
+        say("J’ai reçu l’image seule.")
+    elif text == "chemins":
+        say("J’ai préparé les visuels dans `logo/carte-slogan/`. Ouvre planche.png pour tout voir.\n\n"
+            "Lis [la note](src/note.txt:3) et `src/fantome.txt`.\n\n"
+            "**Sélectionne** cette phrase à la souris.\n\n```python\nprint('été')\n```\n\n"
+            "| Nom | Valeur |\n|---|---|\n| Bleu | 42 |", pause=0)
     elif "demande-moi" in text:
         say("Je propose cette deuxième phrase, dans le même ton que la première :\n\n« Prends le temps d'une gorgée, le reste peut bien attendre un peu. »\n\nJe n'ai pas modifié le fichier.\n\n"
             "```question\nJ'ajoute cette phrase à bonjour.txt ?\n- Oui, ajoute-la (recommandé)\n- Propose-m'en une autre\n- Non, laisse le fichier tel quel\n```", pause=0.03)
@@ -256,12 +269,12 @@ for line in sys.stdin:
         update("agent_message_chunk", messageId="old", content={"type": "text", "text": "Une ancienne réponse"})
         send({"id": rid, "result": {"sessionId": SID, "configOptions": options()}})
     elif method == "session/prompt":
-        threading.Thread(target=turn, args=(rid, p["prompt"][0]["text"]), daemon=True).start()
+        threading.Thread(target=turn, args=(rid, prompt(p["prompt"])), daemon=True).start()
     elif method == "session/set_config_option":
         CONFIG[p["configId"]] = p["value"]
         send({"id": rid, "result": {"configOptions": options()}})
     elif method == "_unharnessed/session/steer":
-        steers.append(p["prompt"][0]["text"])
+        steers.append(prompt(p["prompt"]))
         send({"id": rid, "result": {}})
     elif method == "session/cancel":
         cancelled.set()

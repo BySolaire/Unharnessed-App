@@ -80,6 +80,7 @@ pub struct Space {
     pub no_updates: bool = false
     pub no_quota_alerts: bool = false
     pub no_suggestions: bool = false
+    pub chime: u64 = 0
     pub quota_sent: Vec<str> = []
     pub essential: bool = true
     /// Dans l'ordre où ils ont été épinglés.

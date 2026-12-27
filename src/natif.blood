@@ -14,9 +14,12 @@ pub extern service Mac {
     fn menu_choice() -> i32 = "uh_menu_choice"
     fn zone(at: i64) -> i64 = "uh_zone"
     fn wishes() -> i32 = "uh_wishes"
+    fn tail(path: std.ffi.CStr, start: u64, mut out: [u8]) -> std.ffi.CSize = "uh_tail"
+    fn chime() = "uh_chime"
     fn attention() = "uh_attention"
     fn active() -> i32 = "uh_active"
     fn ask(title: std.ffi.CStr, text: std.ffi.CStr, no: std.ffi.CStr, yes: std.ffi.CStr) -> i32 = "uh_ask"
+    fn locate(path: std.ffi.CStr, folder: i32) = "uh_locate"
     fn reveal(path: std.ffi.CStr) = "uh_reveal"
     fn dress_as(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "uh_dress_as"
     fn pty(dir: std.ffi.CStr, command: std.ffi.CStr, env: [u8], rows: i32, cols: i32, mut pid: Pid) -> i32 = "uh_pty"
@@ -164,4 +167,15 @@ pub fn drops() -> Vec<str> needs { Mac } {
     let from: u64 = 0
     for i in 0..n { if room[i] == 0 { let part: str = std.text.from_utf8_lossy(room.view_of()[from..i]); if part != "" { out.push(part) }; from = i + 1 } }
     out
+}
+
+/// Seulement la fin du journal ajoutée depuis le début du tour, sans relire de grosses images.
+pub fn tail(path: str, start: u64) -> str needs { Mac } {
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    let n: u64 = provide { std.mem.Arena } { Mac.tail(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return "" }, start, mut room.items.slice_mut(0, 65536)).to_u64() }
+    std.text.from_utf8_lossy(room.view_of()[..n])
+}
+
+pub fn locate(path: str, folder: bool) needs { Mac } {
+    provide { std.mem.Arena } { Mac.locate(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }, if folder { 1 } else { 0 }) }
 }

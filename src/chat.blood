@@ -109,6 +109,8 @@ pub struct Chat {
     /// Le projet avant le tour en cours, et l'envoi qui attend cette capture.
     pub before: Option<tour.Shot> = .None
     pub pending: str = ""
+    pub journal_at: Option<u64> = .None
+    pub summary_warning: str = ""
     /// Extrait trouvé par la recherche, à montrer dès que la conversation est relue.
     pub found: Option<cherche.Passage> = .None
     pub facts: git.Facts = git.Facts {}
@@ -116,6 +118,9 @@ pub struct Chat {
     pub dismissed: str = ""
     pub choice: u64 = 0
     pub paths: Vec<str> = []
+    pub listing: u64 = 0
+    pub listed: Option<u64> = .None
+    pub turns: u64 = 0
     pub link: pipe.Link
     pub session: acp.Session
     pub saved: vault.Entry
@@ -130,7 +135,10 @@ pub fn open(e: vault.Entry) -> Chat {
         path: e.path.clone(), id: e.id.clone(), meta: e.meta.clone(), draft: draft.Draft.linked(e.draft), unread: e.meta.unread, dock: e.dock, saved: e.clone()
         link: pipe.Link.none(), session: acp.Session.open("", "")
     }
-    for k in 0..e.queue.len() { if e.queue[k].trim() != "" { let _ = c.queue.push(e.queue[k], e.queue_files.get_cloned(k) ?? []) } }
+    for k in 0..e.queue.len() {
+        let files = e.queue_files.get_cloned(k) ?? []
+        if e.queue[k].trim() != "" || files.len() > 0 { let _ = c.queue.push(e.queue[k], files) }
+    }
     c.queue.pause()
     c
 }
@@ -146,7 +154,7 @@ pub fn Chat.title(c: Chat) -> str {
 /// Qui a dit quoi, d'après ce qui est à l'écran.
 pub fn Chat.talk(c: Chat) -> Vec<(bool, str)> {
     let out: Vec<(bool, str)> = []
-    for e in c.thread.entries { if (e.role == .You || e.role == .Agent) && e.text.trim() != "" { out.push((e.role == .You, e.text.clone())) } }
+    for e in c.thread.entries { if (e.role == .You || e.role == .Agent) && (e.text.trim() != "" || e.files.len() > 0) { out.push((e.role == .You, images.caption(e.text, e.files))) } }
     out
 }
 
@@ -155,6 +163,7 @@ pub fn Chat.shared(c: Chat) -> bool { c.team.members.len() > 0 }
 
 pub fn Chat.asleep(c: Chat) -> bool { c.phase == .Asleep }
 pub fn Chat.busy(c: Chat) -> bool { c.thread.run is .Some(_) }
+pub fn Chat.has_draft(c: Chat) -> bool { c.files.len() > 0 || c.draft.text.trim() != "" }
 pub fn Chat.ready(c: Chat) -> bool { c.phase == .Ready && !c.busy() }
 pub fn Chat.is_empty(c: Chat) -> bool { c.thread.entries.len() == 0 }
 pub fn Chat.inspecting(c: Chat) -> bool { c.peek.open && !c.asleep() && !c.browsing }

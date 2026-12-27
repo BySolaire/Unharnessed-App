@@ -202,7 +202,9 @@ priv fn foot_of(d: desk.Desk, c: chat.Chat, k: Kind, open: bool) -> Foot {
             Foot { icon: icones.GAUGE, title: "Limite atteinte", note, tools: (if l.resets is .None { 80.0 } else if l.resume { 74.0 } else { 148.0 }) + 28.0 }
         }
         .Low => Foot { icon: icones.GAUGE }
-        .Error => Foot { icon: icones.ALERT, ink: 0xff7a7aff, title: "Erreur", note: c.error.clone(), tools: 24.0 }
+        .Error => if c.error == agent.RECONNECT {
+            Foot { icon: icones.ALERT, ink: 0xff7a7aff, title: "Résumé impossible", note: "Reconnecte ton compte, puis lance /compact.", tools: 138.0 }
+        } else { Foot { icon: icones.ALERT, ink: 0xff7a7aff, title: "Erreur", note: c.error.clone(), tools: 24.0 } }
         .Offline => Foot { icon: icones.OFFLINE, title: "Agent déconnecté", tools: 72.0 }
         .Queue => Foot { icon: icones.QUEUE, title: if c.queue.edit is .Some(_) { "Message en modification" } else { "File en pause" }, note: if c.queue.items.len() > 0 { "${c.queue.items.len()}" } else { "" } }
         .Working => {
@@ -227,7 +229,10 @@ priv fn close(mut t: toile.Tree, m: desk.Msg) {
 }
 
 priv fn buttons(_d: desk.Desk, c: chat.Chat, k: Kind, mut t: toile.Tree) {
-    if k == .Error { close(mut t, .ClearError) }
+    if k == .Error {
+        if c.error == agent.RECONNECT { round(mut t, "Fournisseurs", false, .Providers) }
+        close(mut t, .ClearError)
+    }
     if k == .Offline { round(mut t, "Relancer", false, .Relaunch) }
     if k == .Limit {
         let l = c.limit ?? chat.Limit {}
@@ -274,7 +279,7 @@ priv fn details(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
         for s in c.steering {
             line(mut t, 0x86defc14) { mut t =>
                 t.icon(icones.SEND, 12.0, look.ICE)
-                t.text(few(s.text), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
+                t.text(few(images.caption(s.text, s.files)), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
                 t.text("Lu à la prochaine étape", toile.Type { size: 11.5, ink: look.DIM })
             }
         }
@@ -295,7 +300,7 @@ priv fn details(d: desk.Desk, c: chat.Chat, mut t: toile.Tree) {
             line(mut t, 0xffffff0b) { mut t =>
                 t.icon(icones.QUEUE, 12.0, look.DIM)
                 for k in 0..std.num.min<u64>(q.files.len(), 3) { if q.files[k].size is .Some(_) { images.small(mut t, q.files[k], 18.0) } else { t.icon(icones.CLIP, 12.0, look.DIM) } }
-                t.text(few(q.text), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
+                t.text(few(images.caption(q.text, q.files)), toile.Type { size: 12.5, cut: true }, toile.Box { flex: 1.0 })
                 if c.busy() { bouts.action(mut t, icones.BOLT, "Envoyer maintenant à l’agent qui travaille", .Hurry(q.id), 22.0) }
                 if k > 0 { bouts.action(mut t, icones.UP, "Remonter d’une place", .Raise(q.id), 22.0) }
                 bouts.action(mut t, icones.RENAME, "Retirer et modifier", .EditQueued(q.id), 22.0)

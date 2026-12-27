@@ -72,6 +72,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
     if at is .Some(i) {
         want.pinned = d.chats[i].meta.pinned
         want.ready = d.chats[i].phase == .Ready
+        if d.chats[i].busy() { want.tint = d.chats[i].tint() }
         let (_, _, _, wide) = beside(d, i, m, mut t.keep)
         if pastille.rise(d.chats[i], wide, mut t.keep) is .Some(goal) {
             let n = d.chats[i].thread.entries.len()
@@ -130,6 +131,7 @@ pub fn Desk.arrange(mut d: Desk) needs { prose.Ruler } {
     if d.over is .Some(o) { palette.view(d, o, mut t) }
     if d.viewer is .Some(v) { images.viewer(v, d.info.w, d.info.h, mut t) }
     if d.tip is .Some(p) && p.shown { bouts.tooltip(mut t, p.text, p.x, p.y) }
+    t.sel = if at is .Some(i) { d.chats[i].thread.range() } else { .None }
     t.settle()
     if at is .Some(i) && tools > 0.0 {
         // La place des fichiers et du terminal n'est connue qu'ici.

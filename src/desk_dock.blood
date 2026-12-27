@@ -322,3 +322,31 @@ test "les fins de ligne Windows reviennent à l'écriture, et un mélange est re
     assert decode("a\r\nb\r\n") is .Ok(t) && t.0 == "a\nb\n" && t.1
     assert decode("a\r\nb\n") is .Err(_)
 }
+
+/// Le clic reste dans Blood si on sait lire ce fichier. Sinon le Finder le sélectionne sans l'exécuter.
+priv fn open_place(mut d: Desk, link: str, reveal: bool) needs { World } {
+    let .Some(i) = d.at() else { return }
+    if !chemins.known(link) { return }
+    let (path, line) = chemins.target(link)
+    let .Some(folder) = chemins.kind(path) else {
+        d.chats[i].error = "Chemin introuvable : $path"
+        d.chats[i].listing += 1
+        return
+    }
+    if !reveal && !folder {
+        let root = d.chats[i].path.clone()
+        let lower = path.lower()
+        if [".png", ".jpg", ".jpeg", ".webp"].any({ ext => lower.ends_with(ext) }) {
+            let f = images.file(path)
+            if f.size is .Some(_) { d.viewer = .Some(images.Viewer { list: [f], index: 0 }); d.focus = .None; return }
+        }
+        if path.starts_with("$root/") {
+            let rel = path[root.len() + 1..].clone()
+            if d.chats[i].panel.find(rel) is .Some(_) || disque.load(root, rel) is .Ok(_) {
+                open_at(mut d, rel, line)
+                return
+            }
+        }
+    }
+    if d.free { natif.locate(path, folder && !reveal) }
+}

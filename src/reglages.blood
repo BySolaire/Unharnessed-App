@@ -20,7 +20,7 @@ pub fn Page.info(p: Page) -> (str, u32, str, str) {
 /// Ce que l'on cherche, au-delà du titre.
 priv fn Page.words(p: Page) -> str {
     match p {
-        .General => "compaction contexte budget tentatives reprise images limite", .Providers => "claude gpt gemini grok cle api abonnement connexion", .Models => "effort reflexion auxiliaire image"
+        .General => "compaction contexte budget tentatives reprise images limite son notification dock pastille", .Providers => "claude gpt gemini grok cle api abonnement connexion", .Models => "effort reflexion auxiliaire image"
         .Mcp => "serveur outils connexion", .Skills => "competences", .Agents => "architecte codeur relecteur consignes", .Look => "theme couleur accent fond texte taille largeur verre animation", .Keys => "clavier touches"
     }
 }
@@ -171,6 +171,7 @@ pub enum Act {
     Record(str)
     Forget(str)
     Suggest
+    Chime(u64)
     Alerts
 }
 
@@ -333,6 +334,21 @@ priv fn general(d: desk.Desk, got: Data, mut t: toile.Tree) needs { prose.Ruler 
     tile(mut t, 55.0) { mut t => t.icon(icones.REFRESH6, 18.0, look.DIM); desc(mut t, "Version ${palette.VERSION}", "Construite sur ce Mac · « ./bundle.sh » dans son dossier la remplace") }
     heading(mut t, "Rédaction")
     switch(mut t, icones.THREAD, "Réponses suggérées", "Ta prochaine réponse probable, en gris · Tab pour la reprendre · une petite requête par tour", d.suggest, go(.Suggest))
+    heading(mut t, "Fin de réponse")
+    tile(mut t, 64.0) { mut t =>
+        t.icon(icones.CHECKS, 18.0, look.DIM)
+        desc(mut t, "Signal sonore", "La pastille du Dock indique le nombre de fils non lus.")
+        t.row(toile.Box { gap: 2.0, bg: 0xffffff0d, radius: 9.0, px: 3.0, py: 3.0 }) { mut t =>
+            let modes = ["Jamais", "En arrière-plan", "Toujours"]
+            for k in 0..modes.len() {
+                let on = k == d.chime
+                t.row(toile.Box { px: 9.0, h: 26.0, radius: 6.0, bg: if on { 0xffffff19 } else { 0 }, glide: 0xffffff15 }) { mut t =>
+                    t.on(go(.Chime(k)))
+                    t.text(modes[k], toile.Type { size: 12.5, ink: if on { look.TEXT } else { look.DIM } })
+                }
+            }
+        }
+    }
     heading(mut t, "Quotas")
     switch(mut t, icones.GAUGE, "Alertes", "Quand une limite ne tiendra pas, ou qu’une réinitialisation ChatGPT expire", d.alerts, go(.Alerts))
     for k in 0..FLAGS.len() {

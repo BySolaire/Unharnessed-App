@@ -140,6 +140,7 @@ pub enum Msg {
     Tab { entry: u64, output: bool }
     Whole(u64)
     Browse(str)
+    Place(str)
     Bottom
     // La pastille
     Turn(pastille.Kind)
@@ -299,6 +300,8 @@ pub struct Desk {
     leaving: bool = false
     pub menu: Option<menus.Open> = .None
     pub notify: bool = false
+    pub chime: u64 = 0
+    pub badge: u64 = 0
     pub jobs: Vec<taches.Job> = []
     pub errands: Vec<Errand> = []
     pub serial: u64 = 0
@@ -428,6 +431,7 @@ pub fn Desk.restore(mut d: Desk, s: vault.Space) {
     d.mat = s.mat
     d.access = s.access.clone()
     d.suggest = !s.no_suggestions
+    d.chime = if s.chime <= 2 { s.chime } else { 0 }
     d.alerts = !s.no_quota_alerts
     d.board.sent = s.quota_sent.clone()
     d.projects = s.projects.clone()
@@ -441,7 +445,7 @@ pub fn Desk.restore(mut d: Desk, s: vault.Space) {
 pub fn Desk.save(mut d: Desk) needs { std.sys.Fs } {
     d.dirty = .None
     if !d.writable { return }
-    let s = vault.Space { left: d.left.to_f64(), right: d.right.to_f64(), sidebar: d.sidebar, collapsed: d.collapsed.clone(), selected: d.at(), welcome: d.welcome.text.clone(), tabs: d.tabs.clone(), by_status: d.by_status, access: d.access.clone(), field_paused: d.field_paused, mat: d.mat, no_suggestions: !d.suggest, no_quota_alerts: !d.alerts, quota_sent: d.board.sent.clone(), projects: d.projects.clone() }
+    let s = vault.Space { left: d.left.to_f64(), right: d.right.to_f64(), sidebar: d.sidebar, collapsed: d.collapsed.clone(), selected: d.at(), welcome: d.welcome.text.clone(), tabs: d.tabs.clone(), by_status: d.by_status, access: d.access.clone(), field_paused: d.field_paused, mat: d.mat, no_suggestions: !d.suggest, chime: d.chime, no_quota_alerts: !d.alerts, quota_sent: d.board.sent.clone(), projects: d.projects.clone() }
     // La fenêtre principale, avec les fils des autres dans ses onglets.
     for w in d.others {
         if w.win == MAIN { s.selected = if w.index < d.chats.len() { .Some(w.index) } else { .None }; s.sidebar = w.sidebar; s.tabs = w.tabs.clone() }
@@ -524,4 +528,51 @@ priv fn hide(mut d: Desk, i: u64) {
         if next is .Some(k) && !d.chats[k].asleep() { show(mut d, next) } else { show(mut d, .None) }
     }
     stir(mut d)
+}
+
+/// Un fil détaché et lu au premier plan ne compte pas comme un nouveau message.
+pub fn Desk.reading(d: Desk, i: u64) -> bool {
+    (d.index == i && d.info.focused) || d.others.any({ s => s.index == i && s.info.focused })
+}
+
+fn ring(mode: u64, background: bool) -> bool { mode == 2 || (mode == 1 && background) }
+
+pub fn Desk.signal(d: Desk) needs { natif.Mac } {
+    if d.free && ring(d.chime, !d.info.focused && !d.others.any({ s => s.info.focused })) { natif.Mac.chime() }
+}
+
+fn count_badge(d: Desk) -> u64 {
+    let n: u64 = 0
+    for c in d.chats { if c.unread && !c.meta.deleted && !c.meta.archived && c.meta.until <= d.clock { n += 1 } }
+    n
+}
+
+priv fn dock_badge(mut d: Desk) needs { ui.desktop.Host } {
+    if !d.free { return }
+    let n = count_badge(d)
+    if n == d.badge { return }
+    d.badge = n
+    let _ = try ui.desktop.set_dock_badge(if n == 0 { .None } else { .Some("$n") })
+}
+
+test "la pastille compte les fils non lus sauf archives, reports et suppressions" {
+    let d = Desk.new()
+    for _ in 0..5u64 { d.chats.push(chat.open(vault.Entry { path: "/p", meta: vault.Meta { unread: true } })) }
+    d.chats[0].meta.archived = true
+    d.chats[1].meta.deleted = true
+    d.chats[2].meta.until = 90
+    assert count_badge(d) == 2
+    d.chats[3].unread = false
+    d.others.push(Stage { win: 2, index: 3, solo: true })
+    assert count_badge(d) == 1 && d.reading(3) && !d.reading(4)
+    assert !ring(0, true) && !ring(1, false) && ring(1, true) && ring(2, false)
+}
+
+test "la préférence sonore revient avec la fenêtre, sans son par défaut" {
+    let d = Desk.new()
+    assert d.chime == 0
+    d.restore(vault.Space { chime: 2 })
+    assert d.chime == 2
+    d.restore(vault.Space { chime: 7 })
+    assert d.chime == 0
 }

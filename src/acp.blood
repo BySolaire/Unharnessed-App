@@ -75,6 +75,8 @@ pub enum Event {
     Progress { id: str, status: str, output: str }
     Plan(Vec<Step>)
     Note(str)
+    /// Le CLI 0.0.12 envoie {} pour un résumé ignoré, annulé ou en échec.
+    NoSummary
     Usage { tokens: u64, window: u64, compacting: bool, cost: Usage }
     /// Les commandes `/` que comprend cette session.
     Commands(Vec<(str, str)>)
@@ -407,6 +409,7 @@ fn decode(u: std.json.Value) -> Option<Event> {
     if number_at(meta, ["compaction", "tokensBefore"]) is .Some(n) {
         return .Some(.Note("Contexte condensé · $n tokens avant résumé"))
     }
+    if meta.get_view("compaction") is .Some(_) { return .Some(.NoSummary) }
     let usage = meta.get_view("usage")?
     .Some(.Usage {
         tokens: number_at(usage, ["tokens"]) ?? 0

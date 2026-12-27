@@ -9,6 +9,7 @@ pub fn Desk.on(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World 
         // Le premier lancement revient de lui-même une fois un compte connecté.
         if d.tour is .Some(_) && d.prefs is .Some(p) && p.linked { exit_prefs(mut d) }
         for i in 0..d.chats.len() { tend(mut d, i) }
+        dock_badge(mut d)
         serveur.tend(mut d)
         // Arrêté depuis sa fenêtre, un serveur n'a plus rien à y montrer.
         if d.over is .Some(o) && o.kind == .Server && serveur.of(d, o.path) is .None { let _ = lift(mut d) }
@@ -17,7 +18,8 @@ pub fn Desk.on(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World 
         hover(mut d)
         quotas.hover(mut d)
         d.arrange()
-        if liens.fetch(mut d) { d.arrange() }
+        let places = chemins.seek(mut d)
+        if liens.fetch(mut d) || places { d.arrange() }
         // Le terminal prend la taille que la mise en page vient de lui donner.
         if d.docked() && d.at() is .Some(i) && d.chats[i].panel.term && d.tree.keep.rect(volet.TERM.to_u64()) is .Some(z) {
             let changed = false
@@ -46,10 +48,11 @@ priv fn tend(mut d: Desk, i: u64) needs { World } {
     if d.chats[i].limit is .Some(l) && l.resume && (l.resets is .Some(at) && d.clock > at + 5) && d.chats[i].ready() { retry(mut d, i) }
     if d.chats[i].thread.copied is .Some(c) && d.now > c.at + 1_300_000_000 { d.chats[i].thread.copied = .None }
     if d.chats[i].thread.located is .Some(l) && d.now > l.1 + 3_000_000_000 { d.chats[i].thread.located = .None }
-    if d.index == i && d.info.focused && !d.chats[i].held { d.chats[i].unread = false }
-    let (shape, _) = if d.chats[i].phase == .Ready { d.chats[i].live() } else { (orbe.Orb.Wake, "") }
+    if d.reading(i) && !d.chats[i].held { d.chats[i].unread = false }
+    let (shape, words) = if d.chats[i].phase == .Ready { d.chats[i].live() } else { (orbe.Orb.Wake, "") }
     let now = d.now
     d.chats[i].thread.orb.towards(shape, now)
+    if d.chats[i].busy() && (d.index == i || d.elsewhere(i) is .Some(_)) { d.chats[i].thread.update_work(shape, words, now) }
     if d.chats[i].heir is .Some(r) && !d.chats[i].busy() && (d.chats[i].phase == .Ready || d.chats[i].phase == .Lost) { let role = r.clone(); d.chats[i].heir = .None; relais.choose(mut d, i, role) }
     // Le nom d'un nouveau modèle sert aussi aux réglages, hors de tout fil.
     if d.chats[i].setting_of("model") is .Some(s) && s.choices.len() > 0 && d.library.catalog.len() != s.choices.len() {
@@ -138,7 +141,7 @@ priv fn touched(mut d: Desk) needs { World } {
     }
     stir(mut d)
 }
-priv fn typed(mut d: Desk, text: str) needs { World } { edit(mut d) { mut e => e.insert(text) }; touched(mut d) }
+priv fn typed(mut d: Desk, text: str) needs { World } { if d.focus == .Draft && d.at() is .Some(i) { d.chats[i].thread.pick = .None }; edit(mut d) { mut e => e.insert(text) }; touched(mut d) }
 
 priv fn asleep(d: Desk) -> bool { if d.at() is .Some(i) { d.chats[i].asleep() } else { false } }
 
@@ -162,7 +165,8 @@ priv fn close_menus(mut d: Desk) -> bool {
 
 priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World, prose.Ruler } {
     match m {
-        .Nothing | .Frame => {}
+        .Nothing => {}
+        .Frame => pull_pick(mut d)
         .Resized(info) => d.info = info
         .Tick => { d.clock = unix(); due(mut d); quotas.watch(mut d) }
         .Save => d.save()
@@ -176,6 +180,7 @@ priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World,
         .Focused(on) => { d.focused = on; if d.live { d.tree.keep.still = (natif.Mac.wishes() & 1) != 0 }; if !on { edit(mut d) { mut e => e.mark = "" } } }
         .Moved { x, y } => {
             point(mut d, x, y)
+            if pick_follow(mut d) { return }
             if d.tree.held && d.writing && in_field(d) is .Some(f) { let (_, fx, fy) = f; edit(mut d) { mut e => e.point(fx, fy + e.scroll, true, 1) } }
             if d.edge is .Some(_) { pull(mut d); return }
             if d.tree.held && d.writing && d.focus == .Code { drag_code(mut d) }
@@ -184,10 +189,11 @@ priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World,
                 handle(mut d, g.1.clone(), mut cmds)
             }
         }
-        .Left => { let _ = d.tree.point(-1.0, -1.0) }
+        .Left => if !d.tree.held { let _ = d.tree.point(-1.0, -1.0) }
         .Pressed { x, y, right, clicks, mods } => press(mut d, x, y, right, clicks, mods, mut cmds)
         .Released { x, y } => {
             point(mut d, x, y)
+            let _ = pick_follow(mut d)
             d.tree.held = false
             d.writing = false
             d.edge = .None
@@ -317,7 +323,7 @@ priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World,
         .Write => { let _ = close_menus(mut d); if d.at() is .Some(i) { d.chats[i].browsing = false }; d.focus = .Draft }
         .Lift(i) => d.dragged = .Some(i)
         .ClearRecents => { d.recent.clear(); d.recents_open = false; vault.keep_recents(d.dir, d.recent) }
-        .CopyQueue => if d.at() is .Some(i) { let all: Vec<str> = []; for q in d.chats[i].queue.items { all.push(q.text.clone()) }; copy(d, std.text.join(all, "\n\n")) }
+        .CopyQueue => if d.at() is .Some(i) { let all: Vec<str> = []; for q in d.chats[i].queue.items { all.push(images.caption(q.text, q.files)) }; copy(d, std.text.join(all, "\n\n")) }
         .Look { entry, index } => if d.at() is .Some(i) {
             let list: Vec<vault.File> = []
             let at: u64 = 0
@@ -388,10 +394,13 @@ priv fn handle(mut d: Desk, move m: Msg, mut cmds: ui.Cmds<Post>) needs { World,
         .Step(e) => if d.at() is .Some(i) { d.chats[i].thread.entries[e].open = !d.chats[i].thread.entries[e].open }
         .Tab { entry, output } => if d.at() is .Some(i) { d.chats[i].thread.entries[entry].output_tab = output }
         .Whole(e) => if d.at() is .Some(i) { d.chats[i].thread.entries[e].wide = !d.chats[i].thread.entries[e].wide }
+        .Place(to) => open_place(mut d, to, false)
         .Browse(url) => if d.free { let _ = try ui.desktop.open_url(url) }
         .Bottom => if d.at() is .Some(i) { d.chats[i].thread.bottom() }
         .Favorite => if d.over is .Some(o) { if o.kind == .Finder && o.index < o.job.rows.len() { let i = o.job.rows[o.index].index; pin_found(mut d, i) } } else if d.at() is .Some(i) { d.chats[i].meta.pinned = !d.chats[i].meta.pinned; stir(mut d) }
-        .Retry => if d.at() is .Some(i) { retry(mut d, i) }
+        .Retry => if d.at() is .Some(i) {
+            if fil.full(d.chats[i].last_error() ?? "") { agent.compact(mut d, i) } else { retry(mut d, i) }
+        }
         // La pastille
         .Turn(k) => if d.at() is .Some(i) { d.chats[i].turned = if d.chats[i].turned == .Some(k) { .None } else { .Some(k) } }
         .Decide { chat, yes } => { d.consent = .None; agent.decide(mut d, chat, yes) }
@@ -460,10 +469,13 @@ priv fn press(mut d: Desk, x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mo
     point(mut d, x, y)
     d.clicks = clicks
     if right || mods.ctrl {
+        if pick_menu(mut d) { return }
         if d.tree.reach(.Alt) is .Some(a) { handle(mut d, a.1.clone(), mut cmds) }
         return
     }
     d.tree.held = true
+    if pick_start(mut d, clicks, mods.shift) { return }
+    if d.at() is .Some(i) { d.chats[i].thread.pick = .None }
     if in_field(d) is .Some(f) && (d.over is .None || f.0 == palette.FIELD) {
         let (code, fx, fy) = f
         d.writing = true
@@ -501,6 +513,11 @@ priv fn key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Post>) ne
         if raccourcis.digit(ch) is .Some(n) && n < 8 { if p.confirm is .None && p.skill is .None { go_page(mut d, reglages.PAGES[n]) }; return }
         if ch == 'f' { if p.index || p.data is .Some(_) { d.focus = .Prefs(1) }; return }
         if ch == 'w' { exit_prefs(mut d); return }
+    }
+    if can_pick(d) && d.focus == .Draft && d.at() is .Some(i) && d.chats[i].thread.range() is .Some(_) {
+        if ui.edit_key(k, mods) is .Copy { copy_pick(mut d, i); return }
+        if k is .Escape { d.chats[i].thread.pick = .None; return }
+        if !(ui.edit_key(k, mods) is .Pass) { d.chats[i].thread.pick = .None }
     }
     if d.focus == .Shell && d.over is .None && key_shell(mut d, k, mods) { return }
     let id = raccourcis.name(k, mods)
@@ -635,7 +652,7 @@ priv fn submit(mut d: Desk, later: bool, mut cmds: ui.Cmds<Post>) needs { World,
     if !later && choix.rows(d, d.chats[i]).len() > 0 { let c = d.chats[i].choice; complete(mut d, c); return }
     d.chats[i].browsing = false
     // Le message reste dans le brouillon tant qu'aucun modèle ne peut le recevoir.
-    if d.chats[i].draft.text.trim() != "" && quotas.useless(d, d.chats[i]) {
+    if d.chats[i].has_draft() && quotas.useless(d, d.chats[i]) {
         if quotas.missing(d) { tour(mut d, .Accounts, mut cmds); return }
         if d.chats[i].ready() { handle(mut d, .Models, mut cmds); return }
     }

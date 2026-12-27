@@ -1,0 +1,197 @@
+/// Les fichiers que cite l'agent : reconnus dans son texte, cherchés sur le disque, puis cliquables. Un nom qui
+/// ne mène à rien reste un texte ordinaire.
+namespace chemins
+
+/// Un nom à chercher, puis un fichier trouvé : son chemin, sa ligne, et comment le montrer.
+pub const ASK: str = "chemin?"
+const FOUND: str = "chemin:"
+const SEP: str = "\u{1f}"
+/// Combien de noms chercher dans un message.
+pub const MOST: u64 = 64
+
+pub fn known(link: str) -> bool { link.starts_with(FOUND) }
+priv fn part(link: str, k: u64) -> str { let p = link[FOUND.len()..].clone().split(SEP); if k < p.len() { p[k].clone() } else { "" } }
+/// Le fichier, et la ligne demandée ou 0.
+pub fn target(link: str) -> (str, u64) { (part(link, 0), std.num.parse_u64(part(link, 1)) ?? 0) }
+pub fn label(link: str) -> str { "Ouvrir ${part(link, 2)}${if part(link, 1) == "0" { "" } else { " · ligne ${part(link, 1)}" }}" }
+
+/// Un chemin complet, tel qu'il se lit depuis le projet.
+priv fn made(full: str, line: u64, root: str, home: str) -> str {
+    let short = if full.starts_with("$root/") { full[root.len() + 1..].clone() } else if full == root { std.path.file_name(root) ?? root } else { chat.short_path(full, home) }
+    "$FOUND$full$SEP$line$SEP$short"
+}
+
+// ------------------------------------------------------------------------------------ Reconnaître
+
+/// Ce texte peut-il être un chemin ? Le disque tranche ensuite.
+pub fn possible(text: str) -> bool {
+    if text.len() < 2 || text.len() > 400 || text.trim() != text || text.starts_with("-") { return false }
+    if text.contains("://") && !text.starts_with("file:///") { return false }
+    let some = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 || b == '<' || b == '>' || b == '|' || b == '*' || b == '?' || b == '"' || b == '`' || b == '{' || b == '}' || b == ';' || b == '=' || b == 36 { return false }
+        some = some || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128
+    }
+    some
+}
+
+/// Les chemins écrits sans mise en forme : « /Users/moi/a.png », « ~/Desktop/a.png ». Une espace les
+/// termine, et la ponctuation de la phrase n'en fait pas partie.
+pub fn find(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b <= 32 || !ui.utf8_is_lead(b) || b == '(' || b == '[' || b == '"' || b == 39 { at += 1; continue }
+        if b >= 128 && (text[at..].starts_with("«") || text[at..].starts_with("“") || text[at..].starts_with("‘")) { at += 1; continue }
+        let before = if at == 0 { ' ' } else { text.byte(at - 1) }
+        let free = before <= 32 || before == '(' || before == '[' || before == '"' || before == 39
+        if before >= 128 && b < 128 { for q in ["«", "“", "‘", "\u{a0}", "\u{202f}"] { free = free || text[..at].ends_with(q) } }
+        if !free || (b == '~' && !text[at..].starts_with("~/")) { at += 1; continue }
+        let end = at
+        while end < text.len() && text.byte(end) > 32 { end += 1 }
+        if end - at > 400 { at = end; continue }
+        let token: view str = text[at..end]
+        if !token.contains("/") && !token.contains(".") && !token.contains("\\") { at = end; continue }
+        let word = token.clone()
+        for mark in ["»", "”", "’", "…", "\u{a0}", "\u{202f}", "\"", "<", ">", "|"] { let cut = word.find(mark) ?? word.len(); word = word[..cut].clone() }
+        while word.len() > 0 {
+            let c = word.byte(word.len() - 1)
+            if !(c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == ']' || c == 39) { break }
+            word = word[..word.len() - 1].clone()
+        }
+        if (word.contains("/") || word.contains("\\") || named(word)) && possible(word) { out.push((at, at + word.len())) }
+        if out.len() == MOST { break }
+        at += std.num.max<u64>(word.len(), 1)
+    }
+    out
+}
+
+/// « %20 » redevient une espace.
+priv fn decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let digit: fn(u8) -> u8 = { b => if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 } }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() && digit(text.byte(i + 1)) < 16 && digit(text.byte(i + 2)) < 16 { out.push_byte(digit(text.byte(i + 1)) * 16 + digit(text.byte(i + 2))); i += 3; continue }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Un chemin sans la ligne qu'il précise : « src/main.rs:42 », « main.rs:42:7 », « main.rs#L42 ».
+pub fn split(raw: str) -> (str, u64) {
+    let t = raw.trim()
+    if t.starts_with("file://") { t = t[7..].clone() }
+    let line: u64 = 0
+    let hash = t.find("#L") ?? t.len()
+    if hash < t.len() && hash > 0 {
+        let end = hash + 2
+        while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1 }
+        line = std.num.parse_u64(t[hash + 2..end]) ?? 0
+        t = t[..hash].clone()
+    }
+    for _ in 0..2u64 {
+        let at = std.text.rfind(t, ":") catch { NotFound {} => break }
+        let tail = t[at + 1..].clone()
+        if tail == "" || at == 0 { break }
+        let fine = true
+        for i in 0..tail.len() { let b = tail.byte(i); fine = fine && ((b >= '0' && b <= '9') || (b == '-' && i > 0)) }
+        if !fine { break }
+        line = std.num.parse_u64(tail.split("-")[0]) ?? 0
+        t = t[..at].clone()
+    }
+    (decoded(t).replace("\\", "/"), line)
+}
+
+// --------------------------------------------------------------------------------------- Chercher
+
+/// Un dossier (vrai), un fichier (faux), ou rien. Un lien compte pour ce qu'il désigne.
+pub fn kind(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let k = st?.kind
+    if k is .Symlink {
+        let to: Option<str> = try std.sys.Fs.resolve(path)
+        let end: Option<std.sys.Stat> = try std.sys.Fs.stat(to?)
+        k = end?.kind
+    }
+    match k { .Dir => .Some(true), .File => .Some(false), _ => .None }
+}
+
+priv fn named(path: str) -> bool { let n = std.path.file_name(path) ?? ""; n.len() > 2 && n.contains(".") && !n.ends_with(".") }
+/// Un nom que la liste des fichiers du projet peut situer.
+priv fn loose(path: str) -> bool { possible(path) && !path.starts_with("/") && !path.starts_with("~") && !path.starts_with(".") && !path.ends_with("/") && named(path) }
+
+/// Où mènent ces noms, cités dans un même message. `files` : les fichiers du projet, s'ils sont connus.
+pub fn resolve(names: Vec<str>, root: str, home: str, files: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    // « Dans logo/carte/. Ouvre planche.png » : un nom seul se cherche aussi dans les dossiers cités à côté. Deux
+    // passages, car le dossier vient parfois après.
+    let near: Vec<str> = []
+    for raw in names {
+        let (path, line) = split(raw)
+        if !possible(path) || path.starts_with("//") { continue }
+        let full = std.path.normalize(if path.starts_with("~/") { "$home${path[1..]}" } else if path.starts_with("/") { path.clone() } else { "$root/$path" })
+        let .Some(dir) = kind(full) else { continue }
+        if path.ends_with("/") && !dir { continue }
+        out.push((raw.clone(), made(full, line, root, home)))
+        let place = if dir { full.clone() } else { std.path.parent(full) ?? "/" }
+        if place != root && place != "/" && !near.contains(place) && near.len() < 12 { near.push(place) }
+    }
+    for raw in names {
+        if near.len() == 0 || out.any({ o => o.0 == raw }) { continue }
+        let (path, line) = split(raw)
+        if !possible(path) || path.contains("/") || !named(path) { continue }
+        let found = ""
+        for dir in near {
+            let full = "$dir/$path"
+            if kind(full) != .Some(false) { continue }
+            if found != "" { found = ""; break }
+            found = full
+        }
+        if found != "" { out.push((raw.clone(), made(found, line, root, home))) }
+    }
+    // Sinon, l'unique fichier du projet qui porte ce nom. Entre deux, on ne choisit pas.
+    for raw in names {
+        if out.any({ o => o.0 == raw }) { continue }
+        let (path, line) = split(raw)
+        if !loose(path) { continue }
+        let end = "/$path"
+        let hit = ""
+        let many = false
+        for f in files { if f.ends_with(end) { many = hit != ""; hit = f.clone(); if many { break } } }
+        if hit != "" && !many && kind("$root/$hit") == .Some(false) { out.push((raw.clone(), made("$root/$hit", line, root, home))) }
+    }
+    out
+}
+
+/// Cherche les noms que citent les réponses affichées. Vrai si l'une d'elles change à l'écran.
+pub fn seek(mut d: desk.Desk) -> bool needs { desk.World } {
+    let .Some(i) = d.at() else { return false }
+    if d.chats[i].asleep() { return false }
+    let root = d.chats[i].path.clone()
+    let n = d.chats[i].thread.entries.len()
+    let changed = false
+    let lost = false
+    let (a, b) = d.chats[i].thread.visible ?? (0, 0)
+    for k in a..std.num.min<u64>(b, n) {
+        let count = d.chats[i].thread.entries[k].cited.len()
+        if count == 0 { continue }
+        // Un message qui s'écrit se relit à chaque nouveau nom, puis une dernière fois à la fin du tour.
+        let live = d.chats[i].busy() && k + 1 == n
+        let stamp = (d.chats[i].listing, live, d.chats[i].turns)
+        if d.chats[i].thread.entries[k].sought == .Some(stamp) { continue }
+        let found = resolve(d.chats[i].thread.entries[k].cited, root, d.home, d.chats[i].paths)
+        if !live { for name in d.chats[i].thread.entries[k].cited { if !found.any({ f => f.0 == name }) && loose(split(name).0) { lost = true } } }
+        if found != d.chats[i].thread.entries[k].places { d.chats[i].thread.entries[k].places = move found; changed = true }
+        d.chats[i].thread.entries[k].sought = .Some(stamp)
+    }
+    if lost && root != "" && root != "/" && root != d.home && !chat.loose(root) && d.chats[i].listed != .Some(d.chats[i].turns) {
+        d.chats[i].listed = .Some(d.chats[i].turns)
+        git.ask_files(mut d, i)
+    }
+    changed
+}

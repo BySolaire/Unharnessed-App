@@ -305,6 +305,7 @@ priv fn prefs(mut d: Desk, act: reglages.Act, mut cmds: ui.Cmds<Post>) needs { W
         .Record(id) => { on_prefs(mut d) { mut p => { p.recording = if p.recording == id { "" } else { id.clone() }; p.note = "" } }; d.focus = .Prefs(0) }
         .Forget(id) => { d.keys.retain { o => o.0 != id }; apparence.save(d.dir, d.style, d.keys) }
         .Suggest => { d.suggest = !d.suggest; stir(mut d) }
+        .Chime(k) => { d.chime = k; if k > 0 && d.free { natif.Mac.chime() }; stir(mut d) }
         .Alerts => { d.alerts = !d.alerts; stir(mut d) }
     }
     let _ = cmds

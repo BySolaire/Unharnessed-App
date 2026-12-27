@@ -1,0 +1,170 @@
+/// L'activité dans le fil : un état stable au lieu d'ouvrir l'historique à chaque incident.
+namespace fil
+
+fn expanded(t: Thread, first: u64, end: u64) -> bool {
+    if first >= end { return false }
+    if t.entries[first].group is .Some(on) { return on }
+    // Les avis du moteur restent lisibles. Un outil en échec ne force ni son groupe ni sa sortie.
+    let notice = false
+    let tools = false
+    for k in first..end {
+        let e: view Entry = t.entries[k]
+        if e.open { return true }
+        if e.role == .Note { notice = true }
+        if e.role == .Cell { tools = true }
+    }
+    notice && !tools && !(end < t.entries.len() && t.entries[end].role == .Error)
+}
+
+/// Le plan courant et le nom de l'outil sont publics. Ni réflexion privée, ni sortie de commande ici.
+pub struct Work {
+    pub title: str = ""
+    pub detail: str = ""
+    pub label_at: u64 = 0
+    pub action: bool = false
+    shape: orbe.Orb = .Wake
+    count: u64 = 0
+    step: u64 = 0
+}
+
+/// Pour une cellule qui appelle le terminal, ne montrer que le programme, jamais ses arguments.
+fn program(code: str) -> str {
+    for lead in ["bash(\"", "bash('"] {
+        let at = code.find(lead) catch { NotFound {} => continue }
+        let begin = at + lead.len()
+        let end = begin
+        while end < code.len() {
+            let b = code.byte(end)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '/' || b == '.') { break }
+            end += 1
+        }
+        if end > begin && end - begin < 100 { return std.path.file_name(code[begin..end]) ?? "" }
+    }
+    ""
+}
+
+pub fn Thread.update_work(mut t: Thread, shape: orbe.Orb, words: str, now: u64) {
+    let .Some(run) = t.run else { return }
+    let n = t.entries.len()
+    if n > 0 && t.entries[n - 1].role == .Agent { return }
+    let step = t.step()
+    let rank = if step is .Some(s) { s.0 + 1 } else { 0 }
+    let w: view Work = t.work
+    if w.label_at != 0 && w.shape == shape && w.count == n && w.step == rank && (step is .None || (step is .Some(s) && s.2 == w.title)) { return }
+    let title = match shape {
+        .Think => "Réflexion en cours", .Fold | .Hold | .Write => words.clone(), .Wake => "Préparation de la réponse", _ => words.clone()
+    }
+    let detail = ""
+    let action = false
+    if !(shape is .Fold | .Hold) {
+        if step is .Some(s) { title = s.2.clone() }
+        let k = n
+        while k > run.prompt {
+            k -= 1
+            let e: view Entry = t.entries[k]
+            if !e.running() { continue }
+            let name = if python(e) { program(e.code) } else { "" }
+            detail = if name != "" { name } else if python(e) { "Python" } else { e.text.clone() }
+            if step is .None {
+                title = match name {
+                    "rg" | "grep" | "find" | "fd" => "Recherche de fichiers et de texte"
+                    "cat" | "head" | "tail" | "sed" | "ls" => "Consultation du projet"
+                    "git" => "Opération Git"
+                    "pytest" | "vitest" | "jest" => "Exécution des tests"
+                    "" => if python(e) { "Exécution de code" } else { "Action en cours" }
+                    _ => "Exécution dans le terminal"
+                }
+            }
+            action = true
+            break
+        }
+    }
+    let label_at = if w.title == title && w.detail == detail { w.label_at } else { now }
+    t.work = Work { title, detail, action, label_at, shape, step: rank, count: n }
+}
+
+/// La ligne garde la même hauteur pendant les changements d'étape. Le chronomètre suit le tour,
+/// pas les rafales de texte ni les changements d'outil.
+priv fn working(t: Thread, o: Look, now: u64, thought: Option<u64>, open: bool, mut tr: toile.Tree) needs { prose.Ruler } {
+    let w: view Work = t.work
+    let .Some(r) = t.run else { return }
+    let text = if w.title == "" { "Préparation de la réponse" } else { w.title.clone() }
+    let elapsed = now.saturating_sub(r.from_ns)
+    let age = now.saturating_sub(w.label_at).to_f32() / 190000000.0
+    let k = if tr.keep.still { 1.0 } else { toile.ease(age) }
+    if !tr.keep.still && t.orb.to != .Hold { tr.keep.drift = true }
+    tr.row(toile.Box { h: 36.0, gap: 10.0, id: toile.name("travail", o.id * 1000000 + r.prompt), rise_ms: 220.0, rise: 3.0 }) { mut tr =>
+        if thought is .Some(i) { tr.on(.Group { entry: i, open: !open }) }
+        tr.orb(t.orb, o.tint, 26.0)
+        tr.row(toile.Box { gap: 9.0, fade: 0.62 + 0.38 * k, soft: true }) { mut tr =>
+            tr.text(text, toile.Type { size: 14.0, face: ui.FACE_SEMIBOLD, ink: look.TEXT, melt: true }, toile.Box { soft: true })
+            if w.action && w.detail != "" && o.width > 330.0 {
+                tr.row(toile.Box { px: 7.0, h: 21.0, gap: 5.0, bg: 0xffffff0c, radius: 5.0, max_w: o.width * 0.28 }) { mut tr =>
+                    tr.icon(if w.detail == "Python" { icones.PYTHON } else { icones.TERMINAL }, 13.0, look.SOFT)
+                    tr.text(w.detail, toile.Type { size: 11.5, face: look.FACE_MENLO, ink: look.SOFT, cut: true }, toile.Box { soft: true })
+                }
+            }
+        }
+        if elapsed >= 1_000_000_000 { bouts.label(mut tr, duration(elapsed), 12.5, look.DIM) }
+        if thought is .Some(_) { tr.chevron(open, false, 12.0) }
+    }
+}
+
+/// Trois points dans la couleur du modèle entre deux arrivées de texte.
+priv fn typing(tint: u32, mut tr: toile.Tree) {
+    let now = tr.keep.pulse()
+    if !tr.keep.still { tr.keep.drift = true }
+    let still = tr.keep.still
+    tr.row(toile.Box { h: 24.0, gap: 4.0, pl: 2.0 }) { mut tr =>
+        for k in 0..3u64 {
+            let phase = if still { 0.5 } else { 0.5 + 0.5 * std.f32.sin(now * 5.2 - k.to_f32() * 1.15) }
+            tr.rect(toile.Box { w: 4.5, h: 4.5, radius: 2.25, mb: phase * 4.0, bg: toile.thin(tint, 0.38 + 0.62 * phase) })
+        }
+    }
+}
+
+test "une erreur ne déroule ni l'activité ni la cellule, même en relecture" {
+    for loading in [false, true] {
+        let t = Thread.new(loading)
+        if !loading { t.say("vérifie", 3) }
+        let _ = t.take(.Call { id: "cell", title: "Python cell", code: "a()" }, 5)
+        let i = t.entries.len() - 1
+        let _ = t.take(.Progress { id: "cell", status: "failed", output: "trace" }, 8)
+        assert !t.entries[i].open && t.entries[i].output_tab && !expanded(t, i, i + 1)
+        t.entries[i].group = .Some(true)
+        assert expanded(t, i, i + 1)
+    }
+}
+
+test "une cellule que l'utilisateur lit ne change pas d'onglet lors d'un échec" {
+    let t = Thread.new(false)
+    t.say("vérifie", 3)
+    let _ = t.take(.Call { id: "cell", title: "Python cell", code: "h = bash(\"cargo test\")" }, 5)
+    t.entries[1].open = true
+    t.update_work(.Run, "Exécution Python", 7)
+    assert t.work.detail == "cargo" && t.work.action
+    let _ = t.take(.Progress { id: "cell", status: "failed", output: "trace" }, 9)
+    assert t.entries[1].open && !t.entries[1].output_tab && expanded(t, 1, 2)
+}
+
+test "un avertissement ne déplie pas un groupe d'actions en erreur" {
+    let t = Thread.new(false)
+    t.add(Entry { role: .Note, text: "Avis" })
+    t.add(Entry { role: .Cell, text: "Python cell", status: "failed" })
+    assert !expanded(t, 0, 2)
+    t.entries[0].group = .Some(true)
+    assert expanded(t, 0, 2)
+}
+
+test "le texte relu ne rejoue pas l'animation et la copie n'attend pas la fin de l'effet" {
+    for replay in [true, false] {
+        let t = Thread.new(replay)
+        if !replay { t.say("Bonjour", 1) }
+        let _ = t.take(.Text { id: "a", text: "Une réponse **complète**." }, 10000000)
+        let i = t.entries.len() - 1
+        let _ = prepare(mut t, Look { id: 1 })
+        assert (t.entries[i].motion.wave(40000000, false) is .None) == replay
+        assert t.source(i, .None) == "Une réponse **complète**."
+        assert t.entries[i].motion.wave(600000000, false) is .None
+    }
+}

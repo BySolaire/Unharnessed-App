@@ -95,7 +95,14 @@ pub struct Type {
     pub at: f32 = 0.0
     pub struck: bool = false
     pub under: bool = false
+    /// Son numéro dans une sélection, dans l'ordre de lecture. 0 : il ne se sélectionne pas.
+    pub pick: u64 = 0
+    pub wave: Option<Wave> = .None
 }
+
+/// Un endroit dans un texte que l'on peut sélectionner : le numéro du texte, puis un octet.
+@derive(Copy, Eq, Show) pub struct Spot { pub key: u64 = 0, pub at: u64 = 0 }
+pub fn Spot.before(a: Spot, b: Spot) -> bool { a.key < b.key || (a.key == b.key && a.at < b.at) }
 
 @derive(Copy, Eq) enum Kind { Row, Col, Text, Icon, Control, Chevron, Gauge, Orb, Hole, Picture, Level }
 const NIL: u32 = 0xffffffff
@@ -519,6 +526,8 @@ pub struct Tree {
     pub held: bool = false
     /// Le pointeur est sur un lien d'un brouillon.
     pub hand: bool = false
+    /// Ce qui est sélectionné, du début à la fin.
+    pub sel: Option<(Spot, Spot)> = .None
     /// Boîtes sous le pointeur, de l'arrière vers l'avant.
     hots: Vec<u32> = []
 }
@@ -602,12 +611,17 @@ pub fn Tree.rich(mut t: Tree, text: str, marks: [prose.Mark], ty: Type, b: Box =
 }
 
 /// Un message : passages stylés, liens et logos. `links` donne l'adresse de chaque numéro de lien.
-pub fn Tree.prose(mut t: Tree, text: str, marks: [prose.Mark], links: [str], ty: Type, b: Box = Box {}) {
+pub fn Tree.prose(mut t: Tree, text: str, marks: [prose.Mark], links: [str], ty: Type, b: Box = Box {}, places: [(str, str)] = []) {
     if text == "" { return }
     let i = t.nodes.len()
     t.rich(text, marks, ty, b)
     t.nodes[i].links = t.links.len().to_u32()
-    for l in links { t.links.push(l.clone()) }
+    for l in links {
+        if !l.starts_with(chemins.ASK) { t.links.push(l.clone()); continue }
+        let to = ""
+        for p in places { if p.0 == l[chemins.ASK.len()..] { to = p.1.clone(); break } }
+        t.links.push(to)
+    }
 }
 
 pub fn Tree.icon(mut t: Tree, code: u32, size: f32, ink: u32, hot: u32 = 0, b: Box = Box {}) {
@@ -756,7 +770,7 @@ priv fn measure(mut t: Tree, i: u64, room: f32) -> (f32, f32) needs { prose.Rule
             let key = flow_key(mut t, i, inner)
             if t.keep.flows.get_view(key) is .Some(f) {
                 w = f.w
-                h = f.lines.to_f32() * leading(n.ty)
+                h = visible_lines(f, n.ty.wave) * leading(n.ty)
             }
         } else {
             w = if n.ty.cut || n.ty.melt { std.num.min<f32>(one, inner) } else { one }
@@ -1095,6 +1109,27 @@ pub fn Tree.point(mut t: Tree, x: f32, y: f32) -> bool {
 /// Le pointeur est-il dans cette boîte, à l'image affichée ?
 pub fn Tree.inside(t: Tree, id: u64) -> bool { for h in t.hots { if t.nodes[h.to_u64()].id == id { return true } }; false }
 
+/// Un lien porte un petit numéro ; une boîte, une empreinte.
+const LINK: u64 = 900000
+
+/// L'adresse, ou le fichier, sous le pointeur.
+pub fn Tree.pickable(t: Tree) -> bool {
+    let k = t.hots.len()
+    while k > 0 {
+        k -= 1
+        let n = t.nodes[t.hots[k].to_u64()]
+        if n.ty.pick != 0 { return true }
+        if n.act != 0 || n.alt != 0 || n.down != 0 || n.kind == .Hole { return false }
+    }
+    false
+}
+
+pub fn Tree.link(t: Tree) -> str {
+    let k = t.hots.len()
+    while k > 0 { k -= 1; if link_in(t, t.hots[k]) is .Some(l) { return t.links[l.to_u64()].clone() } }
+    ""
+}
+
 /// Le lien sous le pointeur dans ce texte.
 priv fn link_in(t: Tree, node: u32) -> Option<u32> {
     for z in t.zones { if z.node == node && t.px >= z.at.x && t.px < z.at.x + z.at.w && t.py >= z.at.y && t.py < z.at.y + z.at.h { return .Some(z.link) } }
@@ -1105,7 +1140,7 @@ pub fn Tree.reach(t: Tree, hand: Hand) -> Option<(u64, desk.Msg)> {
     let k = t.hots.len()
     while k > 0 {
         k -= 1
-        if hand == .Click && link_in(t, t.hots[k]) is .Some(l) { return .Some((900000 + l.to_u64(), .Browse(t.links[l.to_u64()].clone()))) }
+        if hand == .Click && link_in(t, t.hots[k]) is .Some(l) { let to = t.links[l.to_u64()].clone(); return .Some((LINK + l.to_u64(), if chemins.known(to) { .Place(to) } else { .Browse(to) })) }
         let n = t.nodes[t.hots[k].to_u64()]
         let a = match hand { .Click => n.act, .Alt => n.alt, .Down => n.down, .Drag => n.drag, .Over => n.over }
         if a > 0 { return .Some((n.id, t.acts[(a - 1).to_u64()].clone())) }
@@ -1138,8 +1173,9 @@ pub fn Tree.cursor(t: Tree) -> ui.PointerCursor {
     while k > 0 {
         k -= 1
         if link_in(t, t.hots[k]) is .Some(_) { return .Pointer }
-        let c = t.nodes[t.hots[k].to_u64()].b.cursor
-        if c != .Default { return c }
+        let n = t.nodes[t.hots[k].to_u64()]
+        if n.b.cursor != .Default { return n.b.cursor }
+        if n.ty.pick != 0 { return .Text }
     }
     .Default
 }
@@ -1161,12 +1197,139 @@ pub fn Tree.hint(t: Tree) -> Option<(u64, str)> {
     let k = t.hots.len()
     while k > 0 {
         k -= 1
-        if link_in(t, t.hots[k]) is .Some(l) { return .Some((900000 + l.to_u64(), t.links[l.to_u64()].clone())) }
+        if link_in(t, t.hots[k]) is .Some(l) { let to = t.links[l.to_u64()].clone(); return .Some((LINK + l.to_u64(), if chemins.known(to) { chemins.label(to) } else { to })) }
         let n = t.nodes[t.hots[k].to_u64()]
         if n.tip > 0 { return .Some((n.id, t.tips[(n.tip - 1).to_u64()].clone())) }
     }
     .None
 }
+
+// ----------------------------------------------------------------------------------- Sélection
+
+/// Les lignes d'un texte déjà placé, ou rien s'il tient sur une seule.
+priv fn laid(mut t: Tree, i: u64) -> Option<Flow> needs { prose.Ruler } {
+    let n = t.nodes[i]
+    if !n.ty.wrap { return .None }
+    let room = std.num.max<f32>(n.w - edge_w(n.b), 0.0)
+    if n.marks == n.marks_to {
+        let text: str = t.bytes[n.from.to_u64()..n.to.to_u64()].clone()
+        if t.keep.width(text, n.ty.size, n.ty.face) <= room + 0.01 && !text.contains("\n") { return .None }
+    }
+    let key = flow_key(mut t, i, if n.tried > 0.0 && n.tried < HUGE && n.nat_w == n.w { std.num.max<f32>(std.num.min<f32>(n.tried, n.b.max_w) - edge_w(n.b), room) } else { room })
+    t.keep.flows.get_cloned(key)
+}
+
+/// Où commence une ligne quand son texte est centré ou calé à droite. Elle se mesure entière.
+priv fn inset(f: Flow, line: u32, room: f32, at: f32) -> f32 {
+    if at <= 0.0 { return 0.0 }
+    let end: f32 = 0.0
+    for o in f.frags { if o.line == line { end = std.num.max<f32>(end, o.x + o.w) } }
+    (room - end) * at
+}
+
+@derive(Copy) struct Near { node: u32 = 0xffffffff, dx: f32 = 1000000.0, dy: f32 = 1000000.0, first: u32 = 0xffffffff, last: u32 = 0xffffffff }
+
+/// Le texte visible le plus proche : la bonne hauteur d'abord.
+priv fn near(t: Tree, i: u64, clip: ui.Rect, x: f32, y: f32, mut best: Near) {
+    let n = t.nodes[i]
+    let seen = cut(ui.Rect.new(n.x, n.y, n.w, n.h), clip)
+    if n.ty.pick != 0 && seen.w > 0.0 && seen.h > 0.0 {
+        let dy = std.num.max<f32>(std.num.max<f32>(seen.y - y, y - seen.y - seen.h), 0.0)
+        let dx = std.num.max<f32>(std.num.max<f32>(seen.x - x, x - seen.x - seen.w), 0.0)
+        if best.first == NIL { best.first = i.to_u32() }
+        best.last = i.to_u32()
+        if dy < best.dy || (dy == best.dy && dx < best.dx) { best.node = i.to_u32(); best.dx = dx; best.dy = dy }
+    }
+    let next = if n.b.clip || n.b.scroll || n.b.scroll_x { seen } else { clip }
+    let c = n.first
+    while c != NIL {
+        near(t, c.to_u64(), next, x, y, mut best)
+        c = t.nodes[c.to_u64()].next
+    }
+}
+
+/// Combien d'octets de `part` se trouvent avant `x`.
+priv fn nearest(part: str, size: f32, face: u8, x: f32) -> u64 needs { prose.Ruler } {
+    if part == "" || x <= 0.0 { return 0 }
+    let stops: Vec<u64> = [0]
+    for k in 1..part.len() { if ui.utf8_is_lead(part.byte(k)) { stops.push(k) } }
+    stops.push(part.len())
+    let pens: Vec<f32> = []
+    prose.Ruler.offsets(part, size, face, stops, mut pens)
+    let at: u64 = 0
+    for k in 1..stops.len() { if x > (pens[k - 1] + pens[k]) * 0.5 { at = stops[k] } }
+    at
+}
+
+/// L'octet le plus proche d'un point dans le texte de cette boîte.
+priv fn byte_at(mut t: Tree, i: u64, x: f32, y: f32) -> u64 needs { prose.Ruler } {
+    let n = t.nodes[i]
+    let left = n.x + edge_l(n.b)
+    let room = std.num.max<f32>(n.w - edge_w(n.b), 0.0)
+    let text: str = t.bytes[n.from.to_u64()..n.to.to_u64()].clone()
+    let .Some(f) = laid(mut t, i) else {
+        let w = t.keep.width(text, n.ty.size, n.ty.face)
+        return ui.edit_snap(text, 0, text.len(), nearest(text, n.ty.size, n.ty.face, x - left - (room - w) * n.ty.at))
+    }
+    let row = std.num.clamp<f32>((y - n.y - edge_t(n.b)) / leading(n.ty), 0.0, (f.lines - 1).to_f32()).to_u32()
+    let px = x - left - inset(f, row, room, n.ty.at)
+    // Une ligne vide commence après autant de retours qu'il y a de lignes depuis le dernier mot.
+    let at = row.to_u64()
+    let found = false
+    for g in f.frags {
+        if g.line < row { at = g.to + (row - g.line).to_u64(); continue }
+        if g.line > row { break }
+        if found && px < g.x { break }
+        found = true
+        let m = if n.marks == n.marks_to { prose.Mark { face: n.ty.face } } else { t.marks[(n.marks + g.mark).to_u64()] }
+        // Le logo d'un lien se prend d'un bloc.
+        at = g.from + (if m.logo { if px - g.x > g.w * 0.5 { g.to - g.from } else { 0 } } else { nearest(text[g.from..g.to], n.ty.size, m.face, px - g.x) })
+    }
+    ui.edit_snap(text, 0, text.len(), std.num.min<u64>(at, text.len()))
+}
+
+/// L'endroit sélectionnable le plus proche d'un point, et si ce point est vraiment sur son texte.
+pub fn Tree.spot(mut t: Tree, x: f32, y: f32) -> Option<(Spot, bool)> needs { prose.Ruler } {
+    if t.nodes.len() == 0 { return .None }
+    let best = Near {}
+    near(t, 0, ui.Rect.new(0.0, 0.0, t.w, t.h), x, y, mut best)
+    if best.node == NIL { return .None }
+    let i = best.node.to_u64()
+    let n = t.nodes[i]
+    let at = byte_at(mut t, i, x, y)
+    // Bien au-delà du premier ou du dernier texte, on le prend en entier.
+    if best.dy > 12.0 && best.node == best.first && y < n.y { at = 0 }
+    if best.dy > 12.0 && best.node == best.last && y > n.y { at = (n.to - n.from).to_u64() }
+    .Some((Spot { key: n.ty.pick, at }, best.dx == 0.0 && best.dy == 0.0))
+}
+
+/// Ce que prend un clic à cet endroit : rien, un mot au deuxième, une ligne au troisième.
+pub fn Tree.around(t: Tree, s: Spot, clicks: u32) -> (Spot, Spot) {
+    if clicks < 2 { return (s, s) }
+    for n in t.nodes {
+        if n.ty.pick != s.key || n.kind != .Text { continue }
+        let text: view str = t.bytes[n.from.to_u64()..n.to.to_u64()]
+        let at = std.num.min<u64>(s.at, text.len())
+        let (a, b) = (at, at)
+        if clicks == 2 { let run = ui.edit_run(text, 0, text.len(), at); a = run.0; b = run.1 } else {
+            while a > 0 && text.byte(a - 1) != '\n' { a -= 1 }
+            while b < text.len() && text.byte(b) != '\n' { b += 1 }
+        }
+        return (Spot { key: s.key, at: a }, Spot { key: s.key, at: b })
+    }
+    (s, s)
+}
+
+/// La part sélectionnée d'un texte de `len` octets, ou rien.
+priv fn chosen(t: Tree, pick: u64, len: u64) -> Option<(u64, u64)> {
+    let s = t.sel?
+    if pick == 0 || pick < s.0.key || pick > s.1.key { return .None }
+    let a = if pick == s.0.key { std.num.min<u64>(s.0.at, len) } else { 0 }
+    let b = if pick == s.1.key { std.num.min<u64>(s.1.at, len) } else { len }
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+const SHADE: u32 = 0x86defc4d
 
 // ------------------------------------------------------------------------------------ Peinture
 
@@ -1274,15 +1437,7 @@ priv fn draw_text(mut t: Tree, i: u64, warm: bool) needs { prose.Ruler } {
     let room = std.num.max<f32>(n.w - edge_w(n.b), 0.0)
     let line = leading(ty)
     let text: str = t.bytes[n.from.to_u64()..n.to.to_u64()].clone()
-    if ty.wrap {
-        let one = if n.marks == n.marks_to { t.keep.width(text, ty.size, ty.face) } else { HUGE }
-        if one > room + 0.01 || n.marks != n.marks_to || text.contains("\n") {
-            let key = flow_key(mut t, i, if n.tried > 0.0 && n.tried < HUGE && n.nat_w == n.w { std.num.max<f32>(std.num.min<f32>(n.tried, n.b.max_w) - edge_w(n.b), room) } else { room })
-            let .Some(f) = t.keep.flows.get_cloned(key) else { return }
-            draw_flow(mut t, i, f, text, x, y, room, line, ink, warm)
-            return
-        }
-    }
+    if laid(mut t, i) is .Some(f) { draw_flow(mut t, i, f, text, x, y, room, line, ink); return }
     let w = t.keep.width(text, ty.size, ty.face)
     if w > room + 0.5 && ty.cut {
         let short = prose.fit(text, ty.size, ty.face, room)
@@ -1306,26 +1461,55 @@ priv fn draw_text(mut t: Tree, i: u64, warm: bool) needs { prose.Ruler } {
         }
         return
     }
+    if chosen(t, ty.pick, text.len()) is .Some(s) {
+        let pens: Vec<f32> = []
+        prose.Ruler.offsets(text, ty.size, ty.face, [s.0, s.1], mut pens)
+        t.brush.plate(at + pens[0], y, pens[1] - pens[0], line, SHADE)
+    }
     t.brush.word(text, at, y, line, w, ty.size, ty.face, ink)
     if ty.struck { t.brush.plate(at, y + line * 0.5, w, 1.0, ink) }
     if ty.under { t.brush.plate(at, y + line * 0.5 + ty.size * 0.5, w, 1.0, ink) }
 }
 
-priv fn draw_flow(mut t: Tree, i: u64, f: Flow, text: str, x: f32, y: f32, room: f32, line: f32, ink: u32, _warm: bool) {
+priv fn draw_flow(mut t: Tree, i: u64, f: Flow, text: str, x: f32, y: f32, room: f32, line: f32, ink: u32) needs { prose.Ruler } {
     let n = t.nodes[i]
+    let plain = n.marks == n.marks_to
+    // Les fonds d'abord, puis tous les mots : un fond après un mot couperait le dessin en deux.
+    let picked = chosen(t, n.ty.pick, text.len())
+    // Le chemin sous le pointeur, même coupé sur deux lignes.
+    let aimed: u32 = 0
     for g in f.frags {
+        if n.ty.wave is .Some(w) && g.from.to_f32() >= w.front { break }
+        let top = y + g.line.to_f32() * line
+        let left = x + g.x + inset(f, g.line, room, n.ty.at)
+        let face = n.ty.face
+        if !plain {
+            let m = t.marks[(n.marks + g.mark).to_u64()]
+            face = m.face
+            let alpha = if n.ty.wave is .Some(w) { w.alpha(g.from) } else { 1.0 }
+            if m.chip { t.brush.plate(left, top, g.w, line, thin(0x22262aff, alpha)) }
+            if m.paper != 0 { t.brush.plate(left, top, g.w, line, thin(m.paper, alpha)) }
+            if m.place && t.px >= left && t.px < left + g.w && t.py >= top && t.py < top + line { aimed = m.link }
+        }
+        let .Some(s) = picked else { continue }
+        let (a, b) = (std.num.max<u64>(s.0, g.from), std.num.min<u64>(s.1, g.to))
+        if a >= b { continue }
+        let pens: Vec<f32> = []
+        prose.Ruler.offsets(text[g.from..g.to], n.ty.size, face, [a - g.from, b - g.from], mut pens)
+        // Un retour à la ligne sélectionné se voit : un petit bloc au bout.
+        let end = (if b == g.to { g.w } else { pens[1] }) + (if s.1 > g.to && text.byte(g.to) == '\n' { 5.0 } else { 0.0 })
+        t.brush.plate(left + pens[0], top, end - pens[0], line, SHADE)
+    }
+    for g in f.frags {
+        if n.ty.wave is .Some(w) && g.from.to_f32() >= w.front { break }
         let top = y + g.line.to_f32() * line
         let part: view str = text[g.from..g.to]
-        let left = x + g.x
-        if n.ty.at > 0.0 {
-            // Une ligne centrée se mesure entière.
-            let end: f32 = 0.0
-            for o in f.frags { if o.line == g.line { end = std.num.max<f32>(end, o.x + o.w) } }
-            left += (room - end) * n.ty.at
-        }
-        if n.marks == n.marks_to { t.brush.word(part, left, top, line, g.w, n.ty.size, n.ty.face, ink); continue }
+        let left = x + g.x + inset(f, g.line, room, n.ty.at)
+        if plain { t.brush.word(part, left, top, line, g.w, n.ty.size, n.ty.face, ink); continue }
         let m = t.marks[(n.marks + g.mark).to_u64()]
-        if m.link > 0 { t.zones.push(Zone { at: ui.Rect.new(left, top, g.w, line), link: n.links + m.link - 1, node: i.to_u32() }) }
+        // Un chemin qui ne mène à rien reste un texte ordinaire.
+        let live = m.link > 0 && t.links[(n.links + m.link - 1).to_u64()] != ""
+        if live { t.zones.push(Zone { at: ui.Rect.new(left, top, g.w, line), link: n.links + m.link - 1, node: i.to_u32() }) }
         if m.logo {
             // La place laissée par `https://` montre le logo du site.
             let url = t.links[(n.links + m.link - 1).to_u64()].clone()
@@ -1333,9 +1517,13 @@ priv fn draw_flow(mut t: Tree, i: u64, f: Flow, text: str, x: f32, y: f32, room:
             liens.paint(url, sure, left, top, line, mut t.keep, mut t.brush)
             continue
         }
-        if m.chip { t.brush.plate(left, top, g.w, line, 0x22262aff) }
-        if m.paper != 0 { t.brush.plate(left, top, g.w, line, m.paper) }
-        t.brush.word(part, left, top, line, g.w, n.ty.size, m.face, if m.ink != 0 { m.ink } else { ink })
+        let color = if m.place && live { look.ICE } else if m.ink != 0 { m.ink } else { ink }
+        if n.ty.wave is .Some(w) && g.to.to_f32() > w.front - w.band {
+            arriving(mut t.brush, part, g.from, w, left, top, line, g.w, n.ty.size, m.face, color)
+            continue
+        }
+        t.brush.word(part, left, top, line, g.w, n.ty.size, m.face, color)
+        if m.place && live { t.brush.plate(left, std.f32.floor(top + (line + n.ty.size) * 0.5) + 1.0, g.w, 1.0, thin(look.ICE, if m.link == aimed { 1.0 } else { 0.4 })) }
         if m.struck { t.brush.plate(left, top + line * 0.5, g.w, 1.0, m.ink) }
     }
 }

@@ -89,7 +89,7 @@ pub fn heard(mut d: desk.Desk, i: u64, row: u64, long: u64, model: str, said: st
 }
 
 /// Ce que le brouillon montre en gris maintenant.
-pub fn shown(d: desk.Desk, c: chat.Chat) -> str { if d.suggest && c.draft.text == "" && c.draft.mark == "" && d.models is .None { c.next.text.clone() } else { "" } }
+pub fn shown(d: desk.Desk, c: chat.Chat) -> str { if d.suggest && c.files.len() == 0 && c.draft.text == "" && c.draft.mark == "" && d.models is .None { c.next.text.clone() } else { "" } }
 
 priv fn head(text: str, most: u64) -> str { let t = text.trim(); let k = prose.take(t, most); if k.len() < t.len() { "$k…" } else { t } }
 priv fn tail(text: str, most: u64) -> str {
