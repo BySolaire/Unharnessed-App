@@ -35,7 +35,9 @@ Référence : Unharnessed Perso 2.15.2 (Rust), figée au début du portage.
 - Un clic droit sur un projet ouvre un menu (`menus.project`, `desk_projects`). Son nom et son épingle sont dans `workspace.json`, sous `projects`.
 - Une session reprend toujours dans le dossier du fil (`agent.back_to`), même si celui-ci a changé de place.
 
-## Limites de Blood 0.0.23 contournées
+## Limites de Blood contournées
+
+Rencontrées avec la version 0.0.23.
 
 - Le clic droit n'arrive pas jusqu'à l'application : `natif` le renvoie comme un clic avec Contrôle.
 - Une fenêtre n'a pas le clavier avant le premier clic : `Awake` le lui donne.

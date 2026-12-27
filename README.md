@@ -2,11 +2,11 @@
 
 **Projet personnel et non officiel**, sans affiliation avec Unharnessed.
 
-[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.6, pour macOS 15 ou plus récent sur Apple Silicon.
+[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.7, pour macOS 15 ou plus récent sur Apple Silicon.
 
 ## Lancer
 
-Avec [Blood](https://blood-lang.org) 0.0.23 et les outils de développement d'Apple, fabrique l'app, puis ouvre `dist/Unharnessed Blood.app` :
+Avec [Blood](https://blood-lang.org) 0.0.25 et les outils de développement d'Apple, fabrique l'app, puis ouvre `dist/Unharnessed Blood.app` :
 
 ```sh
 ./bundle.sh
@@ -63,6 +63,6 @@ UNHARNESSED_BIN=$PWD/scripts/faux_agent.py UH_BLOOD_STATE_DIR=/tmp/essai \
 
 `PORTAGE.md` décrit la structure et la correspondance avec les fichiers Rust.
 
-Blood change souvent sans compatibilité : le compilateur est épinglé à la version 0.0.23 dans `package.blood`.
+Blood change souvent sans compatibilité : le compilateur est épinglé à la version 0.0.25 dans `package.blood`.
 
 Icônes [Lunicons](https://lunicons.app) et police Overused Grotesk, aux mêmes conditions que dans Perso. Logos : voir `assets/LICENSE-Icons`. Code sous [licence MIT](LICENSE).
