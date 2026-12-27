@@ -1,10 +1,12 @@
 # Unharnessed Blood
 
-Unharnessed Perso, réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.6, pour macOS 15 ou plus récent sur Apple Silicon.
+**Projet personnel et non officiel**, sans affiliation avec Unharnessed.
+
+[Unharnessed Perso](https://github.com/BySolaire/Unharnessed-App), réécrit de zéro en [Blood](https://blood-lang.org). Même interface, mêmes raccourcis, même moteur, mêmes comptes et mêmes conversations que la version Rust 2.15.2. Version 0.2.6, pour macOS 15 ou plus récent sur Apple Silicon.
 
 ## Lancer
 
-Ouvre `dist/Unharnessed Blood.app`. Pour la refabriquer :
+Avec [Blood](https://blood-lang.org) 0.0.23 et les outils de développement d'Apple, fabrique l'app, puis ouvre `dist/Unharnessed Blood.app` :
 
 ```sh
 ./bundle.sh
@@ -29,7 +31,7 @@ Au premier lancement, elle reprend les fils, les favoris, les rôles et l'appare
 - Pas de mises à jour automatiques : `./bundle.sh` refabrique l'app.
 - macOS seulement, pas Windows.
 
-Le guide de Perso (`desktop-perso/GUIDE.md`) vaut pour tout le reste.
+Le [guide de Perso](https://github.com/BySolaire/Unharnessed-App/blob/main/GUIDE.md) vaut pour tout le reste.
 
 Si l'app se ferme toute seule, la raison est écrite à la fin de `~/Library/Application Support/Unharnessed Blood/journal.txt`.
 
