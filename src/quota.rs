@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
+pub use tally::short;
 pub use watch::Relay;
 
 const CLAUDE: &str = "anthropic";

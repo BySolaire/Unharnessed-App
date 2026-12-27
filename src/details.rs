@@ -93,12 +93,33 @@ fn entry(id: &'static str, icon: &'static str, live: bool) -> Stateful<Div> {
         })
         .child(ui::glyph(icon, 15., look::SOFT))
 }
+/// Added and removed lines, exact when they fit beside `label`. The card does not
+/// grow: past that, `+3,9 k` and `−11 k`, with the exact counts on hover.
+fn lines(f: &Facts, label: &str, w: &Window) -> [String; 2] {
+    let wide = |t: &str| pill::measure(t, 12.5, FontWeight::NORMAL, w);
+    let exact = [format!("+{}", f.plus), format!("−{}", f.minus)];
+    // Without the border and margins of the card, the icon and the gaps.
+    let room = WIDTH - 26. - 15. - 24. - wide(label);
+    if exact.iter().map(|t| wide(t)).sum::<f32>() <= room {
+        return exact;
+    }
+    // From 10 000 on, tenths would not fit either.
+    let brief = |n: usize| {
+        let step = if n < 10_000 { 1 } else { 1000 };
+        let n = (n + step / 2) / step * step;
+        quota::short(n as u64).replace(' ', "\u{202f}")
+    };
+    [
+        format!("+{}", brief(f.plus)),
+        format!("−{}", brief(f.minus)),
+    ]
+}
 fn rule() -> Div {
     div().h(px(1.)).mx(px(-12.)).my(px(7.)).bg(rgba(0xffffff12))
 }
 impl Desk {
     /// Beside the thread when there is room for it, over it when asked.
-    pub fn details_card(&self, c: &Chat, cx: &mut Context<Self>) -> AnyElement {
+    pub fn details_card(&self, c: &Chat, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let f = &c.facts;
         let path = c.path.clone();
         let mut card = ui::popover()
@@ -140,6 +161,7 @@ impl Desk {
             )
             .child(rule());
         if f.repository {
+            let label = "Changements";
             card = card
                 .child(
                     entry("card-branch", "branch6", true)
@@ -149,14 +171,28 @@ impl Desk {
                 )
                 .child(
                     entry("card-changes", "diff", true)
-                        .child(div().flex_1().child("Changements"))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
                         .when(f.files == 0, |d| d.child(pill::soft("Aucun")))
                         .when(f.files > 0, |d| {
-                            d.child(pill::soft(format!("+{}", f.plus)).text_color(rgb(0x5fce95)))
-                                .child(
-                                    pill::soft(format!("−{}", f.minus))
-                                        .text_color(rgb(if f.minus > 0 { 0xf08a8a } else { DIM })),
-                                )
+                            let [plus, minus] = lines(f, label, w);
+                            let exact = format!(
+                                "+{} −{} · {} fichier{}",
+                                timeline::number(f.plus as u64),
+                                timeline::number(f.minus as u64),
+                                f.files,
+                                if f.files > 1 { "s" } else { "" }
+                            );
+                            let red = if f.minus > 0 { 0xf08a8a } else { DIM };
+                            d.tooltip(move |_, cx| {
+                                cx.new(|_| navigation::PathTip(exact.clone())).into()
+                            })
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .gap(px(6.))
+                                    .child(pill::soft(plus).text_color(rgb(0x5fce95)))
+                                    .child(pill::soft(minus).text_color(rgb(red))),
+                            )
                         })
                         .on_click(cx.listener(|s, _, w, cx| s.show_review(w, cx))),
                 );

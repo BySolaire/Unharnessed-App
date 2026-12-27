@@ -1748,7 +1748,7 @@ impl Desk {
                     .absolute()
                     .top(px(12.))
                     .right(px(10.))
-                    .child(self.details_card(c, cx)),
+                    .child(self.details_card(c, w, cx)),
             )
         });
         finish(
